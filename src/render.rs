@@ -1,0 +1,90 @@
+pub mod camera;
+pub mod target;
+pub mod terrain;
+pub mod units;
+
+use sola_raylib::prelude::*;
+
+use crate::config::*;
+use crate::selection::Selection;
+use crate::sim::{map::Map, Sim};
+
+use camera::GameCamera;
+use target::{LowResTarget, Viewport};
+use terrain::TerrainRenderer;
+use units::{draw_paths, draw_units};
+
+pub struct Renderer {
+    pub camera: GameCamera,
+    target: LowResTarget,
+    terrain: TerrainRenderer,
+}
+
+impl Renderer {
+    pub fn new(rl: &mut RaylibHandle, thread: &RaylibThread, map: &Map) -> Renderer {
+        Renderer {
+            camera: GameCamera::new(),
+            target: LowResTarget::new(rl, thread),
+            terrain: TerrainRenderer::new(map),
+        }
+    }
+
+    /// World point -> window pixel, accounting for the low-res target and letterboxing.
+    pub fn world_to_window(&self, p: Vector3, win: Vector2) -> Option<Vector2> {
+        let vp = Viewport::new(win.x as i32, win.y as i32);
+        let s = self.camera.project(p, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32)?;
+        Some(vp.internal_to_window(s))
+    }
+
+    /// Window pixel -> point on the ground, through letterbox and low-res target.
+    pub fn window_to_ground(&self, p: Vector2, win: Vector2) -> Option<Vector3> {
+        let vp = Viewport::new(win.x as i32, win.y as i32);
+        let internal = vp.window_to_internal(p)?;
+        self.camera
+            .ground_point(internal, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32)
+    }
+
+    pub fn draw(
+        &mut self,
+        rl: &mut RaylibHandle,
+        thread: &RaylibThread,
+        sim: &Sim,
+        alpha: f32,
+        selection: &Selection,
+    ) {
+        let viewport = Viewport::new(rl.get_screen_width(), rl.get_screen_height());
+        let cam = self.camera.to_raylib();
+
+        let mut d = rl.begin_drawing(thread);
+
+        // Pass 1: 3D scene into the low-res texture
+        {
+            let mut t = d.begin_texture_mode(thread, &mut self.target.texture);
+            t.clear_background(Color::new(20, 24, 32, 255));
+            let mut d3 = t.begin_mode3D(cam);
+            self.terrain.draw(&mut d3);
+            draw_units(&mut d3, &sim.world, alpha, selection);
+            draw_paths(&mut d3, &sim.world, alpha, selection);
+        }
+
+        // Pass 2: upscale to the window
+        let src = Rectangle::new(0.0, 0.0, INTERNAL_WIDTH as f32, -(INTERNAL_HEIGHT as f32));
+        d.clear_background(Color::BLACK);
+        d.draw_texture_pro(
+            &self.target.texture,
+            src,
+            viewport.dest_rect(),
+            Vector2::zero(),
+            0.0,
+            Color::WHITE,
+        );
+
+        // Pass 3: full-res UI
+        if let Some((min, max)) = selection.drag_rect() {
+            let (x, y) = (min.x as i32, min.y as i32);
+            let (w, h) = ((max.x - min.x) as i32, (max.y - min.y) as i32);
+            d.draw_rectangle(x, y, w, h, Color::new(0, 228, 48, 40));
+            d.draw_rectangle_lines(x, y, w, h, Color::GREEN);
+        }
+    }
+}
