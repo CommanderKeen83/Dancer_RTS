@@ -34,6 +34,11 @@ pub fn unit_center_height(kind: UnitKind) -> f32 {
     visual_size(kind).y * 0.5
 }
 
+/// Visual height of a unit, used to frame the portrait camera.
+pub fn model_height(kind: UnitKind) -> f32 {
+    visual_size(kind).y
+}
+
 fn visual_size(kind: UnitKind) -> Vector3 {
     match kind {
         UnitKind::Scout => Vector3::new(0.65, 0.4, 0.65),
@@ -70,10 +75,17 @@ pub fn render_position(world: &World, e: Entity, alpha: f32) -> Position {
     }
 }
 
-fn owner_color(world: &World, e: Entity) -> Color {
-    match world.owners.get(e).map(|o| o.0) {
-        Some(0) => Color::ORANGE,
-        Some(1) => Color::SKYBLUE,
+pub fn owner_color_by_id(owner: u8) -> Color {
+    match owner {
+        0 => Color::ORANGE,
+        1 => Color::SKYBLUE,
         _ => Color::LIGHTGRAY,
     }
+}
+
+fn owner_color(world: &World, e: Entity) -> Color {
+    world
+        .owners
+        .get(e)
+        .map_or(Color::LIGHTGRAY, |o| owner_color_by_id(o.0))
 }

@@ -6,6 +6,7 @@ mod render;
 mod application;
 mod input;
 mod selection;
+mod ui;
 
 use vec2::*;
 pub fn main(){

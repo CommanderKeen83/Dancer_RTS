@@ -1,5 +1,6 @@
 use sola_raylib::prelude::*;
 
+#[derive(Clone, Copy)]
 pub struct FrameInput {
     pub mouse_pos: Vector2,
     pub window_size: Vector2,

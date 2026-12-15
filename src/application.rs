@@ -5,10 +5,12 @@ use crate::{
     render::Renderer,
     selection::Selection,
     sim::{commands::Command, components::Position, Sim},
+    ui::Ui,
 };
 
 pub struct Application {
     renderer: Renderer,   // drops first: frees GPU resources while the window still exists
+    ui: Ui,
     selection: Selection,
     sim: Sim,
     accumulator: f32,
@@ -35,6 +37,7 @@ impl Application {
             thread,
             sim,
             renderer,
+            ui: Ui::new(),
             accumulator: 0.0,
             selection: Selection::new(),
         }
@@ -43,7 +46,8 @@ impl Application {
     pub fn run(&mut self) {
         while !self.rl.window_should_close() {
             let dt = self.rl.get_frame_time().min(0.25);
-            let input = self.handle_input();
+            let mut input = self.handle_input();
+            self.ui.filter_input(&mut input);
             self.update(dt, &input);
             self.render();
         }
@@ -86,6 +90,10 @@ impl Application {
         let alpha = self.accumulator / TICK_DURATION;
         self.selection.update(input, &self.sim.world, &self.renderer.camera, alpha);
 
+        let selected = self.selection.sorted();
+        let groups = crate::ui::group_selection(&selected, &self.sim.world);
+        self.ui.update(dt, self.selection.len(), groups, false);
+
         if input.right_pressed {
             let units = self.selection.sorted();
             if !units.is_empty() {
@@ -108,6 +116,6 @@ impl Application {
 
     fn render(&mut self) {
         let alpha = self.accumulator / TICK_DURATION;
-        self.renderer.draw(&mut self.rl, &self.thread, &self.sim, alpha, &self.selection);
+        self.renderer.draw(&mut self.rl, &self.thread, &self.sim, alpha, &self.selection, &self.ui);
     }
 }

@@ -29,6 +29,10 @@ impl Selection {
         self.selected.contains(&e)
     }
 
+    pub fn len(&self) -> usize {
+        self.selected.len()
+    }
+
     /// Selected entities in a stable order (use this when turning selection into commands).
     pub fn sorted(&self) -> Vec<Entity> {
         let mut v: Vec<Entity> = self.selected.iter().copied().collect();

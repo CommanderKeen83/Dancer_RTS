@@ -1,4 +1,5 @@
 pub mod camera;
+pub mod portrait;
 pub mod target;
 pub mod terrain;
 pub mod units;
@@ -8,8 +9,10 @@ use sola_raylib::prelude::*;
 use crate::config::*;
 use crate::selection::Selection;
 use crate::sim::{map::Map, Sim};
+use crate::ui::Ui;
 
 use camera::GameCamera;
+use portrait::PortraitSet;
 use target::{LowResTarget, Viewport};
 use terrain::TerrainRenderer;
 use units::{draw_paths, draw_units};
@@ -18,6 +21,7 @@ pub struct Renderer {
     pub camera: GameCamera,
     target: LowResTarget,
     terrain: TerrainRenderer,
+    portraits: PortraitSet,
 }
 
 /// World point -> window pixel, accounting for the low-res target and letterboxing.
@@ -33,6 +37,7 @@ impl Renderer {
             camera: GameCamera::new(),
             target: LowResTarget::new(rl, thread),
             terrain: TerrainRenderer::new(rl, thread, map),
+            portraits: PortraitSet::new(rl, thread),
         }
     }
 
@@ -51,8 +56,13 @@ impl Renderer {
         sim: &Sim,
         alpha: f32,
         selection: &Selection,
+        ui: &Ui,
     ) {
-        let viewport = Viewport::new(rl.get_screen_width(), rl.get_screen_height());
+        let rl_w = rl.get_screen_width();
+        let rl_h = rl.get_screen_height();
+        let win = Vector2::new(rl_w as f32, rl_h as f32);
+        let time = rl.get_time() as f32;
+        let viewport = Viewport::new(rl_w, rl_h);
         let cam = self.camera.to_raylib();
 
         let mut d = rl.begin_drawing(thread);
@@ -65,6 +75,11 @@ impl Renderer {
             self.terrain.draw(&mut d3);
             draw_units(&mut d3, &sim.world, alpha, selection);
             draw_paths(&mut d3, &sim.world, alpha, selection);
+        }
+
+        // Pass 1b: portrait textures, only while the panel is on screen
+        if ui.is_visible() {
+            self.portraits.render(&mut d, thread, ui.portrait_groups(), time);
         }
 
         // Pass 2: upscale to the window
@@ -85,6 +100,12 @@ impl Renderer {
             let (w, h) = ((max.x - min.x) as i32, (max.y - min.y) as i32);
             d.draw_rectangle(x, y, w, h, Color::new(0, 228, 48, 40));
             d.draw_rectangle_lines(x, y, w, h, Color::GREEN);
+        }
+        ui.draw(&mut d, win);
+        let tiles = ui.portrait_tiles(win);
+        if !tiles.is_empty() {
+            self.portraits.draw(&mut d, &tiles);
+            ui.draw_portrait_overlays(&mut d, win);
         }
     }
 }
