@@ -9,4 +9,5 @@ pub struct FrameInput {
     pub left_released: bool,
     pub right_pressed: bool,
     pub shift_down: bool,
+    pub debug_damage_pressed: bool,
 }

@@ -2,9 +2,14 @@ use std::collections::HashSet;
 
 use sola_raylib::prelude::*;
 
+use crate::config::LOCAL_PLAYER;
 use crate::input::FrameInput;
-use crate::render::{units::render_position, Renderer};
-use crate::sim::{ecs::Entity, World};
+use crate::render::{
+    camera::GameCamera,
+    units::{render_position, unit_center_height},
+    world_to_window,
+};
+use crate::sim::{defs::UnitKind, ecs::Entity, World};
 
 const DRAG_THRESHOLD: f32 = 4.0;     // px; below this a drag counts as a click
 const CLICK_PICK_RADIUS: f32 = 10.0; // px around the cursor for click-select
@@ -41,7 +46,7 @@ impl Selection {
         Some((min, max))
     }
 
-    pub fn update(&mut self, input: &FrameInput, world: &World, renderer: &Renderer, alpha: f32) {
+    pub fn update(&mut self, input: &FrameInput, world: &World, camera: &GameCamera, alpha: f32) {
         // forget units that died
         self.selected.retain(|e| world.entities.is_alive(*e));
 
@@ -63,7 +68,7 @@ impl Selection {
                 if !input.shift_down {
                     self.selected.clear();
                 }
-                for e in units_in_rect(world, renderer, input.window_size, alpha, min, max) {
+                for e in units_in_rect(world, camera, input.window_size, alpha, min, max) {
                     self.selected.insert(e);
                 }
             }
@@ -77,7 +82,7 @@ fn min_max(a: Vector2, b: Vector2) -> (Vector2, Vector2) {
 
 fn units_in_rect(
     world: &World,
-    renderer: &Renderer,
+    camera: &GameCamera,
     win: Vector2,
     alpha: f32,
     min: Vector2,
@@ -85,8 +90,13 @@ fn units_in_rect(
 ) -> Vec<Entity> {
     let mut hits = Vec::new();
     for (e, _) in world.positions.iter() {
+        if world.owners.get(e).map(|o| o.0) != Some(LOCAL_PLAYER) {
+            continue;
+        }
         let at = render_position(world, e, alpha);
-        let Some(s) = renderer.world_to_window(Vector3::new(at.x, 0.5, at.z), win) else {
+        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::Tank);
+        let y = unit_center_height(kind);
+        let Some(s) = world_to_window(camera, Vector3::new(at.x, y, at.z), win) else {
             continue;
         };
         if s.x >= min.x && s.x <= max.x && s.y >= min.y && s.y <= max.y {
@@ -94,4 +104,67 @@ fn units_in_rect(
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{WINDOW_HEIGHT, WINDOW_WIDTH};
+    use crate::sim::{commands::Command, Sim};
+
+    fn blank_input(mouse_pos: Vector2) -> FrameInput {
+        FrameInput {
+            mouse_pos,
+            window_size: Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32),
+            pan: Vector2::zero(),
+            scroll: 0.0,
+            left_pressed: false,
+            left_released: false,
+            right_pressed: false,
+            shift_down: false,
+            debug_damage_pressed: false,
+        }
+    }
+
+    fn drag_select_all(sel: &mut Selection, world: &World, cam: &GameCamera) {
+        let mut press = blank_input(Vector2::new(0.0, 0.0));
+        press.left_pressed = true;
+        sel.update(&press, world, cam, 0.0);
+
+        let mut release = blank_input(Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32));
+        release.left_released = true;
+        sel.update(&release, world, cam, 0.0);
+    }
+
+    #[test]
+    fn selection_box_filters_to_local_player_only() {
+        let sim = Sim::new();
+        let cam = GameCamera::new();
+        let mut sel = Selection::new();
+
+        drag_select_all(&mut sel, &sim.world, &cam);
+
+        let picked = sel.sorted();
+        assert_eq!(picked.len(), 5, "should select all 5 player units and none of the 4 enemies");
+        for e in picked {
+            assert_eq!(sim.world.owners.get(e).unwrap().0, LOCAL_PLAYER);
+        }
+    }
+
+    #[test]
+    fn selection_drops_dead_units_after_cleanup() {
+        let mut sim = Sim::new();
+        let cam = GameCamera::new();
+        let mut sel = Selection::new();
+
+        drag_select_all(&mut sel, &sim.world, &cam);
+        let victim = sel.sorted()[0];
+        assert!(sel.contains(victim));
+
+        sim.push_command(Command::DebugDamage { units: vec![victim], amount: 1000 });
+        sim.tick();
+
+        sel.update(&blank_input(Vector2::zero()), &sim.world, &cam, 0.0);
+        assert!(!sel.contains(victim));
+    }
 }

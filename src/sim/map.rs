@@ -82,6 +82,20 @@ impl Map {
             .is_some_and(TerrainKind::passable)
     }
 
+    /// Moves from `from` toward `to`, sliding along blocked axes.
+    /// Returns `from` unchanged if both axes are blocked.
+    pub fn slide(&self, from: Position, to: Position) -> Position {
+        if self.is_passable(to) {
+            to
+        } else if self.is_passable(Position { x: to.x, z: from.z }) {
+            Position { x: to.x, z: from.z }
+        } else if self.is_passable(Position { x: from.x, z: to.z }) {
+            Position { x: from.x, z: to.z }
+        } else {
+            from
+        }
+    }
+
     /// Nearest passable position. Returns `p` unchanged if already passable;
     /// otherwise searches outward in square rings and returns the closest passable tile center.
     pub fn nearest_passable(&self, p: Position) -> Option<Position> {

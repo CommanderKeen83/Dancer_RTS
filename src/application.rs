@@ -8,12 +8,12 @@ use crate::{
 };
 
 pub struct Application {
-    rl: RaylibHandle,
-    thread: RaylibThread,
-    sim: Sim,
-    renderer: Renderer,
-    accumulator: f32,
+    renderer: Renderer,   // drops first: frees GPU resources while the window still exists
     selection: Selection,
+    sim: Sim,
+    accumulator: f32,
+    thread: RaylibThread,
+    rl: RaylibHandle,     // drops last: closes the window
 }
 
 impl Application {
@@ -69,6 +69,7 @@ impl Application {
             right_pressed: self.rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_RIGHT),
             shift_down: self.rl.is_key_down(KeyboardKey::KEY_LEFT_SHIFT)
                 || self.rl.is_key_down(KeyboardKey::KEY_RIGHT_SHIFT),
+            debug_damage_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_K),
         }
     }
 
@@ -83,7 +84,7 @@ impl Application {
 
         // after the ticks, so alpha matches what is about to be drawn
         let alpha = self.accumulator / TICK_DURATION;
-        self.selection.update(input, &self.sim.world, &self.renderer, alpha);
+        self.selection.update(input, &self.sim.world, &self.renderer.camera, alpha);
 
         if input.right_pressed {
             let units = self.selection.sorted();
@@ -94,6 +95,13 @@ impl Application {
                         target: Position { x: p.x, z: p.z },
                     });
                 }
+            }
+        }
+
+        if input.debug_damage_pressed {
+            let units = self.selection.sorted();
+            if !units.is_empty() {
+                self.sim.push_command(Command::DebugDamage { units, amount: 25 });
             }
         }
     }

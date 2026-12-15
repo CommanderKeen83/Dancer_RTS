@@ -16,6 +16,15 @@ pub struct Speed(pub f32); // world units per second
 #[derive(Clone, Copy)]
 pub struct Owner(pub u8);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub current: i32,
+    pub max: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Radius(pub f32);
+
 /// The route to a unit's MoveTarget. Derived data: delete it and routing rebuilds it.
 #[derive(Clone)]
 pub struct Path {

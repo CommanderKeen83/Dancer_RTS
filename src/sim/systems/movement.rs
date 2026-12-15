@@ -1,5 +1,6 @@
-use crate::config::{TICK_DURATION, UNIT_RADIUS};
+use crate::config::TICK_DURATION;
 use crate::sim::components::Position;
+use crate::sim::defs::MAX_UNIT_RADIUS;
 use crate::sim::World;
 
 /// Must run first in tick(): remembers where everything was, for render interpolation.
@@ -19,6 +20,7 @@ pub fn movement(w: &mut World) {
         let (Some(pos), Some(speed)) = (w.positions.get_mut(e), w.speeds.get(e)) else {
             continue;
         };
+        let radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);
         let mut budget = speed.0 * TICK_DURATION; // distance we may travel this tick
 
         loop {
@@ -44,18 +46,11 @@ pub fn movement(w: &mut World) {
             let nz = pos.z + dz / dist * budget;
 
             // safety net from step 4: never end up on an illegal tile
-            if w.map.is_passable(Position { x: nx, z: nz }) {
-                pos.x = nx;
-                pos.z = nz;
-            } else if w.map.is_passable(Position { x: nx, z: pos.z }) {
-                pos.x = nx; // slide along X
-            } else if w.map.is_passable(Position { x: pos.x, z: nz }) {
-                pos.z = nz; // slide along Z
-            }
+            *pos = w.map.slide(*pos, Position { x: nx, z: nz });
             break;
         }
 
-        *pos = w.map.clamp(*pos, UNIT_RADIUS);
+        *pos = w.map.clamp(*pos, radius);
     }
 
     for e in finished {

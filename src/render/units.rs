@@ -2,6 +2,7 @@ use sola_raylib::prelude::*;
 
 use crate::selection::Selection;
 use crate::sim::components::Position;
+use crate::sim::defs::UnitKind;
 use crate::sim::ecs::Entity;
 use crate::sim::World;
 
@@ -10,8 +11,33 @@ use crate::sim::World;
 pub fn draw_units(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selection: &Selection) {
     for (e, _) in world.positions.iter() {
         let at = render_position(world, e, alpha);
+        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::Tank);
         let color = if selection.contains(e) { Color::GREEN } else { owner_color(world, e) };
-        d3.draw_cube(Vector3::new(at.x, 0.5, at.z), 1.0, 1.0, 1.0, color);
+        draw_unit_model(d3, kind, at, color);
+    }
+}
+
+/// Visual representation of a single unit kind. Reused by portraits and HUD previews.
+pub fn draw_unit_model(d3: &mut impl RaylibDraw3D, kind: UnitKind, at: Position, color: Color) {
+    let size = visual_size(kind);
+    d3.draw_cube(
+        Vector3::new(at.x, size.y * 0.5, at.z),
+        size.x,
+        size.y,
+        size.z,
+        color,
+    );
+}
+
+/// Visual center height for screen projection / selection picking.
+pub fn unit_center_height(kind: UnitKind) -> f32 {
+    visual_size(kind).y * 0.5
+}
+
+fn visual_size(kind: UnitKind) -> Vector3 {
+    match kind {
+        UnitKind::Scout => Vector3::new(0.65, 0.4, 0.65),
+        UnitKind::Tank => Vector3::new(0.95, 0.85, 0.95),
     }
 }
 

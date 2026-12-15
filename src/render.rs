@@ -20,20 +20,20 @@ pub struct Renderer {
     terrain: TerrainRenderer,
 }
 
+/// World point -> window pixel, accounting for the low-res target and letterboxing.
+pub fn world_to_window(camera: &GameCamera, p: Vector3, win: Vector2) -> Option<Vector2> {
+    let vp = Viewport::new(win.x as i32, win.y as i32);
+    let s = camera.project(p, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32)?;
+    Some(vp.internal_to_window(s))
+}
+
 impl Renderer {
     pub fn new(rl: &mut RaylibHandle, thread: &RaylibThread, map: &Map) -> Renderer {
         Renderer {
             camera: GameCamera::new(),
             target: LowResTarget::new(rl, thread),
-            terrain: TerrainRenderer::new(map),
+            terrain: TerrainRenderer::new(rl, thread, map),
         }
-    }
-
-    /// World point -> window pixel, accounting for the low-res target and letterboxing.
-    pub fn world_to_window(&self, p: Vector3, win: Vector2) -> Option<Vector2> {
-        let vp = Viewport::new(win.x as i32, win.y as i32);
-        let s = self.camera.project(p, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32)?;
-        Some(vp.internal_to_window(s))
     }
 
     /// Window pixel -> point on the ground, through letterbox and low-res target.
