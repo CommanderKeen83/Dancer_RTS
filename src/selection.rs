@@ -6,7 +6,7 @@ use crate::config::LOCAL_PLAYER;
 use crate::input::FrameInput;
 use crate::render::{
     camera::GameCamera,
-    units::{render_position, unit_center_height},
+    units::{render_position, visual_center},
     world_to_window,
 };
 use crate::sim::{defs::UnitKind, ecs::Entity, World};
@@ -29,8 +29,19 @@ impl Selection {
         self.selected.contains(&e)
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.selected.len()
+    }
+
+    /// Keep only units of this group.
+    pub fn narrow_to(&mut self, world: &World, kind: UnitKind, owner: u8) {
+        self.selected.retain(|&e| is_group(world, e, kind, owner));
+    }
+
+    /// Drop units of this group.
+    pub fn remove_group(&mut self, world: &World, kind: UnitKind, owner: u8) {
+        self.selected.retain(|&e| !is_group(world, e, kind, owner));
     }
 
     /// Selected entities in a stable order (use this when turning selection into commands).
@@ -80,6 +91,10 @@ impl Selection {
     }
 }
 
+fn is_group(world: &World, e: Entity, kind: UnitKind, owner: u8) -> bool {
+    world.kinds.get(e) == Some(&kind) && world.owners.get(e).map(|o| o.0) == Some(owner)
+}
+
 fn min_max(a: Vector2, b: Vector2) -> (Vector2, Vector2) {
     (Vector2::new(a.x.min(b.x), a.y.min(b.y)), Vector2::new(a.x.max(b.x), a.y.max(b.y)))
 }
@@ -98,8 +113,8 @@ fn units_in_rect(
             continue;
         }
         let at = render_position(world, e, alpha);
-        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::Tank);
-        let y = unit_center_height(kind);
+        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
+        let y = visual_center(kind);
         let Some(s) = world_to_window(camera, Vector3::new(at.x, y, at.z), win) else {
             continue;
         };
@@ -114,7 +129,7 @@ fn units_in_rect(
 mod tests {
     use super::*;
     use crate::config::{WINDOW_HEIGHT, WINDOW_WIDTH};
-    use crate::sim::{commands::Command, Sim};
+    use crate::sim::{commands::Command, components::Position, Sim};
 
     fn blank_input(mouse_pos: Vector2) -> FrameInput {
         FrameInput {
@@ -148,8 +163,14 @@ mod tests {
 
         drag_select_all(&mut sel, &sim.world, &cam);
 
+        let expected = sim
+            .world
+            .owners
+            .iter()
+            .filter(|(_, o)| o.0 == LOCAL_PLAYER)
+            .count();
         let picked = sel.sorted();
-        assert_eq!(picked.len(), 5, "should select all 5 player units and none of the 4 enemies");
+        assert_eq!(picked.len(), expected, "should select all local player units and no enemies");
         for e in picked {
             assert_eq!(sim.world.owners.get(e).unwrap().0, LOCAL_PLAYER);
         }
@@ -170,5 +191,24 @@ mod tests {
 
         sel.update(&blank_input(Vector2::zero()), &sim.world, &cam, 0.0);
         assert!(!sel.contains(victim));
+    }
+
+    #[test]
+    fn narrow_and_remove_group() {
+        let mut w = World::new();
+        let p = Position { x: -10.0, z: -8.0 };
+        let s = w.spawn_unit(UnitKind::Scout, p, 0);
+        let t = w.spawn_unit(UnitKind::MediumTank, p, 0);
+
+        let mut sel = Selection::new();
+        sel.selected.insert(s);
+        sel.selected.insert(t);
+
+        sel.narrow_to(&w, UnitKind::MediumTank, 0);
+        assert!(sel.contains(t) && !sel.contains(s));
+
+        sel.selected.insert(s);
+        sel.remove_group(&w, UnitKind::MediumTank, 0);
+        assert!(sel.contains(s) && !sel.contains(t));
     }
 }

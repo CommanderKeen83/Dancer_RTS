@@ -5,7 +5,7 @@ use crate::{
     render::Renderer,
     selection::Selection,
     sim::{commands::Command, components::Position, Sim},
-    ui::Ui,
+    ui::{Ui, UiAction},
 };
 
 pub struct Application {
@@ -47,9 +47,24 @@ impl Application {
         while !self.rl.window_should_close() {
             let dt = self.rl.get_frame_time().min(0.25);
             let mut input = self.handle_input();
-            self.ui.filter_input(&mut input);
+            if let Some(action) = self.ui.handle_input(&mut input) {
+                self.apply_ui_action(action);
+            }
             self.update(dt, &input);
             self.render();
+        }
+    }
+
+    fn apply_ui_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::SelectGroup { kind, owner, remove } => {
+                let world = &self.sim.world;
+                if remove {
+                    self.selection.remove_group(world, kind, owner);
+                } else {
+                    self.selection.narrow_to(world, kind, owner);
+                }
+            }
         }
     }
 
@@ -91,8 +106,7 @@ impl Application {
         self.selection.update(input, &self.sim.world, &self.renderer.camera, alpha);
 
         let selected = self.selection.sorted();
-        let groups = crate::ui::group_selection(&selected, &self.sim.world);
-        self.ui.update(dt, self.selection.len(), groups, false);
+        self.ui.update(dt, &selected, &self.sim.world, false);
 
         if input.right_pressed {
             let units = self.selection.sorted();

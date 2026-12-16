@@ -111,9 +111,9 @@ mod tests {
     fn stacked_units_are_pushed_apart() {
         let mut w = World::new();
         let p = Position { x: -10.0, z: -8.0 }; // spawn area, grass
-        let a = w.spawn_unit(UnitKind::Tank, p, 0);
-        let b = w.spawn_unit(UnitKind::Tank, p, 0);
-        let min_dist = UnitKind::Tank.def().radius * 2.0;
+        let a = w.spawn_unit(UnitKind::MediumTank, p, 0);
+        let b = w.spawn_unit(UnitKind::MediumTank, p, 0);
+        let min_dist = UnitKind::MediumTank.def().radius * 2.0;
 
         for _ in 0..60 {
             separation(&mut w);
@@ -126,8 +126,8 @@ mod tests {
     #[test]
     fn walker_stops_early_when_blocked_near_its_target() {
         let mut w = World::new();
-        let standing = w.spawn_unit(UnitKind::Tank, Position { x: -10.0, z: -8.0 }, 0);
-        let walker = w.spawn_unit(UnitKind::Tank, Position { x: -13.0, z: -8.0 }, 0);
+        let standing = w.spawn_unit(UnitKind::MediumTank, Position { x: -10.0, z: -8.0 }, 0);
+        let walker = w.spawn_unit(UnitKind::MediumTank, Position { x: -13.0, z: -8.0 }, 0);
         w.move_targets.insert(walker, MoveTarget(Position { x: -10.0, z: -8.0 }));
 
         for _ in 0..200 {
@@ -144,8 +144,8 @@ mod tests {
         let mut w = World::new();
         let p = Position { x: -10.0, z: -8.0 };
         let scout = w.spawn_unit(UnitKind::Scout, p, 0);
-        let tank = w.spawn_unit(UnitKind::Tank, p, 0);
-        let expected = UnitKind::Scout.def().radius + UnitKind::Tank.def().radius; // 0.35 + 0.5 = 0.85
+        let tank = w.spawn_unit(UnitKind::MediumTank, p, 0);
+        let expected = UnitKind::Scout.def().radius + UnitKind::MediumTank.def().radius; // 0.35 + 0.5 = 0.85
 
         for _ in 0..60 {
             separation(&mut w);
@@ -153,7 +153,7 @@ mod tests {
         let d = dist(&w, scout, tank);
         assert!(
             d >= expected * 0.95 && d <= expected + 0.05,
-            "expected Scout+Tank to settle near {expected}, got {d}"
+            "expected Scout+MediumTank to settle near {expected}, got {d}"
         );
     }
 }

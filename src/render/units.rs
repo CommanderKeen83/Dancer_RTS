@@ -6,43 +6,96 @@ use crate::sim::defs::UnitKind;
 use crate::sim::ecs::Entity;
 use crate::sim::World;
 
-/// Draws all units, interpolated between the last two sim ticks.
-/// `alpha` is 0..1: how far we are into the current tick (computed in Application).
-pub fn draw_units(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selection: &Selection) {
-    for (e, _) in world.positions.iter() {
-        let at = render_position(world, e, alpha);
-        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::Tank);
-        let color = if selection.contains(e) { Color::GREEN } else { owner_color(world, e) };
-        draw_unit_model(d3, kind, at, color);
+/// Body size (x, y, z) and optional turret size (x, y, z), in world units.
+struct Look {
+    body: (f32, f32, f32),
+    turret: Option<(f32, f32, f32)>,
+}
+
+fn look(kind: UnitKind) -> Look {
+    match kind {
+        UnitKind::Scout => Look { body: (0.45, 0.6, 0.45), turret: None },
+        UnitKind::Soldier => Look { body: (0.5, 0.8, 0.5), turret: None },
+        UnitKind::LightTank => Look { body: (0.8, 0.35, 0.9), turret: Some((0.4, 0.2, 0.4)) },
+        UnitKind::MediumTank => Look { body: (0.9, 0.45, 0.95), turret: Some((0.5, 0.25, 0.5)) },
+        UnitKind::HeavyTank => Look { body: (0.95, 0.6, 0.98), turret: Some((0.7, 0.35, 0.7)) },
     }
-}
-
-/// Visual representation of a single unit kind. Reused by portraits and HUD previews.
-pub fn draw_unit_model(d3: &mut impl RaylibDraw3D, kind: UnitKind, at: Position, color: Color) {
-    let size = visual_size(kind);
-    d3.draw_cube(
-        Vector3::new(at.x, size.y * 0.5, at.z),
-        size.x,
-        size.y,
-        size.z,
-        color,
-    );
-}
-
-/// Visual center height for screen projection / selection picking.
-pub fn unit_center_height(kind: UnitKind) -> f32 {
-    visual_size(kind).y * 0.5
 }
 
 /// Visual height of a unit, used to frame the portrait camera.
 pub fn model_height(kind: UnitKind) -> f32 {
-    visual_size(kind).y
+    let l = look(kind);
+    l.body.1 + l.turret.map_or(0.0, |t| t.1)
 }
 
-fn visual_size(kind: UnitKind) -> Vector3 {
-    match kind {
-        UnitKind::Scout => Vector3::new(0.65, 0.4, 0.65),
-        UnitKind::Tank => Vector3::new(0.95, 0.85, 0.95),
+/// Height at which selection projects a unit's screen position.
+pub fn visual_center(kind: UnitKind) -> f32 {
+    model_height(kind) / 2.0
+}
+
+fn darken(c: Color) -> Color {
+    Color::new(c.r / 2 + c.r / 4, c.g / 2 + c.g / 4, c.b / 2 + c.b / 4, c.a)
+}
+
+/// Draws all units, interpolated between the last two sim ticks.
+/// `alpha` is 0..1: how far we are into the current tick (computed in Application).
+pub fn draw_units(
+    d3: &mut impl RaylibDraw3D,
+    world: &World,
+    alpha: f32,
+    selection: &Selection,
+    hovered: Option<(UnitKind, u8)>,
+) {
+    for (e, _) in world.positions.iter() {
+        let at = render_position(world, e, alpha);
+        let is_selected = selection.contains(e);
+        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
+        let owner = world.owners.get(e).map(|o| o.0);
+        let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
+        let ground = Vector3::new(at.x, 0.0, at.z);
+        draw_unit_model(d3, kind, ground, color);
+        if is_selected && hovered == owner.map(|o| (kind, o)) {
+            draw_unit_outline(d3, kind, ground, Color::YELLOW);
+        }
+    }
+}
+
+/// Visual representation of a single unit kind. Reused by portraits and HUD previews.
+pub fn draw_unit_model(d3: &mut impl RaylibDraw3D, kind: UnitKind, ground: Vector3, color: Color) {
+    let l = look(kind);
+    let (bw, bh, bd) = l.body;
+    d3.draw_cube(Vector3::new(ground.x, ground.y + bh / 2.0, ground.z), bw, bh, bd, color);
+    if let Some((tw, th, td)) = l.turret {
+        d3.draw_cube(
+            Vector3::new(ground.x, ground.y + bh + th / 2.0, ground.z),
+            tw,
+            th,
+            td,
+            darken(color),
+        );
+    }
+}
+
+/// Wireframe highlight slightly inflated around a unit's silhouette to avoid z-fighting.
+fn draw_unit_outline(d3: &mut impl RaylibDraw3D, kind: UnitKind, ground: Vector3, color: Color) {
+    const PAD: f32 = 0.08;
+    let l = look(kind);
+    let (bw, bh, bd) = l.body;
+    d3.draw_cube_wires(
+        Vector3::new(ground.x, ground.y + bh / 2.0, ground.z),
+        bw + PAD,
+        bh + PAD,
+        bd + PAD,
+        color,
+    );
+    if let Some((tw, th, td)) = l.turret {
+        d3.draw_cube_wires(
+            Vector3::new(ground.x, ground.y + bh + th / 2.0, ground.z),
+            tw + PAD,
+            th + PAD,
+            td + PAD,
+            color,
+        );
     }
 }
 

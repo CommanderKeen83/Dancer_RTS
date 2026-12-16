@@ -1,15 +1,15 @@
 use sola_raylib::prelude::*;
 
 use super::units::{draw_unit_model, model_height, owner_color_by_id};
-use crate::sim::{components::Position, defs::UnitKind};
-use crate::ui::{PortraitGroup, MAX_PORTRAIT_GROUPS};
+use crate::sim::defs::UnitKind;
+use crate::ui::{PortraitGroup, MAX_PORTRAIT_TILES};
 
 /// Internal resolutions for single and split portraits. Drawn at an integer multiple so pixels stay square.
 pub const PORTRAIT_RES_SINGLE: i32 = 48;
 pub const PORTRAIT_RES_MULTI: i32 = 24;
 
-const ORBIT_SPEED: f32 = 0.6;      // radians per second
-const SLOT_PHASE_STEP: f32 = 0.9;  // radian offset between multi-portrait slots
+const ORBIT_SPEED: f32 = 0.6;     // radians per second
+const SLOT_PHASE_STEP: f32 = 0.9; // radian offset between multi-portrait slots
 
 struct Portrait {
     texture: RenderTexture2D,
@@ -53,7 +53,7 @@ impl Portrait {
             3.0,
             Color::new(46, 54, 68, 255),
         );
-        draw_unit_model(&mut d3, kind, Position { x: 0.0, z: 0.0 }, owner_color_by_id(owner));
+        draw_unit_model(&mut d3, kind, Vector3::zero(), owner_color_by_id(owner));
     }
 
     /// Draws the texture centered in `zone`, at the largest integer scale that fits.
@@ -72,22 +72,33 @@ impl Portrait {
     }
 }
 
-/// Manages one 48x48 render target for single selection and four 24x24 targets for split portraits.
+/// Manages one 48x48 render target for single selection and a lazy Vec of 24x24 targets for multi-selection.
 pub struct PortraitSet {
     single: Portrait,
-    multi: [Portrait; MAX_PORTRAIT_GROUPS],
+    small: Vec<Portrait>,
 }
 
 impl PortraitSet {
     pub fn new(rl: &mut RaylibHandle, thread: &RaylibThread) -> Self {
         Self {
             single: Portrait::new(rl, thread, PORTRAIT_RES_SINGLE),
-            multi: std::array::from_fn(|_| Portrait::new(rl, thread, PORTRAIT_RES_MULTI)),
+            small: Vec::new(),
         }
     }
 
-    /// Renders only the active groups (1 at 48x48, or 2..=4 at 24x24).
-    /// Empty or >4 groups render nothing (fallback handled by UI).
+    /// Allocates small 24x24 targets on demand (up to MAX_PORTRAIT_TILES).
+    /// Must be called before `rl.begin_drawing(...)`.
+    pub fn ensure_small(&mut self, rl: &mut RaylibHandle, thread: &RaylibThread, n: usize) {
+        if n <= 1 {
+            return;
+        }
+        let needed = n.min(MAX_PORTRAIT_TILES);
+        while self.small.len() < needed {
+            self.small.push(Portrait::new(rl, thread, PORTRAIT_RES_MULTI));
+        }
+    }
+
+    /// Renders only the active groups (1 at 48x48, or 2+ at 24x24).
     pub fn render(
         &mut self,
         d: &mut RaylibDrawHandle,
@@ -96,30 +107,30 @@ impl PortraitSet {
         time: f32,
     ) {
         match groups.len() {
+            0 => {}
             1 => {
                 let g = groups[0];
                 self.single.render(d, thread, g.kind, g.owner, time, 0.0);
             }
-            2..=MAX_PORTRAIT_GROUPS => {
-                for (i, g) in groups.iter().enumerate() {
+            _ => {
+                for (i, (portrait, g)) in self.small.iter_mut().zip(groups.iter()).enumerate() {
                     let phase = i as f32 * SLOT_PHASE_STEP;
-                    self.multi[i].render(d, thread, g.kind, g.owner, time, phase);
+                    portrait.render(d, thread, g.kind, g.owner, time, phase);
                 }
             }
-            _ => {}
         }
     }
 
     /// Blits the rendered portrait(s) into the UI-provided tile rectangles.
     pub fn draw(&self, d: &mut impl RaylibDraw, zones: &[Rectangle]) {
         match zones.len() {
+            0 => {}
             1 => self.single.draw(d, zones[0]),
-            2..=MAX_PORTRAIT_GROUPS => {
-                for (portrait, &zone) in self.multi.iter().zip(zones.iter()) {
+            _ => {
+                for (portrait, &zone) in self.small.iter().zip(zones.iter()) {
                     portrait.draw(d, zone);
                 }
             }
-            _ => {}
         }
     }
 }

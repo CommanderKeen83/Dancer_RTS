@@ -64,6 +64,8 @@ impl Renderer {
         let time = rl.get_time() as f32;
         let viewport = Viewport::new(rl_w, rl_h);
         let cam = self.camera.to_raylib();
+        let rendered_groups = ui.rendered_portrait_groups(win);
+        self.portraits.ensure_small(rl, thread, rendered_groups.len());
 
         let mut d = rl.begin_drawing(thread);
 
@@ -73,13 +75,13 @@ impl Renderer {
             t.clear_background(Color::new(20, 24, 32, 255));
             let mut d3 = t.begin_mode3D(cam);
             self.terrain.draw(&mut d3);
-            draw_units(&mut d3, &sim.world, alpha, selection);
+            draw_units(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_paths(&mut d3, &sim.world, alpha, selection);
         }
 
         // Pass 1b: portrait textures, only while the panel is on screen
-        if ui.is_visible() {
-            self.portraits.render(&mut d, thread, ui.portrait_groups(), time);
+        if !rendered_groups.is_empty() {
+            self.portraits.render(&mut d, thread, rendered_groups, time);
         }
 
         // Pass 2: upscale to the window
@@ -102,10 +104,10 @@ impl Renderer {
             d.draw_rectangle_lines(x, y, w, h, Color::GREEN);
         }
         ui.draw(&mut d, win);
-        let tiles = ui.portrait_tiles(win);
+        let tiles = ui.rendered_portrait_tiles(win);
         if !tiles.is_empty() {
             self.portraits.draw(&mut d, &tiles);
-            ui.draw_portrait_overlays(&mut d, win);
         }
+        ui.draw_portrait_overlays(&mut d, win);
     }
 }

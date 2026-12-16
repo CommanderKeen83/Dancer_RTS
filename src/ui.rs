@@ -1,13 +1,15 @@
 use sola_raylib::prelude::*;
 
 use crate::input::FrameInput;
+use crate::render::units::owner_color_by_id;
 use crate::sim::{defs::UnitKind, ecs::Entity, World};
 
 const PANEL_FRACTION: f32 = 0.18; // share of window height
 const REF_HEIGHT: i32 = 360;      // one UI scale step per 360 px of window height
 const SLIDE_SPEED: f32 = 5.0;     // full travel per second (0.2 s)
 const HIDE_DELAY: f32 = 0.15;     // seconds with nothing selected before it hides
-pub const MAX_PORTRAIT_GROUPS: usize = 4;
+const MIN_STATS_W: i32 = 80;      // minimum stats column width in UI-scale units
+pub const MAX_PORTRAIT_TILES: usize = 16;
 
 /// A distinct `(kind, owner)` bucket derived from the current selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +19,43 @@ pub struct PortraitGroup {
     pub count: usize,
 }
 
-/// Groups selected entities by `(kind, owner)` in deterministic `(kind, owner)` order.
+/// Cached snapshot of the stats column so it stays intact while the panel slides out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatsView {
+    pub title: String,
+    pub accent: Option<u8>,
+    pub hovered: bool,
+    pub health: Option<(i32, i32)>,
+    pub rows: Vec<(&'static str, String)>,
+    pub hint: Option<&'static str>,
+}
+
+impl StatsView {
+    fn empty() -> Self {
+        Self {
+            title: "Nothing selected".to_string(),
+            accent: None,
+            hovered: false,
+            health: None,
+            rows: Vec::new(),
+            hint: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UiAction {
+    /// Narrow the selection to this group (or remove it, with `remove`).
+    SelectGroup { kind: UnitKind, owner: u8, remove: bool },
+}
+
+/// Pure hit test, so it can be tested without a window.
+pub fn tile_hit(tiles: &[Rectangle], p: Vector2) -> Option<usize> {
+    tiles.iter().position(|r| contains(*r, p))
+}
+
+/// Groups selected entities by `(kind, owner)`, sorted weakest-to-strongest (left to right)
+/// with `(kind, owner)` as a deterministic tie-breaker.
 pub fn group_selection(entities: &[Entity], world: &World) -> Vec<PortraitGroup> {
     let mut groups: Vec<PortraitGroup> = Vec::new();
     for &entity in entities {
@@ -33,18 +71,146 @@ pub fn group_selection(entities: &[Entity], world: &World) -> Vec<PortraitGroup>
             groups.push(PortraitGroup { kind, owner, count: 1 });
         }
     }
-    groups.sort_by_key(|g| (g.kind, g.owner));
+    groups.sort_by_key(|g| (g.kind.def().strength(), g.kind, g.owner));
     groups
 }
 
-/// Splits the portrait zone into 0..=4 sub-rectangles:
-/// - 0 (or >4, reserved for swatch fallback): empty
+/// Pure builder for the stats column. Only adds rows for components that exist on the unit(s).
+pub fn build_stats(
+    entities: &[Entity],
+    world: &World,
+    groups: &[PortraitGroup],
+    hovered: Option<PortraitGroup>,
+) -> StatsView {
+    if entities.is_empty() {
+        return StatsView::empty();
+    }
+
+    // Hovering a portrait tile in a multi-group selection previews that group's stats
+    if groups.len() > 1 {
+        if let Some(g) = hovered {
+            let matching: Vec<Entity> = entities
+                .iter()
+                .copied()
+                .filter(|&e| {
+                    world.kinds.get(e) == Some(&g.kind)
+                        && world.owners.get(e).map(|o| o.0) == Some(g.owner)
+                })
+                .collect();
+            if !matching.is_empty() {
+                let title = if matching.len() == 1 {
+                    g.kind.def().name.to_string()
+                } else {
+                    format!("{} x{}", g.kind.def().name, matching.len())
+                };
+                return StatsView {
+                    title,
+                    accent: Some(g.owner),
+                    hovered: true,
+                    health: sum_health(&matching, world),
+                    rows: unit_component_rows(matching[0], world),
+                    hint: Some("Click: isolate  Shift+click: drop"),
+                };
+            }
+        }
+    }
+
+    // Single group (1 unit, or N units of the exact same kind & owner)
+    if groups.len() == 1 {
+        let g = groups[0];
+        let title = if entities.len() == 1 {
+            g.kind.def().name.to_string()
+        } else {
+            format!("{} x{}", g.kind.def().name, entities.len())
+        };
+        return StatsView {
+            title,
+            accent: Some(g.owner),
+            hovered: false,
+            health: sum_health(entities, world),
+            rows: unit_component_rows(entities[0], world),
+            hint: None,
+        };
+    }
+
+    // Mixed army (2+ groups, or entities without UnitKind)
+    let shared_owner = groups
+        .first()
+        .map(|g| g.owner)
+        .filter(|&o| groups.iter().all(|g| g.owner == o));
+    let mut rows = Vec::new();
+    if !groups.is_empty() {
+        rows.push(("Types", groups.len().to_string()));
+    }
+    let hint = (groups.len() > 1).then_some("Hover portrait to inspect");
+
+    StatsView {
+        title: format!("{} units", entities.len()),
+        accent: shared_owner,
+        hovered: false,
+        health: sum_health(entities, world),
+        rows,
+        hint,
+    }
+}
+
+fn sum_health(entities: &[Entity], world: &World) -> Option<(i32, i32)> {
+    let mut any = false;
+    let mut cur = 0;
+    let mut max = 0;
+    for &e in entities {
+        if let Some(h) = world.healths.get(e) {
+            any = true;
+            cur += h.current.max(0);
+            max += h.max;
+        }
+    }
+    any.then_some((cur, max))
+}
+
+/// Component-driven stat rows for a single representative unit.
+/// Future components (Weapon, Kills, Ammo, Fuel) slot in here as one `if let Some(...)` each.
+fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(speed) = world.speeds.get(e) {
+        rows.push(("Speed", format!("{:.1}", speed.0)));
+    }
+    rows
+}
+
+/// Color for a health bar based on current/max ratio.
+pub fn hp_color(current: i32, max: i32) -> Color {
+    let ratio = if max > 0 {
+        (current as f32 / max as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if ratio > 0.5 {
+        Color::new(64, 210, 96, 255)
+    } else if ratio >= 0.25 {
+        Color::new(235, 195, 52, 255)
+    } else {
+        Color::new(225, 68, 68, 255)
+    }
+}
+
+/// How wide the portrait zone is for `n` groups, and how many tiles fit at most.
+pub fn portrait_extent(side: f32, n: usize, max_w: f32) -> (f32, usize) {
+    let tile = (side / 2.0).floor().max(1.0);
+    let max_cols = ((max_w / tile).floor() as usize).max(2);
+    let capacity = max_cols * 2;
+    let shown = n.min(capacity);
+    let w = if shown <= 4 { side } else { ((shown + 1) / 2) as f32 * tile };
+    (w, capacity)
+}
+
+/// Splits the portrait zone into `n` sub-rectangles (callers clamp `n` to layout capacity):
+/// - 0: empty
 /// - 1: full portrait zone
 /// - 2: two horizontal halves (left, right)
-/// - 3: 2x2 grid with top-left, top-right, bottom-left occupied
-/// - 4: full 2x2 grid
-pub fn portrait_tiles(zone: Rectangle, count: usize) -> Vec<Rectangle> {
-    match count {
+/// - 3+: 2-row column-major grid (`col = i / 2`, `row = i % 2`) with constant tile size
+pub fn portrait_tiles(zone: Rectangle, n: usize) -> Vec<Rectangle> {
+    match n {
         0 => Vec::new(),
         1 => vec![zone],
         2 => {
@@ -55,27 +221,23 @@ pub fn portrait_tiles(zone: Rectangle, count: usize) -> Vec<Rectangle> {
                 Rectangle::new(zone.x + zone.width - w, zone.y, w, zone.height),
             ]
         }
-        3 | 4 => {
-            let gap = (zone.width.min(zone.height) / 50.0).floor().max(1.0) * 2.0;
-            let w = ((zone.width - gap) / 2.0).floor().max(1.0);
-            let h = ((zone.height - gap) / 2.0).floor().max(1.0);
-            let x1 = zone.x + zone.width - w;
-            let y1 = zone.y + zone.height - h;
-            let mut tiles = vec![
-                Rectangle::new(zone.x, zone.y, w, h),
-                Rectangle::new(x1, zone.y, w, h),
-                Rectangle::new(zone.x, y1, w, h),
-            ];
-            if count == 4 {
-                tiles.push(Rectangle::new(x1, y1, w, h));
-            }
-            tiles
+        _ => {
+            let tile = (zone.height / 2.0).floor().max(1.0);
+            (0..n)
+                .map(|i| {
+                    Rectangle::new(
+                        zone.x + (i / 2) as f32 * tile,
+                        zone.y + (i % 2) as f32 * tile,
+                        tile,
+                        tile,
+                    )
+                })
+                .collect()
         }
-        _ => Vec::new(),
     }
 }
 
-/// All panel rectangles in window pixels, computed from the window size alone.
+/// All panel rectangles in window pixels, computed from the window size and group count alone.
 #[derive(Clone, Copy)]
 pub struct Layout {
     pub scale: i32,
@@ -83,11 +245,12 @@ pub struct Layout {
     pub portrait: Rectangle,
     pub stats: Rectangle,
     pub actions: Rectangle,
+    pub capacity: usize,
 }
 
 impl Layout {
     /// `slide`: 0.0 = fully hidden below the window, 1.0 = fully shown.
-    pub fn new(win_w: f32, win_h: f32, slide: f32) -> Self {
+    pub fn new(win_w: f32, win_h: f32, slide: f32, groups: usize) -> Self {
         let scale = (win_h as i32 / REF_HEIGHT).max(1);
         let h = ((win_h * PANEL_FRACTION) as i32 / scale).max(1) * scale;
         let h = h as f32;
@@ -99,13 +262,18 @@ impl Layout {
         let side = (h - 2.0 * pad).max(1.0);
         let top = panel.y + pad;
 
-        let portrait = Rectangle::new(pad, top, side, side);
-
         // 3 columns x 2 rows of square buttons
         let btn = ((side - gap) / 2.0).max(1.0);
         let actions_w = 3.0 * btn + 2.0 * gap;
         let actions = Rectangle::new(win_w - pad - actions_w, top, actions_w, side);
 
+        let portrait_x = pad;
+        let max_w = (actions.x - pad - portrait_x - (MIN_STATS_W * scale) as f32 - pad).max(side);
+        let tile = (side / 2.0).floor().max(1.0);
+        let capped_max_w = max_w.min((MAX_PORTRAIT_TILES / 2) as f32 * tile);
+        let (portrait_w, capacity) = portrait_extent(side, groups, capped_max_w);
+
+        let portrait = Rectangle::new(portrait_x, top, portrait_w, side);
         let stats_x = portrait.x + portrait.width + pad;
         let stats_w = (actions.x - pad - stats_x).max(0.0);
         let stats = Rectangle::new(stats_x, top, stats_w, side);
@@ -119,6 +287,7 @@ impl Layout {
             portrait: shift(portrait),
             stats: shift(stats),
             actions: shift(actions),
+            capacity,
         }
     }
 }
@@ -130,8 +299,10 @@ pub fn contains(r: Rectangle, p: Vector2) -> bool {
 pub struct Ui {
     slide: f32,                 // 0..1 linear progress
     hide_timer: f32,
-    shown_count: usize,         // last non-empty selection size, drawn while sliding out
     groups: Vec<PortraitGroup>, // last non-empty portrait groups, kept while sliding out
+    stats: StatsView,           // last non-empty stats snapshot, kept while sliding out
+    interactive: bool,          // false while sliding out so stale cached groups aren't clickable
+    hover_tile: Option<usize>,
 }
 
 impl Ui {
@@ -139,8 +310,10 @@ impl Ui {
         Ui {
             slide: 0.0,
             hide_timer: HIDE_DELAY,
-            shown_count: 0,
             groups: Vec::new(),
+            stats: StatsView::empty(),
+            interactive: false,
+            hover_tile: None,
         }
     }
 
@@ -150,25 +323,31 @@ impl Ui {
     }
 
     fn layout(&self, win: Vector2) -> Layout {
-        Layout::new(win.x, win.y, self.eased())
+        Layout::new(win.x, win.y, self.eased(), self.groups.len())
+    }
+
+    /// Number of groups rendered as 3D portraits (when overflowing capacity, the last tile is `+N`).
+    fn rendered_group_count(&self, capacity: usize) -> usize {
+        if self.groups.len() > capacity {
+            capacity.saturating_sub(1)
+        } else {
+            self.groups.len()
+        }
     }
 
     /// Call once per frame with real frame time. `pinned` is for things that keep
     /// the panel open without a selection (the build menu, later).
-    pub fn update(
-        &mut self,
-        dt: f32,
-        selected: usize,
-        groups: Vec<PortraitGroup>,
-        pinned: bool,
-    ) {
-        if !groups.is_empty() {
-            self.groups = groups;
+    pub fn update(&mut self, dt: f32, selected: &[Entity], world: &World, pinned: bool) {
+        self.interactive = !selected.is_empty();
+        if !selected.is_empty() {
+            let groups = group_selection(selected, world);
+            let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
+            self.stats = build_stats(selected, world, &groups, hovered);
+            if !groups.is_empty() {
+                self.groups = groups;
+            }
         }
-        let wanted = selected > 0 || pinned;
-        if selected > 0 {
-            self.shown_count = selected;
-        }
+        let wanted = !selected.is_empty() || pinned;
         if wanted {
             self.hide_timer = 0.0;
         } else {
@@ -183,39 +362,81 @@ impl Ui {
         self.slide > 0.0
     }
 
-    pub fn portrait_groups(&self) -> &[PortraitGroup] {
-        &self.groups
+    /// The `(kind, owner)` of the portrait tile currently under the cursor, if interactive.
+    pub fn hovered_group(&self) -> Option<(UnitKind, u8)> {
+        if !self.interactive {
+            return None;
+        }
+        self.hover_tile
+            .and_then(|i| self.groups.get(i))
+            .map(|g| (g.kind, g.owner))
     }
 
-    /// Sub-rectangles for the currently displayed portrait groups, or empty while hidden.
-    pub fn portrait_tiles(&self, win: Vector2) -> Vec<Rectangle> {
+    /// Groups to render into 3D portrait textures this frame (empty when hidden).
+    pub fn rendered_portrait_groups(&self, win: Vector2) -> &[PortraitGroup] {
+        if !self.is_visible() {
+            return &[];
+        }
+        let cap = self.layout(win).capacity;
+        &self.groups[..self.rendered_group_count(cap)]
+    }
+
+    /// Sub-rectangles corresponding 1-to-1 with `rendered_portrait_groups(win)`.
+    pub fn rendered_portrait_tiles(&self, win: Vector2) -> Vec<Rectangle> {
         if !self.is_visible() {
             return Vec::new();
         }
         let l = self.layout(win);
-        portrait_tiles(l.portrait, self.groups.len())
+        let shown = self.groups.len().min(l.capacity);
+        let mut tiles = portrait_tiles(l.portrait, shown);
+        if self.groups.len() > l.capacity {
+            tiles.pop(); // last tile is reserved for the +N overflow indicator
+        }
+        tiles
     }
 
     pub fn wants_mouse(&self, mouse: Vector2, win: Vector2) -> bool {
         self.slide > 0.0 && contains(self.layout(win).panel, mouse)
     }
 
-    /// Call once per frame, before anything else reads the input.
-    /// Presses over the panel are swallowed. Releases pass through (see rule 2).
-    pub fn filter_input(&self, input: &mut FrameInput) {
-        if self.wants_mouse(input.mouse_pos, input.window_size) {
-            input.left_pressed = false;
-            input.right_pressed = false;
-            input.scroll = 0.0; // later: scrolling inside lists
+    /// Call once per frame, first. Returns a UI action if a widget was clicked,
+    /// and swallows presses that land on the panel. Releases pass through (see rule 2).
+    pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
+        let win = input.window_size;
+        self.hover_tile = None;
+
+        if !self.wants_mouse(input.mouse_pos, win) {
+            return None;
         }
+
+        let mut action = None;
+        if self.interactive {
+            // Hit-test only clickable portrait tiles (excludes any +N overflow tile)
+            let tiles = self.rendered_portrait_tiles(win);
+            self.hover_tile = tile_hit(&tiles, input.mouse_pos);
+            if let (Some(i), true) = (self.hover_tile, input.left_pressed) {
+                if let Some(g) = self.groups.get(i) {
+                    action = Some(UiAction::SelectGroup {
+                        kind: g.kind,
+                        owner: g.owner,
+                        remove: input.shift_down,
+                    });
+                }
+            }
+        }
+
+        // Swallow presses after reading them
+        input.left_pressed = false;
+        input.right_pressed = false;
+        input.scroll = 0.0; // later: scrolling inside lists
+        action
     }
 
-    pub fn draw(&self, d: &mut impl RaylibDraw, win: Vector2) {
+    pub fn draw(&self, d: &mut RaylibDrawHandle, win: Vector2) {
         if self.slide <= 0.0 {
             return;
         }
         let l = self.layout(win);
-        let fs = 8 * l.scale; // font size, a multiple of the scale keeps text crisp
 
         d.draw_rectangle_rec(l.panel, Color::new(24, 28, 36, 255));
         d.draw_rectangle(
@@ -236,32 +457,32 @@ impl Ui {
             );
         }
 
-        let title = if self.shown_count == 0 {
-            "Nothing selected".to_string()
-        } else {
-            format!("{} selected", self.shown_count)
-        };
-        d.draw_text(
-            &title,
-            l.stats.x as i32 + 4 * l.scale,
-            l.stats.y as i32 + 4 * l.scale,
-            fs,
-            Color::RAYWHITE,
-        );
+        draw_stats(d, l.stats, l.scale, &self.stats);
     }
 
-    /// Drawn after the portrait textures are blitted: per-tile frames (for splits) and count badges.
+    /// Drawn after the portrait textures are blitted: per-tile frames, hover highlight,
+    /// count badges, and the `+N` tile when groups exceed layout capacity.
     pub fn draw_portrait_overlays(&self, d: &mut RaylibDrawHandle, win: Vector2) {
         if !self.is_visible() {
             return;
         }
         let l = self.layout(win);
-        let tiles = portrait_tiles(l.portrait, self.groups.len());
+        let shown = self.groups.len().min(l.capacity);
+        let tiles = portrait_tiles(l.portrait, shown);
+        let rendered = self.rendered_group_count(l.capacity);
         let fs = 5 * l.scale;
         let pad = 2 * l.scale;
 
-        for (tile, group) in tiles.iter().zip(self.groups.iter()) {
-            if tiles.len() > 1 {
+        for (i, (tile, group)) in tiles[..rendered].iter().zip(self.groups.iter()).enumerate() {
+            if self.hover_tile == Some(i) {
+                d.draw_rectangle_lines(
+                    tile.x as i32,
+                    tile.y as i32,
+                    tile.width as i32,
+                    tile.height as i32,
+                    Color::YELLOW,
+                );
+            } else if tiles.len() > 1 {
                 d.draw_rectangle_lines(
                     tile.x as i32,
                     tile.y as i32,
@@ -285,6 +506,105 @@ impl Ui {
                 d.draw_text(&label, bx, by, fs, Color::RAYWHITE);
             }
         }
+
+        // Overflow +N indicator on the final tile when groups.len() > capacity
+        if self.groups.len() > l.capacity {
+            if let Some(tile) = tiles.last() {
+                let hidden = self.groups.len() - l.capacity + 1;
+                let label = format!("+{hidden}");
+                let overflow_fs = 7 * l.scale;
+                let tw = d.measure_text(&label, overflow_fs);
+                d.draw_rectangle_rec(*tile, Color::new(30, 36, 48, 255));
+                d.draw_rectangle_lines(
+                    tile.x as i32,
+                    tile.y as i32,
+                    tile.width as i32,
+                    tile.height as i32,
+                    Color::new(60, 70, 88, 255),
+                );
+                d.draw_text(
+                    &label,
+                    (tile.x + (tile.width - tw as f32) * 0.5).round() as i32,
+                    (tile.y + (tile.height - overflow_fs as f32) * 0.5).round() as i32,
+                    overflow_fs,
+                    Color::LIGHTGRAY,
+                );
+            }
+        }
+    }
+}
+
+fn draw_stats(d: &mut RaylibDrawHandle, zone: Rectangle, scale: i32, stats: &StatsView) {
+    let pad = 4 * scale;
+    let x = zone.x as i32 + pad;
+    let max_w = (zone.width as i32 - 2 * pad).max(0);
+    let bottom = (zone.y + zone.height) as i32 - pad;
+    if max_w <= 0 {
+        return;
+    }
+
+    let mut y = zone.y as i32 + pad;
+
+    // 1. Title row (with optional owner-colored pip)
+    let title_fs = 8 * scale;
+    let mut title_x = x;
+    if let Some(owner) = stats.accent {
+        let pip = 5 * scale;
+        let pip_y = y + (title_fs - pip) / 2;
+        d.draw_rectangle(x, pip_y, pip, pip, owner_color_by_id(owner));
+        title_x += pip + 3 * scale;
+    }
+    let title_color = if stats.hovered { Color::YELLOW } else { Color::RAYWHITE };
+    d.draw_text(&stats.title, title_x, y, title_fs, title_color);
+    y += title_fs + 3 * scale;
+
+    // 2. Health bar (only when Health component is present)
+    if let Some((cur, max)) = stats.health {
+        let bar_h = 8 * scale;
+        if y + bar_h <= bottom {
+            let bar_w = max_w.min(110 * scale);
+            let fill_w = if max > 0 {
+                ((cur.clamp(0, max) as f32 / max as f32) * bar_w as f32).round() as i32
+            } else {
+                0
+            };
+            d.draw_rectangle(x, y, bar_w, bar_h, Color::new(14, 18, 24, 255));
+            if fill_w > 0 {
+                d.draw_rectangle(x, y, fill_w, bar_h, hp_color(cur, max));
+            }
+            d.draw_rectangle_lines(x, y, bar_w, bar_h, Color::new(60, 70, 88, 255));
+
+            let hp_fs = 5 * scale;
+            let label = format!("{cur} / {max}");
+            let tw = d.measure_text(&label, hp_fs);
+            let tx = x + (bar_w - tw) / 2;
+            let ty = y + (bar_h - hp_fs) / 2;
+            // Subtle drop shadow keeps white text readable over bright green/yellow bars
+            d.draw_text(&label, tx + scale, ty + scale, hp_fs, Color::new(10, 12, 16, 200));
+            d.draw_text(&label, tx, ty, hp_fs, Color::RAYWHITE);
+
+            y += bar_h + 4 * scale;
+        }
+    }
+
+    // 3. Component stat rows
+    let row_fs = 6 * scale;
+    let row_step = 8 * scale;
+    for (label, value) in &stats.rows {
+        if y + row_fs > bottom {
+            break;
+        }
+        let line = format!("{label}: {value}");
+        d.draw_text(&line, x, y, row_fs, Color::new(190, 200, 214, 255));
+        y += row_step;
+    }
+
+    // 4. Optional footer hint (only drawn if it fits inside the stats box)
+    if let Some(hint) = stats.hint {
+        let hint_fs = 5 * scale;
+        if y + hint_fs <= bottom && d.measure_text(hint, hint_fs) <= max_w {
+            d.draw_text(hint, x, bottom - hint_fs, hint_fs, Color::new(125, 138, 158, 255));
+        }
     }
 }
 
@@ -295,36 +615,245 @@ mod tests {
     use crate::sim::components::Position;
 
     #[test]
+    fn stats_single_unit_shows_name_health_and_speed() {
+        let mut w = World::new();
+        let e = w.spawn_unit(UnitKind::HeavyTank, Position { x: -10.5, z: -8.5 }, 0);
+        w.healths.get_mut(e).unwrap().current = 120;
+
+        let groups = group_selection(&[e], &w);
+        let stats = build_stats(&[e], &w, &groups, None);
+
+        assert_eq!(stats.title, "Heavy Tank");
+        assert_eq!(stats.accent, Some(0));
+        assert!(!stats.hovered);
+        assert_eq!(stats.health, Some((120, 360)));
+        assert_eq!(stats.rows, vec![("Speed", "1.6".to_string())]);
+        assert_eq!(stats.hint, None);
+    }
+
+    #[test]
+    fn stats_omits_rows_for_missing_components() {
+        let mut w = World::new();
+        let e = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        w.healths.remove(e);
+        w.speeds.remove(e);
+
+        let groups = group_selection(&[e], &w);
+        let stats = build_stats(&[e], &w, &groups, None);
+
+        assert_eq!(stats.title, "Scout");
+        assert_eq!(stats.health, None);
+        assert!(stats.rows.is_empty());
+    }
+
+    #[test]
+    fn stats_multi_group_sums_hp_and_previews_hovered_group() {
+        let mut w = World::new();
+        let p = Position { x: -10.5, z: -8.5 };
+        let s1 = w.spawn_unit(UnitKind::Scout, p, 0);
+        let s2 = w.spawn_unit(UnitKind::Scout, p, 0);
+        let h1 = w.spawn_unit(UnitKind::HeavyTank, p, 0);
+        w.healths.get_mut(s1).unwrap().current = 40;
+
+        let sel = [s1, s2, h1];
+        let groups = group_selection(&sel, &w);
+
+        // Unhovered: aggregate army stats
+        let overview = build_stats(&sel, &w, &groups, None);
+        assert_eq!(overview.title, "3 units");
+        assert!(!overview.hovered);
+        assert_eq!(overview.health, Some((40 + 60 + 360, 60 + 60 + 360)));
+        assert_eq!(overview.rows, vec![("Types", "2".to_string())]);
+        assert!(overview.hint.is_some());
+
+        // Hovering the Scout portrait previews just the Scout group
+        let scout_preview = build_stats(&sel, &w, &groups, Some(groups[0]));
+        assert_eq!(scout_preview.title, "Scout x2");
+        assert!(scout_preview.hovered);
+        assert_eq!(scout_preview.health, Some((40 + 60, 60 + 60)));
+        assert_eq!(scout_preview.rows, vec![("Speed", "5.0".to_string())]);
+    }
+
+    #[test]
+    fn hp_color_transitions_green_yellow_red() {
+        let green = hp_color(100, 100);
+        let yellow = hp_color(50, 100);
+        let red = hp_color(20, 100);
+        assert!(green.g > green.r, "high HP should be green");
+        assert!(yellow.r > 200 && yellow.g > 150, "mid HP should be yellow");
+        assert!(red.r > red.g, "low HP should be red");
+        assert_eq!(hp_color(-10, 100), red);
+    }
+
+    #[test]
+    fn zone_grows_after_four_groups_and_never_shrinks_tiles() {
+        let side = 104.0;
+        let (w4, _) = portrait_extent(side, 4, 1000.0);
+        let (w5, _) = portrait_extent(side, 5, 1000.0);
+        let (w8, _) = portrait_extent(side, 8, 1000.0);
+        assert_eq!(w4, side); // continuous at the boundary
+        assert!(w5 > w4 && w8 > w5);
+        let t = portrait_tiles(Rectangle::new(0.0, 0.0, w8, side), 8);
+        assert!(t.iter().all(|r| r.width == 52.0 && r.height == 52.0));
+    }
+
+    #[test]
+    fn width_is_capped_and_reports_capacity() {
+        let (w, cap) = portrait_extent(104.0, 40, 208.0); // room for 4 columns
+        assert_eq!(cap, 8);
+        assert!(w <= 208.0);
+    }
+
+    #[test]
+    fn tiles_keep_their_slot_when_a_group_is_added() {
+        let zone = Rectangle::new(0.0, 0.0, 104.0, 104.0);
+        let four = portrait_tiles(zone, 4);
+        let five = portrait_tiles(Rectangle::new(0.0, 0.0, 156.0, 104.0), 5);
+        for i in 0..4 {
+            assert_eq!((four[i].x, four[i].y), (five[i].x, five[i].y));
+        }
+    }
+
+    #[test]
+    fn overflow_tile_is_not_clickable_and_reduces_rendered_groups() {
+        let win = Vector2::new(640.0, 360.0);
+        let mut w = World::new();
+        let p = Position { x: -10.5, z: -8.5 };
+        // Spawn 20 distinct (kind, owner) groups (exceeds MAX_PORTRAIT_TILES = 16)
+        let entities: Vec<Entity> = (0..20u8)
+            .map(|owner| w.spawn_unit(UnitKind::Scout, p, owner))
+            .collect();
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &entities, &w, false);
+        }
+
+        let l = ui.layout(win);
+        assert!(l.capacity <= MAX_PORTRAIT_TILES);
+        assert_eq!(ui.rendered_portrait_groups(win).len(), l.capacity - 1);
+        assert_eq!(ui.rendered_portrait_tiles(win).len(), l.capacity - 1);
+
+        // Click on the last (+N) tile must do nothing
+        let all_tiles = portrait_tiles(l.portrait, l.capacity);
+        let overflow_tile = all_tiles.last().unwrap();
+        let mut click = FrameInput {
+            mouse_pos: Vector2::new(
+                overflow_tile.x + overflow_tile.width * 0.5,
+                overflow_tile.y + overflow_tile.height * 0.5,
+            ),
+            window_size: win,
+            pan: Vector2::zero(),
+            scroll: 0.0,
+            left_pressed: true,
+            left_released: false,
+            right_pressed: false,
+            shift_down: false,
+            debug_damage_pressed: false,
+        };
+        assert_eq!(ui.handle_input(&mut click), None);
+        assert!(!click.left_pressed);
+    }
+
+    #[test]
+    fn tile_hit_finds_the_right_tile() {
+        let tiles = [
+            Rectangle::new(0.0, 0.0, 10.0, 20.0),
+            Rectangle::new(10.0, 0.0, 10.0, 20.0),
+        ];
+        assert_eq!(tile_hit(&tiles, Vector2::new(5.0, 5.0)), Some(0));
+        assert_eq!(tile_hit(&tiles, Vector2::new(10.0, 5.0)), Some(1)); // shared edge belongs to the right tile
+        assert_eq!(tile_hit(&tiles, Vector2::new(25.0, 5.0)), None);
+    }
+
+    #[test]
+    fn handle_input_clicks_tile_and_ignores_stale_slide_out() {
+        let win = Vector2::new(1280.0, 720.0);
+        let mut w = World::new();
+        let p = Position { x: -10.5, z: -8.5 };
+        let sel = [
+            w.spawn_unit(UnitKind::Scout, p, 0),
+            w.spawn_unit(UnitKind::Scout, p, 0),
+            w.spawn_unit(UnitKind::MediumTank, p, 0),
+        ];
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &sel, &w, false);
+        }
+
+        let tiles = ui.rendered_portrait_tiles(win);
+        let tank_center = Vector2::new(
+            tiles[1].x + tiles[1].width * 0.5,
+            tiles[1].y + tiles[1].height * 0.5,
+        );
+        let mut click = FrameInput {
+            mouse_pos: tank_center,
+            window_size: win,
+            pan: Vector2::zero(),
+            scroll: 1.0,
+            left_pressed: true,
+            left_released: false,
+            right_pressed: false,
+            shift_down: false,
+            debug_damage_pressed: false,
+        };
+        assert_eq!(
+            ui.handle_input(&mut click),
+            Some(UiAction::SelectGroup { kind: UnitKind::MediumTank, owner: 0, remove: false })
+        );
+        assert_eq!(ui.hovered_group(), Some((UnitKind::MediumTank, 0)));
+        assert!(!click.left_pressed, "panel must swallow press");
+        assert_eq!(click.scroll, 0.0);
+
+        // Shift-click removes the group
+        click.left_pressed = true;
+        click.shift_down = true;
+        assert_eq!(
+            ui.handle_input(&mut click),
+            Some(UiAction::SelectGroup { kind: UnitKind::MediumTank, owner: 0, remove: true })
+        );
+
+        // Once selection empties (sliding out), clicks on stale tiles must do nothing
+        ui.update(1.0 / 60.0, &[], &w, false);
+        click.left_pressed = true;
+        click.shift_down = false;
+        assert_eq!(ui.handle_input(&mut click), None);
+        assert_eq!(ui.hovered_group(), None);
+        assert!(!click.left_pressed, "visible sliding panel still swallows presses");
+    }
+
+    #[test]
     fn zones_fit_inside_the_panel_and_do_not_overlap() {
         for (w, h) in [(640.0, 360.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
-            let l = Layout::new(w, h, 1.0);
-            let inside = |r: Rectangle| {
-                r.x >= l.panel.x
-                    && r.y >= l.panel.y
-                    && r.x + r.width <= l.panel.x + l.panel.width
-                    && r.y + r.height <= l.panel.y + l.panel.height
-            };
-            assert!(inside(l.portrait) && inside(l.stats) && inside(l.actions), "{w}x{h}");
-            assert!(l.portrait.x + l.portrait.width <= l.stats.x, "{w}x{h}");
-            assert!(l.stats.x + l.stats.width <= l.actions.x, "{w}x{h}");
-            assert_eq!(l.panel.y + l.panel.height, h);
+            for groups in [0, 1, 2, 4, 5, 8, 20] {
+                let l = Layout::new(w, h, 1.0, groups);
+                let inside = |r: Rectangle| {
+                    r.x >= l.panel.x
+                        && r.y >= l.panel.y
+                        && r.x + r.width <= l.panel.x + l.panel.width
+                        && r.y + r.height <= l.panel.y + l.panel.height
+                };
+                assert!(inside(l.portrait) && inside(l.stats) && inside(l.actions), "{w}x{h} g={groups}");
+                assert!(l.portrait.x + l.portrait.width <= l.stats.x, "{w}x{h} g={groups}");
+                assert!(l.stats.x + l.stats.width <= l.actions.x, "{w}x{h} g={groups}");
+                assert!(l.stats.width >= (MIN_STATS_W * l.scale) as f32, "{w}x{h} g={groups}");
+                assert_eq!(l.panel.y + l.panel.height, h);
+            }
         }
     }
 
     #[test]
     fn portrait_tiles_fit_without_overlap_and_preserve_integer_scale() {
         for (w, h) in [(640.0, 360.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
-            let l = Layout::new(w, h, 1.0);
-            let zone = l.portrait;
+            for count in [1usize, 2, 3, 4, 5, 7, 8] {
+                let l = Layout::new(w, h, 1.0, count);
+                let zone = l.portrait;
+                let shown = count.min(l.capacity);
+                let tiles = portrait_tiles(zone, shown);
+                assert_eq!(tiles.len(), shown, "{w}x{h} count={count}");
 
-            assert!(portrait_tiles(zone, 0).is_empty());
-            assert!(portrait_tiles(zone, 5).is_empty());
-
-            for count in 1..=MAX_PORTRAIT_GROUPS {
-                let tiles = portrait_tiles(zone, count);
-                assert_eq!(tiles.len(), count, "{w}x{h} count={count}");
-
-                let expected_res = if count == 1 { PORTRAIT_RES_SINGLE } else { PORTRAIT_RES_MULTI };
+                let expected_res = if shown == 1 { PORTRAIT_RES_SINGLE } else { PORTRAIT_RES_MULTI };
                 let expected_px = (expected_res * l.scale) as f32;
 
                 for (i, a) in tiles.iter().enumerate() {
@@ -362,7 +891,7 @@ mod tests {
         let mut selected = Vec::new();
         // Add in mixed order: 3 Tanks (owner 0), 7 Scouts (owner 0), 1 Scout (owner 1)
         for _ in 0..3 {
-            selected.push(w.spawn_unit(UnitKind::Tank, p, 0));
+            selected.push(w.spawn_unit(UnitKind::MediumTank, p, 0));
         }
         selected.push(w.spawn_unit(UnitKind::Scout, p, 1));
         for _ in 0..7 {
@@ -375,53 +904,88 @@ mod tests {
             vec![
                 PortraitGroup { kind: UnitKind::Scout, owner: 0, count: 7 },
                 PortraitGroup { kind: UnitKind::Scout, owner: 1, count: 1 },
-                PortraitGroup { kind: UnitKind::Tank, owner: 0, count: 3 },
+                PortraitGroup { kind: UnitKind::MediumTank, owner: 0, count: 3 },
             ]
         );
+    }
+
+    #[test]
+    fn group_selection_sorts_weakest_left_to_strongest_right() {
+        let mut w = World::new();
+        let p = Position { x: -10.5, z: -8.5 };
+        // Deliberately scrambled spawn/selection order
+        let sel = [
+            w.spawn_unit(UnitKind::HeavyTank, p, 0),
+            w.spawn_unit(UnitKind::LightTank, p, 0),
+            w.spawn_unit(UnitKind::Scout, p, 0),
+            w.spawn_unit(UnitKind::MediumTank, p, 0),
+            w.spawn_unit(UnitKind::Soldier, p, 0),
+        ];
+
+        let groups = group_selection(&sel, &w);
+        let strengths: Vec<i32> = groups.iter().map(|g| g.kind.def().strength()).collect();
+        assert!(strengths.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        let l = Layout::new(1280.0, 720.0, 1.0, groups.len());
+        let tiles = portrait_tiles(l.portrait, groups.len());
+        // Weakest (Scout) is in the leftmost column; strongest (HeavyTank) is in the rightmost column
+        assert!(tiles.first().unwrap().x < tiles.last().unwrap().x);
+        assert_eq!(groups.first().unwrap().kind, UnitKind::Scout);
+        assert_eq!(groups.last().unwrap().kind, UnitKind::HeavyTank);
     }
 
     #[test]
     fn panel_hides_and_shows_with_selection() {
         let win = Vector2::new(1280.0, 720.0);
         let low = Vector2::new(640.0, 710.0); // inside the panel area when shown
+        let mut w = World::new();
+        let sel = [
+            w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0),
+            w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0),
+        ];
+
         let mut ui = Ui::new();
         assert!(!ui.wants_mouse(low, win), "hidden panel must not block");
 
         // Stays completely hidden at startup with nothing selected
         for _ in 0..30 {
-            ui.update(1.0 / 60.0, 0, vec![], false);
+            ui.update(1.0 / 60.0, &[], &w, false);
             assert!(!ui.wants_mouse(low, win), "panel must not peek on startup");
         }
 
-        let groups = vec![PortraitGroup { kind: UnitKind::Scout, owner: 0, count: 2 }];
         for _ in 0..60 {
-            ui.update(1.0 / 60.0, 2, groups.clone(), false);
+            ui.update(1.0 / 60.0, &sel, &w, false);
         }
         assert!(ui.wants_mouse(low, win));
 
         for _ in 0..120 {
-            ui.update(1.0 / 60.0, 0, vec![], false);
+            ui.update(1.0 / 60.0, &[], &w, false);
         }
         assert!(!ui.wants_mouse(low, win));
     }
 
     #[test]
-    fn groups_are_remembered_while_sliding_out() {
+    fn groups_and_stats_are_remembered_while_sliding_out() {
         let win = Vector2::new(1280.0, 720.0);
-        let mut ui = Ui::new();
-        assert!(ui.portrait_tiles(win).is_empty());
-
-        let groups = vec![
-            PortraitGroup { kind: UnitKind::Scout, owner: 0, count: 2 },
-            PortraitGroup { kind: UnitKind::Tank, owner: 0, count: 1 },
+        let mut w = World::new();
+        let p = Position { x: -10.5, z: -8.5 };
+        let sel = [
+            w.spawn_unit(UnitKind::Scout, p, 0),
+            w.spawn_unit(UnitKind::Scout, p, 0),
+            w.spawn_unit(UnitKind::MediumTank, p, 0),
         ];
-        for _ in 0..60 {
-            ui.update(1.0 / 60.0, 3, groups.clone(), false);
-        }
-        assert_eq!(ui.portrait_tiles(win).len(), 2);
 
-        ui.update(1.0 / 60.0, 0, vec![], false); // selection just emptied
-        assert_eq!(ui.portrait_groups(), groups.as_slice());
-        assert_eq!(ui.portrait_tiles(win).len(), 2);
+        let mut ui = Ui::new();
+        assert!(ui.rendered_portrait_tiles(win).is_empty());
+
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &sel, &w, false);
+        }
+        assert_eq!(ui.rendered_portrait_tiles(win).len(), 2);
+        let before = ui.stats.clone();
+
+        ui.update(1.0 / 60.0, &[], &w, false); // selection just emptied
+        assert_eq!(ui.rendered_portrait_tiles(win).len(), 2);
+        assert_eq!(ui.stats, before, "stats snapshot should stay frozen while sliding out");
     }
 }

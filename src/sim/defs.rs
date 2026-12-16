@@ -1,27 +1,47 @@
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum UnitKind {
     Scout,
-    Tank,
+    Soldier,
+    LightTank,
+    MediumTank,
+    HeavyTank,
 }
 
 pub struct UnitDef {
-    #[allow(dead_code)]
     pub name: &'static str,
     pub max_hp: i32,
     pub speed: f32,  // world units per second
     pub radius: f32, // gameplay radius, must be <= 0.5 (pathfinder walks tile centers)
 }
 
+impl UnitDef {
+    /// Relative combat strength for UI ordering (weakest on the left, strongest on the right).
+    /// Currently based on `max_hp`; can incorporate firepower once weapons exist in Phase 3.
+    pub fn strength(&self) -> i32 {
+        self.max_hp
+    }
+}
+
 pub const MAX_UNIT_RADIUS: f32 = 0.5;
 
 impl UnitKind {
-    #[cfg(test)]
-    pub const ALL: [UnitKind; 2] = [UnitKind::Scout, UnitKind::Tank];
+    /// Every kind, for tests and for iterating (spawn menus, build lists) later.
+    #[allow(dead_code)]
+    pub const ALL: [UnitKind; 5] = [
+        UnitKind::Scout,
+        UnitKind::Soldier,
+        UnitKind::LightTank,
+        UnitKind::MediumTank,
+        UnitKind::HeavyTank,
+    ];
 
     pub fn def(self) -> &'static UnitDef {
         match self {
             UnitKind::Scout => &UnitDef { name: "Scout", max_hp: 60, speed: 5.0, radius: 0.35 },
-            UnitKind::Tank => &UnitDef { name: "Tank", max_hp: 200, speed: 2.5, radius: 0.5 },
+            UnitKind::Soldier => &UnitDef { name: "Soldier", max_hp: 100, speed: 3.2, radius: 0.35 },
+            UnitKind::LightTank => &UnitDef { name: "Light Tank", max_hp: 120, speed: 4.0, radius: 0.45 },
+            UnitKind::MediumTank => &UnitDef { name: "Medium Tank", max_hp: 200, speed: 2.5, radius: 0.5 },
+            UnitKind::HeavyTank => &UnitDef { name: "Heavy Tank", max_hp: 360, speed: 1.6, radius: 0.5 }, // heaviest gun in Phase 3
         }
     }
 }
@@ -32,19 +52,24 @@ mod tests {
     use crate::config::SEPARATION_CELL;
 
     #[test]
-    fn radius_and_spatial_cell_invariants() {
-        for kind in UnitKind::ALL {
-            let def = kind.def();
+    fn all_defs_respect_invariants() {
+        for k in UnitKind::ALL {
+            let d = k.def();
             assert!(
-                def.radius <= MAX_UNIT_RADIUS && def.radius <= 0.5,
-                "{} radius {} exceeds cap",
-                def.name,
-                def.radius
+                d.radius > 0.0 && d.radius <= MAX_UNIT_RADIUS && d.radius <= 0.5,
+                "{}",
+                d.name
             );
+            assert!(d.max_hp > 0 && d.speed > 0.0, "{}", d.name);
         }
-        assert!(
-            SEPARATION_CELL >= 2.0 * MAX_UNIT_RADIUS,
-            "SEPARATION_CELL ({SEPARATION_CELL}) must be >= 2 * MAX_UNIT_RADIUS"
-        );
+        assert!(SEPARATION_CELL >= 2.0 * MAX_UNIT_RADIUS);
+    }
+
+    #[test]
+    fn every_kind_has_a_distinct_name() {
+        let mut names: Vec<_> = UnitKind::ALL.iter().map(|k| k.def().name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), UnitKind::ALL.len());
     }
 }
