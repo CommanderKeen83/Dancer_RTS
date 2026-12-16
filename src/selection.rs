@@ -138,6 +138,7 @@ mod tests {
             pan: Vector2::zero(),
             scroll: 0.0,
             left_pressed: false,
+            left_down: false,
             left_released: false,
             right_pressed: false,
             shift_down: false,

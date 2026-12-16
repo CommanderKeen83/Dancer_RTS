@@ -1,4 +1,6 @@
-use super::components::{MoveTarget, Position};
+use std::collections::VecDeque;
+
+use super::components::{MoveQueue, MoveTarget, Position};
 use super::defs::MAX_UNIT_RADIUS;
 use super::ecs::Entity;
 use super::World;
@@ -6,20 +8,20 @@ use super::World;
 const FORMATION_SPACING: f32 = 1.5;
 
 pub enum Command {
-    Move { units: Vec<Entity>, target: Position },
+    Move { units: Vec<Entity>, target: Position, append: bool },
     DebugDamage { units: Vec<Entity>, amount: i32 },
 }
 
 pub fn apply(w: &mut World, commands: Vec<Command>) {
     for command in commands {
         match command {
-            Command::Move { units, target } => order_move(w, &units, target),
+            Command::Move { units, target, append } => order_move(w, &units, target, append),
             Command::DebugDamage { units, amount } => apply_debug_damage(w, &units, amount),
         }
     }
 }
 
-fn order_move(w: &mut World, units: &[Entity], target: Position) {
+fn order_move(w: &mut World, units: &[Entity], target: Position, append: bool) {
     // Only units that still exist and can actually move
     let movers: Vec<Entity> = units
         .iter()
@@ -47,8 +49,20 @@ fn order_move(w: &mut World, units: &[Entity], target: Position) {
         let Some(dest) = w.map.nearest_passable(dest) else {
             continue;
         };
-        w.move_targets.insert(e, MoveTarget(dest));
-        w.paths.remove(e); // new order, old route is stale
+
+        if append && w.move_targets.get(e).is_some() {
+            if let Some(queue) = w.move_queues.get_mut(e) {
+                queue.0.push_back(dest);
+            } else {
+                let mut q = VecDeque::new();
+                q.push_back(dest);
+                w.move_queues.insert(e, MoveQueue(q));
+            }
+        } else {
+            w.move_targets.insert(e, MoveTarget(dest));
+            w.paths.remove(e); // new order, old route is stale
+            w.move_queues.remove(e);
+        }
     }
 }
 

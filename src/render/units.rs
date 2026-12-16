@@ -100,6 +100,7 @@ fn draw_unit_outline(d3: &mut impl RaylibDraw3D, kind: UnitKind, ground: Vector3
 }
 
 pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selection: &Selection) {
+    let queue_color = Color::new(80, 210, 110, 255);
     for (e, path) in world.paths.iter() {
         if !selection.contains(e) {
             continue;
@@ -110,6 +111,14 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
             let to = Vector3::new(wp.x, 0.05, wp.z);
             d3.draw_line_3D(from, to, Color::YELLOW);
             from = to;
+        }
+        if let Some(queue) = world.move_queues.get(e) {
+            for wp in &queue.0 {
+                let to = Vector3::new(wp.x, 0.05, wp.z);
+                d3.draw_line_3D(from, to, queue_color);
+                d3.draw_cube(Vector3::new(wp.x, 0.08, wp.z), 0.2, 0.12, 0.2, queue_color);
+                from = to;
+            }
         }
     }
 }

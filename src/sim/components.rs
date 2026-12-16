@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 #[derive(Clone, Copy)]
 pub struct Position {
     pub x: f32,
@@ -31,3 +33,7 @@ pub struct Path {
     pub waypoints: Vec<Position>,
     pub next: usize, // index of the waypoint being walked to
 }
+
+/// Queued destinations (Shift-click waypoints) waiting after the current MoveTarget.
+#[derive(Clone, Default)]
+pub struct MoveQueue(pub VecDeque<Position>);

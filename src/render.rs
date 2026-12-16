@@ -61,6 +61,7 @@ impl Renderer {
         let rl_w = rl.get_screen_width();
         let rl_h = rl.get_screen_height();
         let win = Vector2::new(rl_w as f32, rl_h as f32);
+        let mouse = rl.get_mouse_position();
         let time = rl.get_time() as f32;
         let viewport = Viewport::new(rl_w, rl_h);
         let cam = self.camera.to_raylib();
@@ -103,7 +104,7 @@ impl Renderer {
             d.draw_rectangle(x, y, w, h, Color::new(0, 228, 48, 40));
             d.draw_rectangle_lines(x, y, w, h, Color::GREEN);
         }
-        ui.draw(&mut d, win);
+        ui.draw(&mut d, win, mouse);
         let tiles = ui.rendered_portrait_tiles(win);
         if !tiles.is_empty() {
             self.portraits.draw(&mut d, &tiles);

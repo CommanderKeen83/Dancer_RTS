@@ -20,6 +20,7 @@ pub struct World {
     pub positions: SparseSet<Position>,
     pub prev_positions: SparseSet<PrevPosition>,
     pub move_targets: SparseSet<MoveTarget>,
+    pub move_queues: SparseSet<MoveQueue>,
     pub paths: SparseSet<Path>,
     pub speeds: SparseSet<Speed>,
     pub owners: SparseSet<Owner>,
@@ -36,6 +37,7 @@ impl World {
             positions: SparseSet::new(),
             prev_positions: SparseSet::new(),
             move_targets: SparseSet::new(),
+            move_queues: SparseSet::new(),
             paths: SparseSet::new(),
             speeds: SparseSet::new(),
             owners: SparseSet::new(),
@@ -63,6 +65,7 @@ impl World {
             self.positions.remove(e);
             self.prev_positions.remove(e);
             self.move_targets.remove(e);
+            self.move_queues.remove(e);
             self.paths.remove(e);
             self.speeds.remove(e);
             self.owners.remove(e);
@@ -136,7 +139,7 @@ mod tests {
 
         // tile (24, 21): east of the ridge, south of the lake
         let target = Position { x: 8.5, z: 5.5 };
-        sim.push_command(Command::Move { units: vec![e], target });
+        sim.push_command(Command::Move { units: vec![e], target, append: false });
 
         for _ in 0..600 {
             sim.tick();
@@ -152,6 +155,65 @@ mod tests {
         assert!((p.x - target.x).abs() < 0.01 && (p.z - target.z).abs() < 0.01);
         assert!(sim.world.paths.get(e).is_none());
         assert!(sim.world.move_targets.get(e).is_none());
+    }
+
+    #[test]
+    fn queued_move_commands_visit_each_waypoint_in_order() {
+        let mut sim = Sim {
+            world: World::new(),
+            tick_count: 0,
+            pending_commands: Vec::new(),
+        };
+        let e = sim.world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        let wp_a = Position { x: -7.5, z: -8.5 };
+        let wp_b = Position { x: -7.5, z: -5.5 };
+        let wp_c = Position { x: -10.5, z: -5.5 };
+
+        sim.push_command(Command::Move { units: vec![e], target: wp_a, append: true });
+        sim.push_command(Command::Move { units: vec![e], target: wp_b, append: true });
+        sim.push_command(Command::Move { units: vec![e], target: wp_c, append: true });
+
+        let mut reached_a = false;
+        let mut reached_b = false;
+        for _ in 0..200 {
+            sim.tick();
+            let p = *sim.world.positions.get(e).unwrap();
+            if (p.x - wp_a.x).abs() < 0.15 && (p.z - wp_a.z).abs() < 0.15 {
+                reached_a = true;
+            }
+            if reached_a && (p.x - wp_b.x).abs() < 0.15 && (p.z - wp_b.z).abs() < 0.15 {
+                reached_b = true;
+            }
+        }
+
+        let p = *sim.world.positions.get(e).unwrap();
+        assert!(reached_a, "unit should visit waypoint A first");
+        assert!(reached_b, "unit should visit waypoint B after A");
+        assert!((p.x - wp_c.x).abs() < 0.01 && (p.z - wp_c.z).abs() < 0.01);
+        assert!(sim.world.move_queues.get(e).is_none());
+        assert!(sim.world.move_targets.get(e).is_none());
+        assert!(sim.world.paths.get(e).is_none());
+    }
+
+    #[test]
+    fn non_append_move_clears_existing_move_queue() {
+        let mut sim = Sim {
+            world: World::new(),
+            tick_count: 0,
+            pending_commands: Vec::new(),
+        };
+        let e = sim.world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        sim.push_command(Command::Move { units: vec![e], target: Position { x: -7.5, z: -8.5 }, append: true });
+        sim.push_command(Command::Move { units: vec![e], target: Position { x: -7.5, z: -5.5 }, append: true });
+        sim.tick();
+        assert!(sim.world.move_queues.get(e).is_some());
+
+        let override_target = Position { x: -12.5, z: -8.5 };
+        sim.push_command(Command::Move { units: vec![e], target: override_target, append: false });
+        sim.tick();
+        assert!(sim.world.move_queues.get(e).is_none());
+        let mt = sim.world.move_targets.get(e).unwrap().0;
+        assert_eq!((mt.x, mt.z), (override_target.x, override_target.z));
     }
 
     #[test]
@@ -193,6 +255,7 @@ mod tests {
         let mut w = World::new();
         let e = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
         w.move_targets.insert(e, MoveTarget(Position { x: -8.5, z: -8.5 }));
+        w.move_queues.insert(e, MoveQueue(std::collections::VecDeque::from([Position { x: -6.5, z: -8.5 }])));
         routing::assign_paths(&mut w);
         assert!(w.paths.get(e).is_some());
 
@@ -203,6 +266,7 @@ mod tests {
         assert!(w.positions.get(e).is_none());
         assert!(w.prev_positions.get(e).is_none());
         assert!(w.move_targets.get(e).is_none());
+        assert!(w.move_queues.get(e).is_none());
         assert!(w.paths.get(e).is_none());
         assert!(w.speeds.get(e).is_none());
         assert!(w.owners.get(e).is_none());

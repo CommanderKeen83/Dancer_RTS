@@ -47,6 +47,64 @@ impl StatsView {
 pub enum UiAction {
     /// Narrow the selection to this group (or remove it, with `remove`).
     SelectGroup { kind: UnitKind, owner: u8, remove: bool },
+    Move,
+    Attack,
+    Patrol,
+}
+
+/// Active map-targeting mode armed from the command card (local client state).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PendingOrder {
+    Move,
+}
+
+struct ActionSlot {
+    action: UiAction,
+    label: &'static str,
+    hotkey: &'static str,
+    accent: Color,
+}
+
+/// 3 columns x 2 rows command card (row-major): top row holds Move, Attack, Patrol;
+/// bottom row stays open for future orders (Stop, Hold, abilities).
+const ACTION_SLOTS: [Option<ActionSlot>; 6] = [
+    Some(ActionSlot {
+        action: UiAction::Move,
+        label: "MOV",
+        hotkey: "M",
+        accent: Color::new(80, 210, 110, 255),
+    }),
+    Some(ActionSlot {
+        action: UiAction::Attack,
+        label: "ATK",
+        hotkey: "A",
+        accent: Color::new(230, 82, 82, 255),
+    }),
+    Some(ActionSlot {
+        action: UiAction::Patrol,
+        label: "PAT",
+        hotkey: "P",
+        accent: Color::new(90, 185, 240, 255),
+    }),
+    None,
+    None,
+    None,
+];
+
+/// Pure 3x2 command card button rects inside `zone`, shared by hit-testing and drawing.
+pub fn action_button_rects(zone: Rectangle, scale: i32) -> [Rectangle; 6] {
+    let gap = (4 * scale) as f32;
+    let btn = ((zone.height - gap) / 2.0).floor().max(1.0);
+    std::array::from_fn(|i| {
+        let col = (i % 3) as f32;
+        let row = (i / 3) as f32;
+        Rectangle::new(
+            zone.x + col * (btn + gap),
+            zone.y + row * (btn + gap),
+            btn,
+            btn,
+        )
+    })
 }
 
 /// Pure hit test, so it can be tested without a window.
@@ -263,7 +321,7 @@ impl Layout {
         let top = panel.y + pad;
 
         // 3 columns x 2 rows of square buttons
-        let btn = ((side - gap) / 2.0).max(1.0);
+        let btn = ((side - gap) / 2.0).floor().max(1.0);
         let actions_w = 3.0 * btn + 2.0 * gap;
         let actions = Rectangle::new(win_w - pad - actions_w, top, actions_w, side);
 
@@ -302,7 +360,11 @@ pub struct Ui {
     groups: Vec<PortraitGroup>, // last non-empty portrait groups, kept while sliding out
     stats: StatsView,           // last non-empty stats snapshot, kept while sliding out
     interactive: bool,          // false while sliding out so stale cached groups aren't clickable
+    pending_order: Option<PendingOrder>,
+    shift_queuing: bool,
     hover_tile: Option<usize>,
+    hover_action: Option<usize>,
+    pressed_action: Option<usize>,
 }
 
 impl Ui {
@@ -313,7 +375,11 @@ impl Ui {
             groups: Vec::new(),
             stats: StatsView::empty(),
             interactive: false,
+            pending_order: None,
+            shift_queuing: false,
             hover_tile: None,
+            hover_action: None,
+            pressed_action: None,
         }
     }
 
@@ -337,8 +403,18 @@ impl Ui {
 
     /// Call once per frame with real frame time. `pinned` is for things that keep
     /// the panel open without a selection (the build menu, later).
-    pub fn update(&mut self, dt: f32, selected: &[Entity], world: &World, pinned: bool) {
-        self.interactive = !selected.is_empty();
+    /// When `pending_order` is `Some`, the panel hides immediately so the full map is clickable.
+    pub fn update(
+        &mut self,
+        dt: f32,
+        selected: &[Entity],
+        world: &World,
+        pinned: bool,
+        pending_order: Option<PendingOrder>,
+    ) {
+        let suppressed = pending_order.is_some();
+        self.pending_order = pending_order;
+        self.interactive = !selected.is_empty() && !suppressed;
         if !selected.is_empty() {
             let groups = group_selection(selected, world);
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
@@ -347,8 +423,10 @@ impl Ui {
                 self.groups = groups;
             }
         }
-        let wanted = !selected.is_empty() || pinned;
-        if wanted {
+        let wanted = !suppressed && (!selected.is_empty() || pinned);
+        if suppressed {
+            self.hide_timer = HIDE_DELAY; // skip beat delay when targeting on the map
+        } else if wanted {
             self.hide_timer = 0.0;
         } else {
             self.hide_timer += dt;
@@ -396,14 +474,19 @@ impl Ui {
     }
 
     pub fn wants_mouse(&self, mouse: Vector2, win: Vector2) -> bool {
-        self.slide > 0.0 && contains(self.layout(win).panel, mouse)
+        self.pending_order.is_none()
+            && self.slide > 0.0
+            && contains(self.layout(win).panel, mouse)
     }
 
     /// Call once per frame, first. Returns a UI action if a widget was clicked,
     /// and swallows presses that land on the panel. Releases pass through (see rule 2).
     pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
         let win = input.window_size;
+        self.shift_queuing = input.shift_down;
         self.hover_tile = None;
+        self.hover_action = None;
+        self.pressed_action = None;
 
         if !self.wants_mouse(input.mouse_pos, win) {
             return None;
@@ -411,7 +494,7 @@ impl Ui {
 
         let mut action = None;
         if self.interactive {
-            // Hit-test only clickable portrait tiles (excludes any +N overflow tile)
+            // 1. Portrait tiles (excludes any +N overflow tile)
             let tiles = self.rendered_portrait_tiles(win);
             self.hover_tile = tile_hit(&tiles, input.mouse_pos);
             if let (Some(i), true) = (self.hover_tile, input.left_pressed) {
@@ -423,6 +506,21 @@ impl Ui {
                     });
                 }
             }
+
+            // 2. Action buttons (3x2 command card)
+            let l = self.layout(win);
+            let buttons = action_button_rects(l.actions, l.scale);
+            if let Some(i) = tile_hit(&buttons, input.mouse_pos) {
+                if let Some(slot) = &ACTION_SLOTS[i] {
+                    self.hover_action = Some(i);
+                    if input.left_down {
+                        self.pressed_action = Some(i);
+                    }
+                    if input.left_pressed {
+                        action = Some(slot.action);
+                    }
+                }
+            }
         }
 
         // Swallow presses after reading them
@@ -432,7 +530,12 @@ impl Ui {
         action
     }
 
-    pub fn draw(&self, d: &mut RaylibDrawHandle, win: Vector2) {
+    pub fn draw(&self, d: &mut RaylibDrawHandle, win: Vector2, mouse: Vector2) {
+        if let Some(order) = self.pending_order {
+            let scale = (win.y as i32 / REF_HEIGHT).max(1);
+            draw_order_cursor(d, mouse, scale, order, self.shift_queuing);
+        }
+
         if self.slide <= 0.0 {
             return;
         }
@@ -447,7 +550,7 @@ impl Ui {
             Color::new(70, 80, 96, 255),
         );
 
-        for r in [l.portrait, l.stats, l.actions] {
+        for r in [l.portrait, l.stats] {
             d.draw_rectangle_lines(
                 r.x as i32,
                 r.y as i32,
@@ -458,6 +561,7 @@ impl Ui {
         }
 
         draw_stats(d, l.stats, l.scale, &self.stats);
+        draw_actions(d, l.actions, l.scale, self.hover_action, self.pressed_action);
     }
 
     /// Drawn after the portrait textures are blitted: per-tile frames, hover highlight,
@@ -608,6 +712,131 @@ fn draw_stats(d: &mut RaylibDrawHandle, zone: Rectangle, scale: i32, stats: &Sta
     }
 }
 
+fn draw_actions(
+    d: &mut RaylibDrawHandle,
+    zone: Rectangle,
+    scale: i32,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+) {
+    let buttons = action_button_rects(zone, scale);
+    let label_fs = 4 * scale;
+    let key_fs = 4 * scale;
+    let pad = 2 * scale;
+
+    for (i, (&rect, slot)) in buttons.iter().zip(ACTION_SLOTS.iter()).enumerate() {
+        let (x, y, w, h) = (rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
+        let Some(slot) = slot else {
+            // Recessed empty command slot
+            d.draw_rectangle(x, y, w, h, Color::new(20, 24, 32, 255));
+            d.draw_rectangle_lines(x, y, w, h, Color::new(40, 46, 58, 255));
+            continue;
+        };
+
+        let is_pressed = pressed == Some(i);
+        let is_hovered = hover == Some(i);
+        let bg = if is_pressed {
+            Color::new(22, 28, 38, 255)
+        } else if is_hovered {
+            Color::new(46, 56, 74, 255)
+        } else {
+            Color::new(34, 40, 52, 255)
+        };
+        let border = if is_hovered || is_pressed {
+            Color::YELLOW
+        } else {
+            Color::new(66, 78, 98, 255)
+        };
+
+        d.draw_rectangle(x, y, w, h, bg);
+        d.draw_rectangle_lines(x, y, w, h, border);
+
+        let off = if is_pressed { scale } else { 0 };
+        // Corner hotkey badge
+        d.draw_text(slot.hotkey, x + pad, y + pad + off, key_fs, Color::new(140, 152, 172, 255));
+
+        // Centered geometric icon
+        let cx = x + w / 2;
+        let cy = y + (h * 45) / 100 + off;
+        draw_action_icon(d, slot.action, cx, cy, scale, slot.accent);
+
+        // Bottom-centered short label
+        let tw = d.measure_text(slot.label, label_fs);
+        d.draw_text(
+            slot.label,
+            x + (w - tw) / 2,
+            y + h - label_fs - pad + off,
+            label_fs,
+            Color::RAYWHITE,
+        );
+    }
+}
+
+fn draw_action_icon(
+    d: &mut RaylibDrawHandle,
+    action: UiAction,
+    cx: i32,
+    cy: i32,
+    scale: i32,
+    color: Color,
+) {
+    let r = 4 * scale;
+    let t = scale.max(1);
+    match action {
+        UiAction::Move => {
+            // Right-pointing arrow
+            d.draw_rectangle(cx - r, cy - t / 2, r * 2, t, color);
+            d.draw_line(cx + r, cy, cx + r / 2, cy - r / 2 - t, color);
+            d.draw_line(cx + r, cy, cx + r / 2, cy + r / 2 + t, color);
+        }
+        UiAction::Attack => {
+            // Crosshair reticle
+            d.draw_circle_lines(cx, cy, r as f32, color);
+            d.draw_line(cx - r - t, cy, cx - r / 2, cy, color);
+            d.draw_line(cx + r / 2, cy, cx + r + t, cy, color);
+            d.draw_line(cx, cy - r - t, cx, cy - r / 2, color);
+            d.draw_line(cx, cy + r / 2, cx, cy + r + t, color);
+        }
+        UiAction::Patrol => {
+            // Opposing back-and-forth arrows
+            let dy = 2 * scale;
+            d.draw_rectangle(cx - r, cy - dy, r * 2, t, color);
+            d.draw_line(cx + r, cy - dy, cx + r / 2, cy - dy - 2 * scale, color);
+            d.draw_rectangle(cx - r, cy + dy, r * 2, t, color);
+            d.draw_line(cx - r, cy + dy, cx - r / 2, cy + dy + 2 * scale, color);
+        }
+        UiAction::SelectGroup { .. } => {}
+    }
+}
+
+fn draw_order_cursor(
+    d: &mut RaylibDrawHandle,
+    mouse: Vector2,
+    scale: i32,
+    order: PendingOrder,
+    queuing: bool,
+) {
+    let (color, label) = match (order, queuing) {
+        (PendingOrder::Move, false) => (Color::new(80, 210, 110, 255), "MOVE"),
+        (PendingOrder::Move, true) => (Color::new(80, 210, 110, 255), "MOVE +QUEUE"),
+    };
+    let cx = mouse.x.round() as i32;
+    let cy = mouse.y.round() as i32;
+    let r = 6 * scale;
+    let tick = 3 * scale;
+    d.draw_circle_lines(cx, cy, r as f32, color);
+    d.draw_line(cx - r - tick, cy, cx - r + tick / 2, cy, color);
+    d.draw_line(cx + r - tick / 2, cy, cx + r + tick, cy, color);
+    d.draw_line(cx, cy - r - tick, cx, cy - r + tick / 2, color);
+    d.draw_line(cx, cy + r - tick / 2, cx, cy + r + tick, color);
+
+    let fs = 5 * scale;
+    let lx = cx + r + 3 * scale;
+    let ly = cy - fs / 2;
+    d.draw_text(label, lx + scale, ly + scale, fs, Color::new(10, 12, 16, 200));
+    d.draw_text(label, lx, ly, fs, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,7 +955,7 @@ mod tests {
 
         let mut ui = Ui::new();
         for _ in 0..60 {
-            ui.update(1.0 / 60.0, &entities, &w, false);
+            ui.update(1.0 / 60.0, &entities, &w, false, None);
         }
 
         let l = ui.layout(win);
@@ -746,6 +975,7 @@ mod tests {
             pan: Vector2::zero(),
             scroll: 0.0,
             left_pressed: true,
+            left_down: true,
             left_released: false,
             right_pressed: false,
             shift_down: false,
@@ -753,6 +983,80 @@ mod tests {
         };
         assert_eq!(ui.handle_input(&mut click), None);
         assert!(!click.left_pressed);
+    }
+
+    #[test]
+    fn action_buttons_fit_inside_zone_without_overlap() {
+        for (w, h) in [(640.0, 360.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let l = Layout::new(w, h, 1.0, 1);
+            let btns = action_button_rects(l.actions, l.scale);
+            for (i, a) in btns.iter().enumerate() {
+                assert!(
+                    a.x >= l.actions.x
+                        && a.y >= l.actions.y
+                        && a.x + a.width <= l.actions.x + l.actions.width
+                        && a.y + a.height <= l.actions.y + l.actions.height,
+                    "{w}x{h} button {i} outside actions zone"
+                );
+                assert_eq!(a.width, a.height, "{w}x{h} button {i} must be square");
+                for (j, b) in btns.iter().enumerate().skip(i + 1) {
+                    let separated = a.x + a.width <= b.x
+                        || b.x + b.width <= a.x
+                        || a.y + a.height <= b.y
+                        || b.y + b.height <= a.y;
+                    assert!(separated, "{w}x{h} buttons {i} and {j} overlap");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handle_input_clicks_action_buttons_and_ignores_empty_slots_and_slide_out() {
+        let win = Vector2::new(1280.0, 720.0);
+        let mut w = World::new();
+        let u = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[u], &w, false, None);
+        }
+
+        let l = ui.layout(win);
+        let btns = action_button_rects(l.actions, l.scale);
+        let center = |r: Rectangle| Vector2::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+
+        let make_click = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            pan: Vector2::zero(),
+            scroll: 0.0,
+            left_pressed: true,
+            left_down: true,
+            left_released: false,
+            right_pressed: false,
+            shift_down: false,
+            debug_damage_pressed: false,
+        };
+
+        for (slot_idx, expected) in [
+            (0, Some(UiAction::Move)),
+            (1, Some(UiAction::Attack)),
+            (2, Some(UiAction::Patrol)),
+            (3, None), // empty slot
+        ] {
+            let mut input = make_click(center(btns[slot_idx]));
+            assert_eq!(ui.handle_input(&mut input), expected, "slot {slot_idx}");
+            assert!(!input.left_pressed, "panel must swallow press on slot {slot_idx}");
+            assert_eq!(ui.hover_action, expected.map(|_| slot_idx));
+            assert_eq!(ui.pressed_action, expected.map(|_| slot_idx));
+        }
+
+        // Sliding out: clicking Move must do nothing
+        ui.update(1.0 / 60.0, &[], &w, false, None);
+        let mut input = make_click(center(btns[0]));
+        assert_eq!(ui.handle_input(&mut input), None);
+        assert_eq!(ui.hover_action, None);
+        assert!(!input.left_pressed);
     }
 
     #[test]
@@ -779,7 +1083,7 @@ mod tests {
 
         let mut ui = Ui::new();
         for _ in 0..60 {
-            ui.update(1.0 / 60.0, &sel, &w, false);
+            ui.update(1.0 / 60.0, &sel, &w, false, None);
         }
 
         let tiles = ui.rendered_portrait_tiles(win);
@@ -793,6 +1097,7 @@ mod tests {
             pan: Vector2::zero(),
             scroll: 1.0,
             left_pressed: true,
+            left_down: true,
             left_released: false,
             right_pressed: false,
             shift_down: false,
@@ -815,7 +1120,7 @@ mod tests {
         );
 
         // Once selection empties (sliding out), clicks on stale tiles must do nothing
-        ui.update(1.0 / 60.0, &[], &w, false);
+        ui.update(1.0 / 60.0, &[], &w, false, None);
         click.left_pressed = true;
         click.shift_down = false;
         assert_eq!(ui.handle_input(&mut click), None);
@@ -949,17 +1254,17 @@ mod tests {
 
         // Stays completely hidden at startup with nothing selected
         for _ in 0..30 {
-            ui.update(1.0 / 60.0, &[], &w, false);
+            ui.update(1.0 / 60.0, &[], &w, false, None);
             assert!(!ui.wants_mouse(low, win), "panel must not peek on startup");
         }
 
         for _ in 0..60 {
-            ui.update(1.0 / 60.0, &sel, &w, false);
+            ui.update(1.0 / 60.0, &sel, &w, false, None);
         }
         assert!(ui.wants_mouse(low, win));
 
         for _ in 0..120 {
-            ui.update(1.0 / 60.0, &[], &w, false);
+            ui.update(1.0 / 60.0, &[], &w, false, None);
         }
         assert!(!ui.wants_mouse(low, win));
     }
@@ -979,13 +1284,44 @@ mod tests {
         assert!(ui.rendered_portrait_tiles(win).is_empty());
 
         for _ in 0..60 {
-            ui.update(1.0 / 60.0, &sel, &w, false);
+            ui.update(1.0 / 60.0, &sel, &w, false, None);
         }
         assert_eq!(ui.rendered_portrait_tiles(win).len(), 2);
         let before = ui.stats.clone();
 
-        ui.update(1.0 / 60.0, &[], &w, false); // selection just emptied
+        ui.update(1.0 / 60.0, &[], &w, false, None); // selection just emptied
         assert_eq!(ui.rendered_portrait_tiles(win).len(), 2);
         assert_eq!(ui.stats, before, "stats snapshot should stay frozen while sliding out");
+    }
+
+    #[test]
+    fn pending_order_hides_panel_immediately_and_unblocks_mouse() {
+        let win = Vector2::new(1280.0, 720.0);
+        let low = Vector2::new(640.0, 710.0);
+        let mut w = World::new();
+        let u = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[u], &w, false, None);
+        }
+        assert!(ui.wants_mouse(low, win));
+
+        // Arming Move immediately stops blocking clicks and starts sliding out on frame 1
+        ui.update(1.0 / 60.0, &[u], &w, false, Some(PendingOrder::Move));
+        assert!(!ui.wants_mouse(low, win), "bottom of screen must be clickable while targeting");
+        assert!(ui.slide < 1.0, "panel should begin hiding immediately without HIDE_DELAY");
+
+        for _ in 0..30 {
+            ui.update(1.0 / 60.0, &[u], &w, false, Some(PendingOrder::Move));
+        }
+        assert!(!ui.is_visible());
+
+        // Clearing pending order brings the panel back while unit stays selected
+        for _ in 0..30 {
+            ui.update(1.0 / 60.0, &[u], &w, false, None);
+        }
+        assert!(ui.is_visible());
+        assert!(ui.wants_mouse(low, win));
     }
 }

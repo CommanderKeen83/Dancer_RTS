@@ -5,13 +5,15 @@ use crate::{
     render::Renderer,
     selection::Selection,
     sim::{commands::Command, components::Position, Sim},
-    ui::{Ui, UiAction},
+    ui::{PendingOrder, Ui, UiAction},
 };
 
 pub struct Application {
     renderer: Renderer,   // drops first: frees GPU resources while the window still exists
     ui: Ui,
     selection: Selection,
+    pending_order: Option<PendingOrder>,
+    order_queued_any: bool,
     sim: Sim,
     accumulator: f32,
     thread: RaylibThread,
@@ -38,6 +40,8 @@ impl Application {
             sim,
             renderer,
             ui: Ui::new(),
+            pending_order: None,
+            order_queued_any: false,
             accumulator: 0.0,
             selection: Selection::new(),
         }
@@ -50,6 +54,7 @@ impl Application {
             if let Some(action) = self.ui.handle_input(&mut input) {
                 self.apply_ui_action(action);
             }
+            self.handle_pending_order(&mut input);
             self.update(dt, &input);
             self.render();
         }
@@ -63,6 +68,67 @@ impl Application {
                     self.selection.remove_group(world, kind, owner);
                 } else {
                     self.selection.narrow_to(world, kind, owner);
+                }
+            }
+            UiAction::Move => {
+                if !self.selection.sorted().is_empty() {
+                    self.pending_order = Some(PendingOrder::Move);
+                    self.order_queued_any = false;
+                }
+            }
+            UiAction::Attack | UiAction::Patrol => {
+                // Phase 3 wires these up to combat / patrol targeting modes.
+            }
+        }
+    }
+
+    /// Consumes map clicks while a command-card order is armed, before Selection sees them.
+    /// Holding Shift queues multiple Move waypoints and keeps the context panel hidden
+    /// until Shift is released.
+    fn handle_pending_order(&mut self, input: &mut FrameInput) {
+        let Some(order) = self.pending_order else {
+            return;
+        };
+
+        // Right-click cancels targeting mode without issuing an order
+        if input.right_pressed {
+            self.pending_order = None;
+            self.order_queued_any = false;
+            input.right_pressed = false;
+            return;
+        }
+
+        // Once the player has Shift-queued at least one waypoint, releasing Shift
+        // finishes queuing and lets the context panel re-appear.
+        if self.order_queued_any && !input.shift_down {
+            self.pending_order = None;
+            self.order_queued_any = false;
+            return;
+        }
+
+        if input.left_pressed {
+            input.left_pressed = false; // never start a box-select / deselect while targeting
+            let units = self.selection.sorted();
+            if units.is_empty() {
+                self.pending_order = None;
+                self.order_queued_any = false;
+                return;
+            }
+            match order {
+                PendingOrder::Move => {
+                    if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
+                        self.sim.push_command(Command::Move {
+                            units,
+                            target: Position { x: p.x, z: p.z },
+                            append: input.shift_down,
+                        });
+                        if input.shift_down {
+                            self.order_queued_any = true;
+                        } else {
+                            self.pending_order = None;
+                            self.order_queued_any = false;
+                        }
+                    }
                 }
             }
         }
@@ -84,6 +150,7 @@ impl Application {
             pan,
             scroll: self.rl.get_mouse_wheel_move(),
             left_pressed: self.rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT),
+            left_down: self.rl.is_mouse_button_down(MouseButton::MOUSE_BUTTON_LEFT),
             left_released: self.rl.is_mouse_button_released(MouseButton::MOUSE_BUTTON_LEFT),
             right_pressed: self.rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_RIGHT),
             shift_down: self.rl.is_key_down(KeyboardKey::KEY_LEFT_SHIFT)
@@ -106,25 +173,26 @@ impl Application {
         self.selection.update(input, &self.sim.world, &self.renderer.camera, alpha);
 
         let selected = self.selection.sorted();
-        self.ui.update(dt, &selected, &self.sim.world, false);
+        if selected.is_empty() {
+            self.pending_order = None;
+            self.order_queued_any = false;
+        }
+        self.ui.update(dt, &selected, &self.sim.world, false, self.pending_order);
 
         if input.right_pressed {
-            let units = self.selection.sorted();
-            if !units.is_empty() {
+            if !selected.is_empty() {
                 if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
                     self.sim.push_command(Command::Move {
-                        units,
+                        units: selected.clone(),
                         target: Position { x: p.x, z: p.z },
+                        append: input.shift_down,
                     });
                 }
             }
         }
 
-        if input.debug_damage_pressed {
-            let units = self.selection.sorted();
-            if !units.is_empty() {
-                self.sim.push_command(Command::DebugDamage { units, amount: 25 });
-            }
+        if input.debug_damage_pressed && !selected.is_empty() {
+            self.sim.push_command(Command::DebugDamage { units: selected, amount: 25 });
         }
     }
 

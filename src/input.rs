@@ -7,6 +7,7 @@ pub struct FrameInput {
     pub pan: Vector2,
     pub scroll: f32,
     pub left_pressed: bool,
+    pub left_down: bool,
     pub left_released: bool,
     pub right_pressed: bool,
     pub shift_down: bool,
