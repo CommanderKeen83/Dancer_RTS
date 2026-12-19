@@ -53,7 +53,7 @@ impl Portrait {
             3.0,
             Color::new(46, 54, 68, 255),
         );
-        draw_unit_model(&mut d3, kind, Vector3::zero(), owner_color_by_id(owner));
+        draw_unit_model(&mut d3, kind, Vector3::zero(), 0.0, owner_color_by_id(owner));
     }
 
     /// Draws the texture centered in `zone`, at the largest integer scale that fits.

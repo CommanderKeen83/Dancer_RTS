@@ -6,7 +6,7 @@ use crate::config::LOCAL_PLAYER;
 use crate::input::FrameInput;
 use crate::render::{
     camera::{GameCamera, PickRay},
-    units::{render_position, unit_bounds, visual_center, Aabb},
+    units::{render_facing, render_position, unit_bounds, visual_center, Obb},
     viewport_scale, window_to_ray, window_to_texel_ray, world_to_window,
 };
 use crate::sim::{defs::UnitKind, ecs::Entity, World};
@@ -153,12 +153,13 @@ fn pick_unit_at(
             continue;
         }
         let at = render_position(world, e, alpha);
+        let yaw = render_facing(world, e, alpha);
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z));
+        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z), yaw);
 
         let mut min_dist_sq = f32::INFINITY;
         for b in boxes.into_iter().flatten() {
-            if let Some((bmin, bmax)) = project_aabb(camera, b, win) {
+            if let Some((bmin, bmax)) = project_obb(camera, b, win) {
                 min_dist_sq = min_dist_sq.min(point_to_rect_dist_sq(mouse, bmin, bmax));
             }
         }
@@ -199,10 +200,11 @@ fn ray_pick_unit(world: &World, alpha: f32, ray: PickRay) -> Option<Entity> {
             continue;
         }
         let at = render_position(world, e, alpha);
+        let yaw = render_facing(world, e, alpha);
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z));
+        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z), yaw);
         for b in boxes.into_iter().flatten() {
-            if let Some(t) = ray_hit_aabb(ray, b) {
+            if let Some(t) = b.ray_hit(ray.origin, ray.dir) {
                 if best.is_none_or(|(_, best_t)| t < best_t) {
                     best = Some((e, t));
                 }
@@ -212,47 +214,15 @@ fn ray_pick_unit(world: &World, alpha: f32, ray: PickRay) -> Option<Entity> {
     best.map(|(e, _)| e)
 }
 
-/// Slab-method ray-AABB intersection. Returns distance `t >= 0.0` to the nearest hit, if any.
-fn ray_hit_aabb(ray: PickRay, aabb: Aabb) -> Option<f32> {
-    let mut tmin = 0.0_f32;
-    let mut tmax = f32::INFINITY;
-
-    for (orig, dir, bmin, bmax) in [
-        (ray.origin.x, ray.dir.x, aabb.min.x, aabb.max.x),
-        (ray.origin.y, ray.dir.y, aabb.min.y, aabb.max.y),
-        (ray.origin.z, ray.dir.z, aabb.min.z, aabb.max.z),
-    ] {
-        if dir.abs() < 1e-8 {
-            if orig < bmin || orig > bmax {
-                return None;
-            }
-        } else {
-            let inv = 1.0 / dir;
-            let mut t1 = (bmin - orig) * inv;
-            let mut t2 = (bmax - orig) * inv;
-            if t1 > t2 {
-                std::mem::swap(&mut t1, &mut t2);
-            }
-            tmin = tmin.max(t1);
-            tmax = tmax.min(t2);
-            if tmin > tmax {
-                return None;
-            }
-        }
-    }
-
-    Some(tmin)
-}
-
-/// Projects all 8 corners of a 3D AABB to its tightest 2D screen-space bounding rect.
+/// Projects all 8 corners of a 3D OBB to its tightest 2D screen-space bounding rect.
 /// Returns `None` if any corner lies behind the camera.
-fn project_aabb(camera: &GameCamera, aabb: Aabb, win: Vector2) -> Option<(Vector2, Vector2)> {
+fn project_obb(camera: &GameCamera, obb: Obb, win: Vector2) -> Option<(Vector2, Vector2)> {
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut max_y = f32::NEG_INFINITY;
 
-    for corner in aabb.corners() {
+    for corner in obb.corners() {
         let s = world_to_window(camera, corner, win)?;
         min_x = min_x.min(s.x);
         min_y = min_y.min(s.y);
@@ -287,12 +257,13 @@ fn units_in_rect(
             continue;
         }
         let at = render_position(world, e, alpha);
+        let yaw = render_facing(world, e, alpha);
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z));
+        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z), yaw);
         let overlaps = boxes
             .into_iter()
             .flatten()
-            .filter_map(|b| project_aabb(camera, b, win))
+            .filter_map(|b| project_obb(camera, b, win))
             .any(|(bmin, bmax)| rects_overlap(min, max, bmin, bmax));
         if overlaps {
             hits.push(e);
@@ -519,5 +490,44 @@ mod tests {
         );
 
         assert!(sel.contains(tank), "dragging a box over part of a zoomed-in tank should select it");
+    }
+
+    #[test]
+    fn zoomed_in_click_follows_rotated_tank_barrel() {
+        use crate::sim::components::{Facing, PrevFacing};
+        use std::f32::consts::FRAC_PI_2;
+
+        let mut w = World::new();
+        let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
+        let win = win_size();
+
+        let east_tip = world_to_window(&cam, Vector3::new(0.78, 0.79, 0.0), win).unwrap();
+        let west_tip = world_to_window(&cam, Vector3::new(-0.78, 0.79, 0.0), win).unwrap();
+
+        // Facing East (+PI/2): barrel extends along +X out to 0.85
+        w.facings.insert(tank, Facing(FRAC_PI_2));
+        w.prev_facings.insert(tank, PrevFacing(Facing(FRAC_PI_2)));
+
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, east_tip);
+        assert!(sel.contains(tank), "clicking East-facing barrel tip should select tank");
+
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, west_tip);
+        assert!(!sel.contains(tank), "empty space behind East-facing tank should miss");
+
+        // Rotate to face West (-PI/2): barrel now extends along -X out to -0.85
+        w.facings.insert(tank, Facing(-FRAC_PI_2));
+        w.prev_facings.insert(tank, PrevFacing(Facing(-FRAC_PI_2)));
+
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, west_tip);
+        assert!(sel.contains(tank), "clicking West-facing barrel tip should select tank");
+
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, east_tip);
+        assert!(!sel.contains(tank), "old East barrel position should miss after turning West");
     }
 }

@@ -1,11 +1,12 @@
 use crate::config::TICK_DURATION;
-use crate::sim::components::{MoveQueue, MoveTarget, Path, Position};
+use crate::sim::components::{Facing, MoveQueue, MoveTarget, Path, Position};
 use crate::sim::defs::MAX_UNIT_RADIUS;
 use crate::sim::formation::{
     normalize_heading, offset_to_world, slot_offsets, FormationId, SLOT_ARRIVE_EPS,
 };
 use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
 use crate::sim::pathfinding::find_path;
+use crate::sim::systems::movement::{advance_along_path, turn_speed_scale};
 use crate::sim::World;
 
 const LOOKAHEAD_DIST: f32 = 3.0;
@@ -123,7 +124,8 @@ pub fn update_formations(w: &mut World) {
             let budget = v_form * TICK_DURATION * cohesion.min(turn_throttle);
             let mut finished = false;
             if let Some(path) = group.path.as_mut() {
-                finished = advance_along_path(&w.map, &mut group.anchor, path, budget, MAX_UNIT_RADIUS);
+                finished =
+                    advance_along_path(&w.map, &mut group.anchor, path, budget, MAX_UNIT_RADIUS, None);
             }
             if finished {
                 group.path = None;
@@ -131,9 +133,12 @@ pub fn update_formations(w: &mut World) {
             }
         }
 
+        let formation_facing = Facing::from_dir(group.heading.0, group.heading.1);
+
         // 5. Steer every member toward its slot around the updated anchor/heading
         for (i, m) in group.members.iter_mut().enumerate() {
             if group.target.is_none() && m.settled {
+                align_facing(w, m.entity, formation_facing);
                 continue;
             }
             let (Some(&pos), Some(speed)) = (w.positions.get(m.entity), w.speeds.get(m.entity)) else {
@@ -144,10 +149,12 @@ pub fn update_formations(w: &mut World) {
             let d = dist(pos, slot);
             if d <= SLOT_ARRIVE_EPS && group.target.is_none() {
                 m.detour = None;
+                align_facing(w, m.entity, formation_facing);
                 continue;
             }
             if d <= 1e-4 {
                 m.detour = None;
+                align_facing(w, m.entity, formation_facing);
                 continue;
             }
 
@@ -156,14 +163,19 @@ pub fn update_formations(w: &mut World) {
 
             if line_of_sight(&w.map, pos, slot) {
                 m.detour = None;
-                if d <= budget {
-                    new_pos = w.map.slide(pos, slot);
-                } else {
-                    let nx = pos.x + (slot.x - pos.x) / d * budget;
-                    let nz = pos.z + (slot.z - pos.z) / d * budget;
-                    new_pos = w.map.slide(pos, Position { x: nx, z: nz });
+                let desired = Facing::from_dir(slot.x - pos.x, slot.z - pos.z);
+                let scale = step_entity_facing(w, m.entity, desired);
+                let step_budget = budget * scale;
+                if step_budget > 1e-6 {
+                    if d <= step_budget {
+                        new_pos = w.map.slide(pos, slot);
+                    } else {
+                        let nx = pos.x + (slot.x - pos.x) / d * step_budget;
+                        let nz = pos.z + (slot.z - pos.z) / d * step_budget;
+                        new_pos = w.map.slide(pos, Position { x: nx, z: nz });
+                    }
+                    new_pos = w.map.clamp(new_pos, radius);
                 }
-                new_pos = w.map.clamp(new_pos, radius);
             } else {
                 // Obstacle between unit and its slot: route around it via A*
                 let need_path = match &m.detour {
@@ -177,7 +189,12 @@ pub fn update_formations(w: &mut World) {
                     m.detour = find_path(&w.map, pos, slot).map(|waypoints| Path { waypoints, next: 0 });
                 }
                 if let Some(path) = m.detour.as_mut() {
-                    let done = advance_along_path(&w.map, &mut new_pos, path, budget, radius);
+                    let facing = w
+                        .facings
+                        .get_mut(m.entity)
+                        .zip(w.turn_speeds.get(m.entity))
+                        .map(|(f, ts)| (f, ts.0));
+                    let done = advance_along_path(&w.map, &mut new_pos, path, budget, radius, facing);
                     if done {
                         m.detour = None;
                     }
@@ -284,35 +301,21 @@ fn rotate_heading(current: (f32, f32), desired: (f32, f32), max_angle: f32) -> (
     normalize_heading(nx, nz, desired)
 }
 
-fn advance_along_path(
-    map: &Map,
-    pos: &mut Position,
-    path: &mut Path,
-    mut budget: f32,
-    radius: f32,
-) -> bool {
-    let mut finished = false;
-    loop {
-        let Some(&wp) = path.waypoints.get(path.next) else {
-            finished = true;
-            break;
-        };
-        let dx = wp.x - pos.x;
-        let dz = wp.z - pos.z;
-        let d = (dx * dx + dz * dz).sqrt();
-        if d <= budget {
-            *pos = wp;
-            budget -= d;
-            path.next += 1;
-            continue;
-        }
-        let nx = pos.x + dx / d * budget;
-        let nz = pos.z + dz / d * budget;
-        *pos = map.slide(*pos, Position { x: nx, z: nz });
-        break;
+fn align_facing(w: &mut World, e: crate::sim::ecs::Entity, desired: Facing) {
+    if let (Some(facing), Some(ts)) = (w.facings.get_mut(e), w.turn_speeds.get(e)) {
+        let (next, _, _) = facing.step_toward(desired, ts.0 * TICK_DURATION);
+        *facing = next;
     }
-    *pos = map.clamp(*pos, radius);
-    finished
+}
+
+fn step_entity_facing(w: &mut World, e: crate::sim::ecs::Entity, desired: Facing) -> f32 {
+    if let (Some(facing), Some(ts)) = (w.facings.get_mut(e), w.turn_speeds.get(e)) {
+        let (next, _, rem) = facing.step_toward(desired, ts.0 * TICK_DURATION);
+        *facing = next;
+        turn_speed_scale(rem)
+    } else {
+        1.0
+    }
 }
 
 fn dist(a: Position, b: Position) -> f32 {
@@ -661,6 +664,36 @@ mod tests {
         sim.tick();
         assert!(sim.world.formations.is_empty(), "1-unit formation should dissolve");
         assert!(sim.world.formation_members.get(c).is_none());
+    }
+
+    #[test]
+    fn tanks_in_formation_face_march_direction_and_align_on_arrival() {
+        let mut sim = empty_sim();
+        let light = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -11.0, z: -9.0 }, 0);
+        let med = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -9.5, z: -9.0 }, 0);
+        let heavy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -8.0, z: -9.0 }, 0);
+        let units = vec![light, med, heavy];
+
+        sim.push_command(Command::SetFormation { units: units.clone(), kind: FormationKind::Line });
+        sim.push_command(Command::Move {
+            units: units.clone(),
+            target: Position { x: -9.5, z: -4.0 }, // due South (+Z)
+            append: false,
+        });
+
+        for _ in 0..300 {
+            sim.tick();
+        }
+
+        let expected_south = Facing::from_dir(0.0, 1.0);
+        for &e in &units {
+            let f = *sim.world.facings.get(e).expect("tank has facing");
+            assert!(
+                f.shortest_diff(expected_south).abs() < 0.05,
+                "tank {e:?} should face South after marching South in formation, got {}",
+                f.0
+            );
+        }
     }
 }
 

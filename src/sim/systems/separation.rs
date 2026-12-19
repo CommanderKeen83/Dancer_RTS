@@ -178,4 +178,21 @@ mod tests {
             "expected Scout+MediumTank to settle near {expected}, got {d}"
         );
     }
+
+    #[test]
+    fn separation_does_not_rotate_idle_tanks() {
+        let mut w = World::new();
+        let p = Position { x: -10.0, z: -8.0 };
+        let a = w.spawn_unit(UnitKind::MediumTank, p, 0);
+        let b = w.spawn_unit(UnitKind::HeavyTank, p, 0);
+        let fa_before = *w.facings.get(a).unwrap();
+        let fb_before = *w.facings.get(b).unwrap();
+
+        for _ in 0..30 {
+            separation(&mut w);
+        }
+
+        assert_eq!(*w.facings.get(a).unwrap(), fa_before);
+        assert_eq!(*w.facings.get(b).unwrap(), fb_before);
+    }
 }

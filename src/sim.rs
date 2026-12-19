@@ -9,6 +9,7 @@ pub mod spatial;
 pub mod systems;
 
 use std::collections::BTreeMap;
+use std::f32::consts::FRAC_PI_2;
 
 use commands::Command;
 use components::*;
@@ -23,6 +24,9 @@ pub struct World {
     pub entities: Entities,
     pub positions: SparseSet<Position>,
     pub prev_positions: SparseSet<PrevPosition>,
+    pub facings: SparseSet<Facing>,
+    pub prev_facings: SparseSet<PrevFacing>,
+    pub turn_speeds: SparseSet<TurnSpeed>,
     pub move_targets: SparseSet<MoveTarget>,
     pub move_queues: SparseSet<MoveQueue>,
     pub paths: SparseSet<Path>,
@@ -43,6 +47,9 @@ impl World {
             entities: Entities::new(),
             positions: SparseSet::new(),
             prev_positions: SparseSet::new(),
+            facings: SparseSet::new(),
+            prev_facings: SparseSet::new(),
+            turn_speeds: SparseSet::new(),
             move_targets: SparseSet::new(),
             move_queues: SparseSet::new(),
             paths: SparseSet::new(),
@@ -62,6 +69,12 @@ impl World {
         let e = self.entities.create();
         self.positions.insert(e, pos);
         self.prev_positions.insert(e, PrevPosition(pos));
+        if let Some(turn_speed) = def.turn_speed {
+            let initial = Facing(if owner == 1 { -FRAC_PI_2 } else { FRAC_PI_2 });
+            self.facings.insert(e, initial);
+            self.prev_facings.insert(e, PrevFacing(initial));
+            self.turn_speeds.insert(e, TurnSpeed(turn_speed));
+        }
         self.speeds.insert(e, Speed(def.speed));
         self.owners.insert(e, Owner(owner));
         self.kinds.insert(e, kind);
@@ -75,6 +88,9 @@ impl World {
             self.detach_from_formation(e);
             self.positions.remove(e);
             self.prev_positions.remove(e);
+            self.facings.remove(e);
+            self.prev_facings.remove(e);
+            self.turn_speeds.remove(e);
             self.move_targets.remove(e);
             self.move_queues.remove(e);
             self.paths.remove(e);
@@ -235,6 +251,7 @@ impl Sim {
 
         // 2. systems (this order is the schedule)
         movement::snapshot_positions(&mut self.world);
+        movement::snapshot_facings(&mut self.world);
         formation_sys::snapshot_anchors(&mut self.world);
         routing::assign_paths(&mut self.world);
         formation_sys::update_formations(&mut self.world);
@@ -343,6 +360,9 @@ mod tests {
         assert!(w.entities.is_alive(e));
         assert!(w.positions.get(e).is_some());
         assert!(w.prev_positions.get(e).is_some());
+        assert!(w.facings.get(e).is_some());
+        assert!(w.prev_facings.get(e).is_some());
+        assert_eq!(w.turn_speeds.get(e).unwrap().0, def.turn_speed.unwrap());
         assert_eq!(w.speeds.get(e).unwrap().0, def.speed);
         assert_eq!(w.owners.get(e).unwrap().0, 1);
         assert_eq!(*w.kinds.get(e).unwrap(), UnitKind::MediumTank);
@@ -351,6 +371,14 @@ mod tests {
             Health { current: def.max_hp, max: def.max_hp }
         );
         assert_eq!(w.radii.get(e).unwrap().0, def.radius);
+
+        // Agile units (Scout, Soldier) do not get facing/turn components
+        let scout = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
+        let soldier = w.spawn_unit(UnitKind::Soldier, Position { x: -8.5, z: -6.5 }, 0);
+        assert!(w.facings.get(scout).is_none());
+        assert!(w.turn_speeds.get(scout).is_none());
+        assert!(w.facings.get(soldier).is_none());
+        assert!(w.turn_speeds.get(soldier).is_none());
     }
 
     #[test]
@@ -371,7 +399,7 @@ mod tests {
     #[test]
     fn cleanup_leaves_no_ghost_components() {
         let mut w = World::new();
-        let e = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        let e = w.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
         w.move_targets.insert(e, MoveTarget(Position { x: -8.5, z: -8.5 }));
         w.move_queues.insert(e, MoveQueue(std::collections::VecDeque::from([Position { x: -6.5, z: -8.5 }])));
         routing::assign_paths(&mut w);
@@ -383,6 +411,9 @@ mod tests {
         assert!(!w.entities.is_alive(e));
         assert!(w.positions.get(e).is_none());
         assert!(w.prev_positions.get(e).is_none());
+        assert!(w.facings.get(e).is_none());
+        assert!(w.prev_facings.get(e).is_none());
+        assert!(w.turn_speeds.get(e).is_none());
         assert!(w.move_targets.get(e).is_none());
         assert!(w.move_queues.get(e).is_none());
         assert!(w.paths.get(e).is_none());
@@ -424,6 +455,69 @@ mod tests {
                 "starting unit {e:?} spawned on impassable position ({}, {})",
                 p.x,
                 p.z
+            );
+        }
+    }
+
+    #[test]
+    fn tanks_rotate_toward_movement_direction_and_pivot_before_reversing() {
+        for kind in [UnitKind::LightTank, UnitKind::MediumTank, UnitKind::HeavyTank] {
+            let mut sim = Sim {
+                world: World::new(),
+                tick_count: 0,
+                pending_commands: Vec::new(),
+            };
+            // Player 0 tank spawns facing East (+X, yaw = +PI/2)
+            let start = Position { x: -8.5, z: -7.5 };
+            let tank = sim.world.spawn_unit(kind, start, 0);
+            assert!((sim.world.facings.get(tank).unwrap().0 - FRAC_PI_2).abs() < 1e-5);
+
+            // Order directly West (-X, 180 degrees behind)
+            let west = Position { x: -12.5, z: -7.5 };
+            sim.push_command(Command::Move { units: vec![tank], target: west, append: false });
+
+            // On the first tick, the tank should pivot in place without sliding backwards
+            sim.tick();
+            let pos_t1 = *sim.world.positions.get(tank).unwrap();
+            assert!(
+                (pos_t1.x - start.x).abs() < 1e-4 && (pos_t1.z - start.z).abs() < 1e-4,
+                "{kind:?} should pivot in place before moving 180° backwards"
+            );
+            let facing_t1 = *sim.world.facings.get(tank).unwrap();
+            assert!(
+                (facing_t1.0 - FRAC_PI_2).abs() > 0.05,
+                "{kind:?} should begin rotating on the first tick"
+            );
+
+            // After arriving, it should be at `west` facing West (-PI/2)
+            for _ in 0..200 {
+                sim.tick();
+            }
+            let pos_end = *sim.world.positions.get(tank).unwrap();
+            let facing_end = *sim.world.facings.get(tank).unwrap();
+            let expected_west = Facing::from_dir(-1.0, 0.0);
+            assert!(
+                (pos_end.x - west.x).abs() < 0.01 && (pos_end.z - west.z).abs() < 0.01,
+                "{kind:?} should arrive at west target"
+            );
+            assert!(
+                facing_end.shortest_diff(expected_west).abs() < 1e-3,
+                "{kind:?} should end facing West (-PI/2), got {}",
+                facing_end.0
+            );
+
+            // Now move South (+Z, yaw = 0) and confirm facing updates to South
+            let south = Position { x: -12.5, z: -4.5 };
+            sim.push_command(Command::Move { units: vec![tank], target: south, append: false });
+            for _ in 0..200 {
+                sim.tick();
+            }
+            let facing_south = *sim.world.facings.get(tank).unwrap();
+            let expected_south = Facing::from_dir(0.0, 1.0);
+            assert!(
+                facing_south.shortest_diff(expected_south).abs() < 1e-3,
+                "{kind:?} should end facing South (0), got {}",
+                facing_south.0
             );
         }
     }
