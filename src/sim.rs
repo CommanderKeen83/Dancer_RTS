@@ -5,6 +5,7 @@ pub mod ecs;
 pub mod formation;
 pub mod map;
 pub mod pathfinding;
+pub mod projectile;
 pub mod spatial;
 pub mod systems;
 
@@ -17,7 +18,8 @@ use defs::{UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
 use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
 use map::Map;
-use systems::{cleanup, formation as formation_sys, movement, routing, separation};
+use projectile::{ImpactEffect, Projectile};
+use systems::{cleanup, combat, formation as formation_sys, movement, routing, separation};
 
 pub struct World {
     pub map: Map,
@@ -27,6 +29,8 @@ pub struct World {
     pub facings: SparseSet<Facing>,
     pub prev_facings: SparseSet<PrevFacing>,
     pub turn_speeds: SparseSet<TurnSpeed>,
+    pub weapons: SparseSet<Weapon>,
+    pub attack_targets: SparseSet<AttackTarget>,
     pub move_targets: SparseSet<MoveTarget>,
     pub move_queues: SparseSet<MoveQueue>,
     pub paths: SparseSet<Path>,
@@ -37,6 +41,8 @@ pub struct World {
     pub radii: SparseSet<Radius>,
     pub formation_members: SparseSet<FormationId>,
     pub formations: BTreeMap<FormationId, FormationGroup>,
+    pub projectiles: Vec<Projectile>,
+    pub impacts: Vec<ImpactEffect>,
     next_formation_id: u64,
 }
 
@@ -50,6 +56,8 @@ impl World {
             facings: SparseSet::new(),
             prev_facings: SparseSet::new(),
             turn_speeds: SparseSet::new(),
+            weapons: SparseSet::new(),
+            attack_targets: SparseSet::new(),
             move_targets: SparseSet::new(),
             move_queues: SparseSet::new(),
             paths: SparseSet::new(),
@@ -60,6 +68,8 @@ impl World {
             radii: SparseSet::new(),
             formation_members: SparseSet::new(),
             formations: BTreeMap::new(),
+            projectiles: Vec::new(),
+            impacts: Vec::new(),
             next_formation_id: 1,
         }
     }
@@ -74,6 +84,9 @@ impl World {
             self.facings.insert(e, initial);
             self.prev_facings.insert(e, PrevFacing(initial));
             self.turn_speeds.insert(e, TurnSpeed(turn_speed));
+        }
+        if let Some(weapon_def) = def.weapon {
+            self.weapons.insert(e, Weapon::new(weapon_def));
         }
         self.speeds.insert(e, Speed(def.speed));
         self.owners.insert(e, Owner(owner));
@@ -91,6 +104,8 @@ impl World {
             self.facings.remove(e);
             self.prev_facings.remove(e);
             self.turn_speeds.remove(e);
+            self.weapons.remove(e);
+            self.attack_targets.remove(e);
             self.move_targets.remove(e);
             self.move_queues.remove(e);
             self.paths.remove(e);
@@ -253,10 +268,13 @@ impl Sim {
         movement::snapshot_positions(&mut self.world);
         movement::snapshot_facings(&mut self.world);
         formation_sys::snapshot_anchors(&mut self.world);
+        combat::snapshot_projectiles(&mut self.world);
+        combat::update_combat(&mut self.world);
         routing::assign_paths(&mut self.world);
         formation_sys::update_formations(&mut self.world);
         movement::movement(&mut self.world);
         separation::separation(&mut self.world);
+        combat::update_projectiles(&mut self.world);
         cleanup::cleanup(&mut self.world);
 
         self.tick_count += 1;
@@ -270,6 +288,17 @@ mod tests {
     #[test]
     fn unit_routes_through_the_gap_and_arrives() {
         let mut sim = Sim::new();
+        // Pure routing test: remove enemy units so combat doesn't destroy the scouting unit
+        let enemies: Vec<Entity> = sim
+            .world
+            .owners
+            .iter()
+            .filter(|(_, o)| o.0 != 0)
+            .map(|(e, _)| e)
+            .collect();
+        for enemy in enemies {
+            sim.world.despawn(enemy);
+        }
         let e = sim.world.positions.iter().next().unwrap().0;
 
         // tile (24, 21): east of the ridge, south of the lake
@@ -363,6 +392,7 @@ mod tests {
         assert!(w.facings.get(e).is_some());
         assert!(w.prev_facings.get(e).is_some());
         assert_eq!(w.turn_speeds.get(e).unwrap().0, def.turn_speed.unwrap());
+        assert!(w.weapons.get(e).is_some());
         assert_eq!(w.speeds.get(e).unwrap().0, def.speed);
         assert_eq!(w.owners.get(e).unwrap().0, 1);
         assert_eq!(*w.kinds.get(e).unwrap(), UnitKind::MediumTank);
@@ -372,13 +402,15 @@ mod tests {
         );
         assert_eq!(w.radii.get(e).unwrap().0, def.radius);
 
-        // Agile units (Scout, Soldier) do not get facing/turn components
+        // Agile units (Scout, Soldier) do not get facing/turn/weapon components
         let scout = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
         let soldier = w.spawn_unit(UnitKind::Soldier, Position { x: -8.5, z: -6.5 }, 0);
         assert!(w.facings.get(scout).is_none());
         assert!(w.turn_speeds.get(scout).is_none());
+        assert!(w.weapons.get(scout).is_none());
         assert!(w.facings.get(soldier).is_none());
         assert!(w.turn_speeds.get(soldier).is_none());
+        assert!(w.weapons.get(soldier).is_none());
     }
 
     #[test]
@@ -401,6 +433,7 @@ mod tests {
         let mut w = World::new();
         let e = w.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
         w.move_targets.insert(e, MoveTarget(Position { x: -8.5, z: -8.5 }));
+        w.attack_targets.insert(e, AttackTarget::Ground(Position { x: -8.5, z: -8.5 }));
         w.move_queues.insert(e, MoveQueue(std::collections::VecDeque::from([Position { x: -6.5, z: -8.5 }])));
         routing::assign_paths(&mut w);
         assert!(w.paths.get(e).is_some());
@@ -414,6 +447,8 @@ mod tests {
         assert!(w.facings.get(e).is_none());
         assert!(w.prev_facings.get(e).is_none());
         assert!(w.turn_speeds.get(e).is_none());
+        assert!(w.weapons.get(e).is_none());
+        assert!(w.attack_targets.get(e).is_none());
         assert!(w.move_targets.get(e).is_none());
         assert!(w.move_queues.get(e).is_none());
         assert!(w.paths.get(e).is_none());

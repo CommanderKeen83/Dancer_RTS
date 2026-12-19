@@ -4,25 +4,30 @@ pub struct Entity {
     pub generation: u32,
 }
 
+struct Slot {
+    generation: u32,
+    alive: bool,
+}
+
 pub struct Entities {
-    generations: Vec<u32>,
-    alive: Vec<bool>,
+    slots: Vec<Slot>,
     free: Vec<u32>,
 }
 
 impl Entities {
     pub fn new() -> Self {
-        Self { generations: vec![], alive: vec![], free: vec![] }
+        Self { slots: vec![], free: vec![] }
     }
 
     pub fn create(&mut self) -> Entity {
         if let Some(i) = self.free.pop() {
-            self.alive[i as usize] = true;
-            Entity { index: i, generation: self.generations[i as usize] }
+            let slot = &mut self.slots[i as usize];
+            slot.alive = true;
+            Entity { index: i, generation: slot.generation }
         } else {
-            self.generations.push(0);
-            self.alive.push(true);
-            Entity { index: self.generations.len() as u32 - 1, generation: 0 }
+            let index = self.slots.len() as u32;
+            self.slots.push(Slot { generation: 0, alive: true });
+            Entity { index, generation: 0 }
         }
     }
 
@@ -30,15 +35,17 @@ impl Entities {
         if !self.is_alive(e) {
             return false;
         }
-        self.alive[e.index as usize] = false;
-        self.generations[e.index as usize] += 1;
+        let slot = &mut self.slots[e.index as usize];
+        slot.alive = false;
+        slot.generation += 1;
         self.free.push(e.index);
         true
     }
 
     pub fn is_alive(&self, e: Entity) -> bool {
-        self.alive.get(e.index as usize) == Some(&true)
-            && self.generations[e.index as usize] == e.generation
+        self.slots
+            .get(e.index as usize)
+            .is_some_and(|s| s.alive && s.generation == e.generation)
     }
 }
 

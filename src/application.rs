@@ -3,7 +3,7 @@ use crate::{
     config::*,
     input::FrameInput,
     render::Renderer,
-    selection::Selection,
+    selection::{pick_enemy_at, Selection},
     sim::{commands::Command, components::Position, formation::selection_formation, Sim},
     ui::{PendingOrder, Ui, UiAction},
 };
@@ -76,8 +76,14 @@ impl Application {
                     self.order_queued_any = false;
                 }
             }
-            UiAction::Attack | UiAction::Patrol => {
-                // Phase 3 wires these up to combat / patrol targeting modes.
+            UiAction::Attack => {
+                if !self.selection.sorted().is_empty() {
+                    self.pending_order = Some(PendingOrder::Attack);
+                    self.order_queued_any = false;
+                }
+            }
+            UiAction::Patrol => {
+                // Patrol targeting mode will be wired up separately.
             }
             UiAction::ToggleFormation(kind) => {
                 let units = self.selection.sorted();
@@ -124,6 +130,7 @@ impl Application {
                 self.order_queued_any = false;
                 return;
             }
+            let alpha = self.accumulator / TICK_DURATION;
             match order {
                 PendingOrder::Move => {
                     if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
@@ -138,6 +145,26 @@ impl Application {
                             self.pending_order = None;
                             self.order_queued_any = false;
                         }
+                    }
+                }
+                PendingOrder::Attack => {
+                    if let Some(enemy) = pick_enemy_at(
+                        &self.sim.world,
+                        &self.renderer.camera,
+                        input.window_size,
+                        alpha,
+                        input.mouse_pos,
+                    ) {
+                        self.sim.push_command(Command::AttackUnit { units, target: enemy });
+                        self.pending_order = None;
+                        self.order_queued_any = false;
+                    } else if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
+                        self.sim.push_command(Command::AttackGround {
+                            units,
+                            target: Position { x: p.x, z: p.z },
+                        });
+                        self.pending_order = None;
+                        self.order_queued_any = false;
                     }
                 }
             }
@@ -198,15 +225,24 @@ impl Application {
         }
         self.ui.update(dt, &selected, &self.sim.world, false, self.pending_order);
 
-        if input.right_pressed {
-            if !selected.is_empty() {
-                if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
-                    self.sim.push_command(Command::Move {
-                        units: selected.clone(),
-                        target: Position { x: p.x, z: p.z },
-                        append: input.shift_down,
-                    });
-                }
+        if input.right_pressed && !selected.is_empty() {
+            if let Some(enemy) = pick_enemy_at(
+                &self.sim.world,
+                &self.renderer.camera,
+                input.window_size,
+                alpha,
+                input.mouse_pos,
+            ) {
+                self.sim.push_command(Command::AttackUnit {
+                    units: selected.clone(),
+                    target: enemy,
+                });
+            } else if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
+                self.sim.push_command(Command::Move {
+                    units: selected.clone(),
+                    target: Position { x: p.x, z: p.z },
+                    append: input.shift_down,
+                });
             }
         }
 

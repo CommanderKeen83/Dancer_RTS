@@ -7,12 +7,34 @@ pub enum UnitKind {
     HeavyTank,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ProjectileKind {
+    LightShell,  // black shell with yellowish-beige trail
+    MediumShell, // black shell with orange trail
+    HeavyShell,  // fat slow black shell with red trail
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WeaponDef {
+    pub projectile: ProjectileKind,
+    pub damage: i32,
+    pub range: f32,            // max firing range in world units
+    pub cooldown: f32,         // seconds between shots
+    pub projectile_speed: f32, // horizontal speed in world units per second
+    pub splash_radius: f32,    // splash damage radius on impact
+    pub gravity: f32,          // downward acceleration for ballistic arc
+    pub hit_radius: f32,       // projectile collision radius
+    pub muzzle_height: f32,    // Y height of barrel tip
+    pub muzzle_forward: f32,   // +Z local offset of barrel tip
+}
+
 pub struct UnitDef {
     pub name: &'static str,
     pub max_hp: i32,
     pub speed: f32,              // world units per second
     pub radius: f32,             // gameplay radius, must be <= 0.5 (pathfinder walks tile centers)
     pub turn_speed: Option<f32>, // radians per second; None for agile units that don't rotate
+    pub weapon: Option<WeaponDef>,
 }
 
 impl UnitDef {
@@ -44,6 +66,7 @@ impl UnitKind {
                 speed: 5.0,
                 radius: 0.35,
                 turn_speed: None,
+                weapon: None,
             },
             UnitKind::Soldier => &UnitDef {
                 name: "Soldier",
@@ -51,6 +74,7 @@ impl UnitKind {
                 speed: 3.2,
                 radius: 0.35,
                 turn_speed: None,
+                weapon: None,
             },
             UnitKind::LightTank => &UnitDef {
                 name: "Light Tank",
@@ -58,6 +82,18 @@ impl UnitKind {
                 speed: 4.0,
                 radius: 0.45,
                 turn_speed: Some(8.0),
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::LightShell,
+                    damage: 35,
+                    range: 8.0,
+                    cooldown: 4.0,
+                    projectile_speed: 14.0,
+                    splash_radius: 0.8,
+                    gravity: 7.0,
+                    hit_radius: 0.12,
+                    muzzle_height: 0.46,
+                    muzzle_forward: 0.63,
+                }),
             },
             UnitKind::MediumTank => &UnitDef {
                 name: "Medium Tank",
@@ -65,13 +101,37 @@ impl UnitKind {
                 speed: 2.5,
                 radius: 0.5,
                 turn_speed: Some(5.5),
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::MediumShell,
+                    damage: 65,
+                    range: 9.5,
+                    cooldown: 5.0,
+                    projectile_speed: 10.5,
+                    splash_radius: 1.3,
+                    gravity: 6.0,
+                    hit_radius: 0.16,
+                    muzzle_height: 0.59,
+                    muzzle_forward: 0.72,
+                }),
             },
             UnitKind::HeavyTank => &UnitDef {
                 name: "Heavy Tank",
                 max_hp: 360,
                 speed: 1.6,
-                radius: 0.5, // heaviest gun in Phase 3
+                radius: 0.5,
                 turn_speed: Some(4.0),
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::HeavyShell,
+                    damage: 120,
+                    range: 11.0,
+                    cooldown: 6.0,
+                    projectile_speed: 6.5,
+                    splash_radius: 2.1,
+                    gravity: 4.5,
+                    hit_radius: 0.24,
+                    muzzle_height: 0.79,
+                    muzzle_forward: 0.85,
+                }),
             },
         }
     }
@@ -93,6 +153,11 @@ mod tests {
             );
             assert!(d.max_hp > 0 && d.speed > 0.0, "{}", d.name);
             assert!(d.turn_speed.is_none_or(|ts| ts > 0.0), "{}", d.name);
+            if let Some(w) = d.weapon {
+                assert!(w.damage > 0 && w.range > 0.0 && w.cooldown > 0.0, "{}", d.name);
+                assert!(w.projectile_speed > 0.0 && w.gravity > 0.0, "{}", d.name);
+                assert!(w.splash_radius >= 0.0 && w.hit_radius > 0.0, "{}", d.name);
+            }
         }
         assert!(SEPARATION_CELL >= 2.0 * MAX_UNIT_RADIUS);
     }
@@ -105,6 +170,21 @@ mod tests {
         let mt = UnitKind::MediumTank.def().turn_speed.expect("medium tank turns");
         let ht = UnitKind::HeavyTank.def().turn_speed.expect("heavy tank turns");
         assert!(lt > mt && mt > ht, "lighter tanks should turn faster than heavier tanks");
+    }
+
+    #[test]
+    fn tank_weapons_match_cooldowns_speed_damage_and_splash_tiers() {
+        let lw = UnitKind::LightTank.def().weapon.expect("light tank weapon");
+        let mw = UnitKind::MediumTank.def().weapon.expect("medium tank weapon");
+        let hw = UnitKind::HeavyTank.def().weapon.expect("heavy tank weapon");
+
+        assert_eq!(lw.cooldown, 4.0);
+        assert_eq!(mw.cooldown, 5.0);
+        assert_eq!(hw.cooldown, 6.0);
+        assert!(hw.damage > mw.damage && mw.damage > lw.damage);
+        assert!(hw.splash_radius > mw.splash_radius && mw.splash_radius > lw.splash_radius);
+        assert!(hw.projectile_speed < mw.projectile_speed && mw.projectile_speed < lw.projectile_speed);
+        assert!(hw.hit_radius > mw.hit_radius && mw.hit_radius > lw.hit_radius);
     }
 
     #[test]

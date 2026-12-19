@@ -62,6 +62,7 @@ pub enum UiAction {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PendingOrder {
     Move,
+    Attack,
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +278,10 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
     let mut rows = Vec::new();
     if let Some(speed) = world.speeds.get(e) {
         rows.push(("Speed", format!("{:.1}", speed.0)));
+    }
+    if let Some(wpn) = world.weapons.get(e) {
+        rows.push(("Damage", wpn.def.damage.to_string()));
+        rows.push(("Reload", format!("{:.0}s", wpn.def.cooldown)));
     }
     rows
 }
@@ -953,6 +958,7 @@ fn draw_order_cursor(
     let (color, label) = match (order, queuing) {
         (PendingOrder::Move, false) => (Color::new(80, 210, 110, 255), "MOVE"),
         (PendingOrder::Move, true) => (Color::new(80, 210, 110, 255), "MOVE +QUEUE"),
+        (PendingOrder::Attack, _) => (Color::new(230, 82, 82, 255), "ATTACK"),
     };
     let cx = mouse.x.round() as i32;
     let cy = mouse.y.round() as i32;
@@ -990,7 +996,14 @@ mod tests {
         assert_eq!(stats.accent, Some(0));
         assert!(!stats.hovered);
         assert_eq!(stats.health, Some((120, 360)));
-        assert_eq!(stats.rows, vec![("Speed", "1.6".to_string())]);
+        assert_eq!(
+            stats.rows,
+            vec![
+                ("Speed", "1.6".to_string()),
+                ("Damage", "120".to_string()),
+                ("Reload", "6s".to_string()),
+            ]
+        );
         assert_eq!(stats.hint, None);
     }
 

@@ -1,5 +1,6 @@
 pub mod camera;
 pub mod portrait;
+pub mod projectiles;
 pub mod target;
 pub mod terrain;
 pub mod units;
@@ -13,6 +14,7 @@ use crate::ui::Ui;
 
 use camera::{GameCamera, PickRay};
 use portrait::PortraitSet;
+use projectiles::draw_projectiles;
 use target::{LowResTarget, Viewport};
 use terrain::TerrainRenderer;
 use units::{draw_paths, draw_units};
@@ -101,6 +103,7 @@ impl Renderer {
             self.terrain.draw(&mut d3);
             draw_units(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_paths(&mut d3, &sim.world, alpha, selection);
+            draw_projectiles(&mut d3, &sim.world, alpha);
         }
 
         // Pass 1b: portrait textures, only while the panel is on screen

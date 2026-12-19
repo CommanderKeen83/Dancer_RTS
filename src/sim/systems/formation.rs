@@ -302,6 +302,9 @@ fn rotate_heading(current: (f32, f32), desired: (f32, f32), max_angle: f32) -> (
 }
 
 fn align_facing(w: &mut World, e: crate::sim::ecs::Entity, desired: Facing) {
+    if w.weapons.get(e).is_some_and(|wpn| wpn.engaged) {
+        return;
+    }
     if let (Some(facing), Some(ts)) = (w.facings.get_mut(e), w.turn_speeds.get(e)) {
         let (next, _, _) = facing.step_toward(desired, ts.0 * TICK_DURATION);
         *facing = next;
@@ -567,6 +570,17 @@ mod tests {
     fn full_player_army_traverses_ridge_gap_in_formation_legally() {
         for kind in [FormationKind::Line, FormationKind::Wedge, FormationKind::Column] {
             let mut sim = Sim::new();
+            // Pure formation traversal test: remove enemy units so combat doesn't interrupt marching
+            let enemies: Vec<Entity> = sim
+                .world
+                .owners
+                .iter()
+                .filter(|(_, o)| o.0 != 0)
+                .map(|(e, _)| e)
+                .collect();
+            for e in enemies {
+                sim.world.despawn(e);
+            }
             let player_units: Vec<Entity> = sim
                 .world
                 .owners

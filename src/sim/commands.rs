@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use super::components::{MoveQueue, MoveTarget, Position};
+use super::components::{AttackTarget, MoveQueue, MoveTarget, Position};
 use super::defs::MAX_UNIT_RADIUS;
 use super::ecs::Entity;
 use super::formation::{
@@ -11,6 +11,8 @@ use super::World;
 
 pub enum Command {
     Move { units: Vec<Entity>, target: Position, append: bool },
+    AttackUnit { units: Vec<Entity>, target: Entity },
+    AttackGround { units: Vec<Entity>, target: Position },
     SetFormation { units: Vec<Entity>, kind: FormationKind },
     ClearFormation { units: Vec<Entity> },
     DebugDamage { units: Vec<Entity>, amount: i32 },
@@ -20,6 +22,8 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
     for command in commands {
         match command {
             Command::Move { units, target, append } => order_move(w, &units, target, append),
+            Command::AttackUnit { units, target } => order_attack_unit(w, &units, target),
+            Command::AttackGround { units, target } => order_attack_ground(w, &units, target),
             Command::SetFormation { units, kind } => set_formation(w, &units, kind),
             Command::ClearFormation { units } => clear_formation(w, &units),
             Command::DebugDamage { units, amount } => apply_debug_damage(w, &units, amount),
@@ -173,6 +177,11 @@ fn order_move(w: &mut World, units: &[Entity], target: Position, append: bool) {
         return;
     }
 
+    // Explicit Move overrides any active AttackTarget
+    for &e in &movers {
+        w.attack_targets.remove(e);
+    }
+
     // If multiple units are selected and all share the same FormationKind, maintain that formation
     if let Some(kind) = selection_formation(&movers, w) {
         let clamped = w.map.clamp(target, MAX_UNIT_RADIUS);
@@ -242,6 +251,43 @@ fn order_move(w: &mut World, units: &[Entity], target: Position, append: bool) {
         w.detach_from_formation(e);
     }
     order_move_normal(w, &movers, target, append);
+}
+
+fn order_attack_unit(w: &mut World, units: &[Entity], target: Entity) {
+    if !w.entities.is_alive(target) || w.positions.get(target).is_none() {
+        return;
+    }
+    let Some(target_owner) = w.owners.get(target).map(|o| o.0) else {
+        return;
+    };
+
+    for &e in units {
+        if !w.entities.is_alive(e) || w.weapons.get(e).is_none() {
+            continue;
+        }
+        if w.owners.get(e).map(|o| o.0) == Some(target_owner) {
+            continue; // don't attack friendly units
+        }
+        w.detach_from_formation(e);
+        w.move_queues.remove(e);
+        w.move_targets.remove(e);
+        w.paths.remove(e);
+        w.attack_targets.insert(e, AttackTarget::Unit(target));
+    }
+}
+
+fn order_attack_ground(w: &mut World, units: &[Entity], target: Position) {
+    let dest = w.map.clamp(target, 0.0);
+    for &e in units {
+        if !w.entities.is_alive(e) || w.weapons.get(e).is_none() {
+            continue;
+        }
+        w.detach_from_formation(e);
+        w.move_queues.remove(e);
+        w.move_targets.remove(e);
+        w.paths.remove(e);
+        w.attack_targets.insert(e, AttackTarget::Ground(dest));
+    }
 }
 
 fn order_move_normal(w: &mut World, movers: &[Entity], target: Position, append: bool) {

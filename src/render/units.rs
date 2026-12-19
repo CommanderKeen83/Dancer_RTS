@@ -270,6 +270,7 @@ fn draw_unit_outline(
 
 pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selection: &Selection) {
     let queue_color = Color::new(80, 210, 110, 255);
+    let attack_color = Color::new(230, 82, 82, 255);
     for (e, path) in world.paths.iter() {
         if !selection.contains(e) {
             continue;
@@ -287,6 +288,27 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
                 d3.draw_line_3D(from, to, queue_color);
                 d3.draw_cube(Vector3::new(wp.x, 0.08, wp.z), 0.2, 0.12, 0.2, queue_color);
                 from = to;
+            }
+        }
+    }
+
+    for (e, target) in world.attack_targets.iter() {
+        if !selection.contains(e) {
+            continue;
+        }
+        let at = render_position(world, e, alpha);
+        let from = Vector3::new(at.x, 0.06, at.z);
+        match *target {
+            crate::sim::components::AttackTarget::Ground(gpos) => {
+                let to = Vector3::new(gpos.x, 0.06, gpos.z);
+                d3.draw_line_3D(from, to, attack_color);
+                d3.draw_cube(Vector3::new(gpos.x, 0.08, gpos.z), 0.24, 0.12, 0.24, attack_color);
+            }
+            crate::sim::components::AttackTarget::Unit(enemy) => {
+                if world.entities.is_alive(enemy) {
+                    let epos = render_position(world, enemy, alpha);
+                    d3.draw_line_3D(from, Vector3::new(epos.x, 0.06, epos.z), attack_color);
+                }
             }
         }
     }

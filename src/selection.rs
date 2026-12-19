@@ -123,7 +123,7 @@ fn min_max(a: Vector2, b: Vector2) -> (Vector2, Vector2) {
 }
 
 /// Picks the single best local-player unit under `mouse`:
-/// 1. Direct 3D ray hit against unit model boxes (body + turret), preferring the frontmost hit.
+/// 1. Direct 3D ray hit against unit model boxes (body + turret + barrel), preferring the frontmost hit.
 ///    Tests the rendered low-res texel center first, then the exact cursor ray.
 /// 2. If no direct hit, falls back to the nearest unit whose projected screen bounds lie within
 ///    a small screen-space margin (keeps small zoomed-out units easy to click).
@@ -134,12 +134,34 @@ fn pick_unit_at(
     alpha: f32,
     mouse: Vector2,
 ) -> Option<Entity> {
+    pick_unit_matching(world, camera, win, alpha, mouse, |owner| owner == LOCAL_PLAYER)
+}
+
+/// Picks the single best enemy (non-local-player) unit under `mouse`, for Attack / right-click targeting.
+pub fn pick_enemy_at(
+    world: &World,
+    camera: &GameCamera,
+    win: Vector2,
+    alpha: f32,
+    mouse: Vector2,
+) -> Option<Entity> {
+    pick_unit_matching(world, camera, win, alpha, mouse, |owner| owner != LOCAL_PLAYER)
+}
+
+fn pick_unit_matching(
+    world: &World,
+    camera: &GameCamera,
+    win: Vector2,
+    alpha: f32,
+    mouse: Vector2,
+    owner_matches: impl Fn(u8) -> bool + Copy,
+) -> Option<Entity> {
     let texel_ray = window_to_texel_ray(camera, mouse, win)?;
-    if let Some(e) = ray_pick_unit(world, alpha, texel_ray) {
+    if let Some(e) = ray_pick_unit(world, alpha, texel_ray, owner_matches) {
         return Some(e);
     }
     if let Some(exact_ray) = window_to_ray(camera, mouse, win) {
-        if let Some(e) = ray_pick_unit(world, alpha, exact_ray) {
+        if let Some(e) = ray_pick_unit(world, alpha, exact_ray, owner_matches) {
             return Some(e);
         }
     }
@@ -149,7 +171,7 @@ fn pick_unit_at(
     let mut best: Option<(Entity, f32, f32)> = None;
 
     for (e, _) in world.positions.iter() {
-        if world.owners.get(e).map(|o| o.0) != Some(LOCAL_PLAYER) {
+        if !world.owners.get(e).is_some_and(|o| owner_matches(o.0)) {
             continue;
         }
         let at = render_position(world, e, alpha);
@@ -193,10 +215,15 @@ fn pick_unit_at(
     best.map(|(e, _, _)| e)
 }
 
-fn ray_pick_unit(world: &World, alpha: f32, ray: PickRay) -> Option<Entity> {
+fn ray_pick_unit(
+    world: &World,
+    alpha: f32,
+    ray: PickRay,
+    owner_matches: impl Fn(u8) -> bool,
+) -> Option<Entity> {
     let mut best: Option<(Entity, f32)> = None;
     for (e, _) in world.positions.iter() {
-        if world.owners.get(e).map(|o| o.0) != Some(LOCAL_PLAYER) {
+        if !world.owners.get(e).is_some_and(|o| owner_matches(o.0)) {
             continue;
         }
         let at = render_position(world, e, alpha);
@@ -529,5 +556,22 @@ mod tests {
         let mut sel = Selection::new();
         click_at(&mut sel, &w, &cam, east_tip);
         assert!(!sel.contains(tank), "old East barrel position should miss after turning West");
+    }
+
+    #[test]
+    fn pick_enemy_at_hits_enemy_and_ignores_friendly_unit() {
+        let mut w = World::new();
+        let friendly = w.spawn_unit(UnitKind::MediumTank, Position { x: -2.0, z: 0.0 }, LOCAL_PLAYER);
+        let enemy = w.spawn_unit(UnitKind::HeavyTank, Position { x: 2.0, z: 0.0 }, 1);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);
+        let win = win_size();
+
+        let enemy_px = world_to_window(&cam, Vector3::new(2.0, 0.4, 0.0), win).unwrap();
+        let friendly_px = world_to_window(&cam, Vector3::new(-2.0, 0.3, 0.0), win).unwrap();
+
+        assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, enemy_px), Some(enemy));
+        assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, friendly_px), None);
+        assert_ne!(friendly, enemy);
     }
 }

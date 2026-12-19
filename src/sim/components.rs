@@ -1,7 +1,11 @@
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
-#[derive(Clone, Copy)]
+use crate::config::TICK_RATE;
+use crate::sim::defs::WeaponDef;
+use crate::sim::ecs::Entity;
+
+#[derive(Clone, Copy, Debug)]
 pub struct Position {
     pub x: f32,
     pub z: f32,
@@ -29,7 +33,6 @@ impl Facing {
     }
 
     /// Unit XZ forward vector `(dx, dz)` for this facing.
-    #[allow(dead_code)]
     pub fn dir(self) -> (f32, f32) {
         self.0.sin_cos()
     }
@@ -65,6 +68,36 @@ pub struct PrevFacing(pub Facing);
 /// Maximum turning rate in radians per second.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TurnSpeed(pub f32);
+
+/// Mounted weapon state on an armed unit.
+#[derive(Clone, Copy, Debug)]
+pub struct Weapon {
+    pub def: WeaponDef,
+    /// Ticks remaining before this weapon may fire again (`0` = ready).
+    pub cooldown_ticks: u32,
+    /// True while this unit is actively aiming at a target (prevents idle formations from overriding facing).
+    pub engaged: bool,
+}
+
+impl Weapon {
+    pub fn new(def: WeaponDef) -> Self {
+        Self { def, cooldown_ticks: 0, engaged: false }
+    }
+
+    /// Cooldown duration in whole simulation ticks (exact, drift-free).
+    pub fn reload_ticks(&self) -> u32 {
+        (self.def.cooldown * TICK_RATE).round().max(1.0) as u32
+    }
+}
+
+/// Explicit attack order issued by the player (Attack command or right-clicking an enemy).
+#[derive(Clone, Copy, Debug)]
+pub enum AttackTarget {
+    /// Chase and attack a specific enemy unit until it is destroyed.
+    Unit(Entity),
+    /// Drive until within weapon range and line of sight, then stop and fire at this ground position.
+    Ground(Position),
+}
 
 #[derive(Clone, Copy)]
 pub struct MoveTarget(pub Position);
