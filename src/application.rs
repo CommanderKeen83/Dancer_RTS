@@ -3,7 +3,7 @@ use crate::{
     config::*,
     input::FrameInput,
     render::Renderer,
-    selection::{pick_enemy_at, Selection},
+    selection::{pick_any_unit_at, pick_enemy_at, Selection},
     sim::{commands::Command, components::Position, formation::selection_formation, Sim},
     ui::{PendingOrder, Ui, UiAction},
 };
@@ -176,14 +176,14 @@ impl Application {
                     }
                 }
                 PendingOrder::Attack => {
-                    if let Some(enemy) = pick_enemy_at(
+                    if let Some(target) = pick_any_unit_at(
                         &self.sim.world,
                         &self.renderer.camera,
                         input.window_size,
                         alpha,
                         input.mouse_pos,
                     ) {
-                        self.sim.push_command(Command::AttackUnit { units, target: enemy });
+                        self.sim.push_command(Command::AttackUnit { units, target });
                         self.pending_order = None;
                         self.order_queued_any = false;
                     } else if let Some(p) = self.renderer.window_to_ground(

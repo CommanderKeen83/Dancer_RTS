@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 
 use crate::config::TICK_DURATION;
 use crate::sim::defs::{ProjectileKind, WeaponDef};
+use crate::sim::ecs::Entity;
 
 /// Maximum historical trail points retained per projectile (newest at back).
 pub const MAX_TRAIL_POINTS: usize = 16;
@@ -32,7 +33,9 @@ impl Vec3 {
 #[derive(Clone, Debug)]
 pub struct Projectile {
     pub kind: ProjectileKind,
+    #[allow(dead_code)]
     pub owner: u8,
+    pub shooter: Option<Entity>,
     pub pos: Vec3,
     pub prev_pos: Vec3,
     pub vel: Vec3,
@@ -46,7 +49,13 @@ pub struct Projectile {
 
 impl Projectile {
     /// Launches a ballistic shell from `muzzle` so its arc passes through `target`.
-    pub fn launch(owner: u8, weapon: WeaponDef, muzzle: Vec3, target: Vec3) -> Self {
+    pub fn launch(
+        owner: u8,
+        shooter: Option<Entity>,
+        weapon: WeaponDef,
+        muzzle: Vec3,
+        target: Vec3,
+    ) -> Self {
         let dx = target.x - muzzle.x;
         let dz = target.z - muzzle.z;
         let horiz_dist = (dx * dx + dz * dz).sqrt();
@@ -71,6 +80,7 @@ impl Projectile {
         Self {
             kind: weapon.projectile,
             owner,
+            shooter,
             pos: muzzle,
             prev_pos: muzzle,
             vel: Vec3::new(vx, vy, vz),
@@ -132,7 +142,7 @@ mod tests {
         let muzzle = Vec3::new(0.0, weapon.muzzle_height, 0.0);
         let target = Vec3::new(6.5, 0.3, 0.0); // 6.5 units / 6.5 u/s = exactly 1.0s (20 ticks)
 
-        let mut p = Projectile::launch(0, weapon, muzzle, target);
+        let mut p = Projectile::launch(0, None, weapon, muzzle, target);
         let mut max_y = muzzle.y;
         for _ in 0..20 {
             p.prev_pos = p.pos;
@@ -152,7 +162,7 @@ mod tests {
         let muzzle = Vec3::new(0.0, weapon.muzzle_height, 0.0);
         let target = Vec3::new(13.0, 0.0, 0.0); // 13.0 / 6.5 = exactly 2.0s (40 ticks)
 
-        let mut p = Projectile::launch(0, weapon, muzzle, target);
+        let mut p = Projectile::launch(0, None, weapon, muzzle, target);
         let mut max_y = muzzle.y;
         for _ in 0..40 {
             p.prev_pos = p.pos;

@@ -263,16 +263,10 @@ fn order_attack_unit(w: &mut World, units: &[Entity], target: Entity) {
     if !w.entities.is_alive(target) || w.positions.get(target).is_none() {
         return;
     }
-    let Some(target_owner) = w.owners.get(target).map(|o| o.0) else {
-        return;
-    };
 
     for &e in units {
-        if !w.entities.is_alive(e) || !w.can_fire(e) {
+        if e == target || !w.entities.is_alive(e) || !w.can_fire(e) {
             continue;
-        }
-        if w.owners.get(e).map(|o| o.0) == Some(target_owner) {
-            continue; // don't attack friendly units
         }
         w.detach_from_formation(e);
         w.move_queues.remove(e);

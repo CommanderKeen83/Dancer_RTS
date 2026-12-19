@@ -125,7 +125,7 @@ pub fn update_combat(w: &mut World) {
         let order = w.attack_targets.get(e).copied();
         match order {
             Some(AttackTarget::Unit(target)) => {
-                if !is_valid_enemy(w, target, owner) {
+                if target == e || !is_valid_target(w, target) {
                     w.attack_targets.remove(e);
                     w.move_targets.remove(e);
                     w.paths.remove(e);
@@ -286,7 +286,7 @@ fn fire_projectile(
     let target_ground = w.map.height_at(tpos.x, tpos.z);
     let aim_point = Vec3::new(tpos.x, target_ground + aim_y, tpos.z);
 
-    let proj = Projectile::launch(owner, weapon_def, muzzle, aim_point);
+    let proj = Projectile::launch(owner, Some(shooter), weapon_def, muzzle, aim_point);
     w.projectiles.push(proj);
 
     if let Some(wpn) = w.weapons.get_mut(shooter) {
@@ -295,7 +295,8 @@ fn fire_projectile(
 }
 
 /// Advances all in-flight projectiles, checks direct hits / rock / ground impacts,
-/// applies enemy-only splash damage with linear falloff, and ages impact effects.
+/// applies splash damage with linear falloff to all units (including friendlies),
+/// and ages impact effects.
 pub fn update_projectiles(w: &mut World) {
     for imp in &mut w.impacts {
         imp.age += TICK_DURATION;
@@ -311,8 +312,8 @@ pub fn update_projectiles(w: &mut World) {
 
         let mut impact_t: Option<f32> = None;
 
-        // 1. Direct collision with enemy units along the segment start -> p.pos
-        if let Some(t) = find_enemy_hit_t(w, p.owner, start, p.pos, p.hit_radius) {
+        // 1. Direct collision with any unit along the segment start -> p.pos (friendly fire allowed)
+        if let Some(t) = find_unit_hit_t(w, p.shooter, start, p.pos, p.hit_radius) {
             impact_t = Some(t);
         }
 
@@ -339,7 +340,7 @@ pub fn update_projectiles(w: &mut World) {
             let mut hit_pos = start.lerp(p.pos, t);
             let ground_hit = w.map.height_at(hit_pos.x, hit_pos.z);
             hit_pos.y = hit_pos.y.max(ground_hit);
-            apply_splash_damage(w, p.owner, hit_pos, p.damage, p.splash_radius, p.hit_radius);
+            apply_splash_damage(w, hit_pos, p.damage, p.splash_radius, p.hit_radius);
             w.impacts.push(ImpactEffect::new(p.kind, hit_pos, p.splash_radius));
             continue;
         }
@@ -357,9 +358,9 @@ pub fn update_projectiles(w: &mut World) {
     w.projectiles = surviving;
 }
 
-fn find_enemy_hit_t(
+fn find_unit_hit_t(
     w: &World,
-    shooter_owner: u8,
+    shooter: Option<Entity>,
     start: Vec3,
     end: Vec3,
     hit_radius: f32,
@@ -370,7 +371,7 @@ fn find_enemy_hit_t(
     let mut best_t: Option<f32> = None;
 
     for (e, &epos) in w.positions.iter() {
-        if !is_valid_enemy(w, e, shooter_owner) {
+        if Some(e) == shooter || !is_valid_target(w, e) {
             continue;
         }
         let radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0) + hit_radius;
@@ -424,7 +425,6 @@ fn find_rock_hit_t(map: &Map, start: Vec3, end: Vec3) -> Option<f32> {
 
 fn apply_splash_damage(
     w: &mut World,
-    shooter_owner: u8,
     impact: Vec3,
     peak_damage: i32,
     splash_radius: f32,
@@ -433,7 +433,7 @@ fn apply_splash_damage(
     let mut hits: Vec<(Entity, i32)> = Vec::new();
 
     for (e, &epos) in w.positions.iter() {
-        if !is_valid_enemy(w, e, shooter_owner) {
+        if !is_valid_target(w, e) {
             continue;
         }
         let unit_radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);
@@ -458,10 +458,14 @@ fn apply_splash_damage(
     }
 }
 
-fn is_valid_enemy(w: &World, target: Entity, shooter_owner: u8) -> bool {
+fn is_valid_target(w: &World, target: Entity) -> bool {
     w.entities.is_alive(target)
         && w.positions.get(target).is_some()
         && w.healths.get(target).is_some_and(|h| h.current > 0)
+}
+
+fn is_valid_enemy(w: &World, target: Entity, shooter_owner: u8) -> bool {
+    is_valid_target(w, target)
         && w.owners.get(target).is_some_and(|o| o.0 != shooter_owner)
 }
 
@@ -608,22 +612,24 @@ mod tests {
     }
 
     #[test]
-    fn heavy_tank_splash_damages_nearby_enemies_and_spares_allies() {
+    fn heavy_tank_splash_damages_all_nearby_units_regardless_of_party() {
         let mut sim = empty_sim();
         let heavy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -11.5, z: -8.5 }, 0);
-        // Primary enemy 6 units East, secondary enemy 1.2 units North of primary (within 2.1 splash)
+        // Primary enemy 6 units East, secondary enemy & friendly tank within 2.1 splash
         let primary = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -5.5, z: -8.5 }, 1);
         let nearby_enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -7.3 }, 1);
         let far_enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -4.5 }, 1);
-        // Friendly Scout right next to primary enemy should NOT take friendly splash damage
-        let ally = sim.world.spawn_unit(UnitKind::Scout, Position { x: -5.5, z: -9.5 }, 0);
-        // Disarm the enemy HeavyTank so only our player HeavyTank shoots
+        let nearby_ally = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -5.5, z: -9.7 }, 0);
+        let far_ally = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -12.5 }, 0);
+        // Disarm the enemy HeavyTank and ally MediumTank so only our player HeavyTank shoots
         sim.world.weapons.remove(primary);
+        sim.world.weapons.remove(nearby_ally);
 
         let primary_hp0 = sim.world.healths.get(primary).unwrap().current;
         let nearby_hp0 = sim.world.healths.get(nearby_enemy).unwrap().current;
         let far_hp0 = sim.world.healths.get(far_enemy).unwrap().current;
-        let ally_hp0 = sim.world.healths.get(ally).unwrap().current;
+        let ally_hp0 = sim.world.healths.get(nearby_ally).unwrap().current;
+        let far_ally_hp0 = sim.world.healths.get(far_ally).unwrap().current;
 
         sim.push_command(Command::AttackUnit { units: vec![heavy], target: primary });
         // Run enough ticks for 1 shell to fly ~6 units at 6.5 u/s (~19 ticks) and impact
@@ -634,7 +640,8 @@ mod tests {
         let primary_hp = sim.world.healths.get(primary).unwrap().current;
         let nearby_hp = sim.world.healths.get(nearby_enemy).unwrap().current;
         let far_hp = sim.world.healths.get(far_enemy).unwrap().current;
-        let ally_hp = sim.world.healths.get(ally).unwrap().current;
+        let ally_hp = sim.world.healths.get(nearby_ally).unwrap().current;
+        let far_ally_hp = sim.world.healths.get(far_ally).unwrap().current;
 
         assert_eq!(primary_hp0 - primary_hp, 120, "direct HeavyTank hit should deal full 120 dmg");
         assert!(
@@ -642,8 +649,79 @@ mod tests {
             "nearby enemy should take partial splash damage (lost {})",
             nearby_hp0 - nearby_hp
         );
+        assert!(
+            ally_hp < ally_hp0 && (ally_hp0 - ally_hp) < 120,
+            "nearby friendly unit should also take partial splash damage (lost {})",
+            ally_hp0 - ally_hp
+        );
         assert_eq!(far_hp, far_hp0, "enemy outside splash radius should take no damage");
-        assert_eq!(ally_hp, ally_hp0, "friendly unit should not take friendly splash damage");
+        assert_eq!(far_ally_hp, far_ally_hp0, "friendly unit outside splash radius should take no damage");
+    }
+
+    #[test]
+    fn projectile_direct_hits_friendly_unit_in_line_of_fire() {
+        let mut sim = empty_sim();
+        let shooter = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -12.5, z: -8.5 }, 0);
+        // Friendly HeavyTank standing directly between shooter and enemy
+        let blocker = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -9.5, z: -8.5 }, 0);
+        let enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -6.5, z: -8.5 }, 1);
+        sim.world.weapons.remove(blocker);
+
+        let blocker_hp0 = sim.world.healths.get(blocker).unwrap().current;
+        let enemy_hp0 = sim.world.healths.get(enemy).unwrap().current;
+
+        sim.push_command(Command::AttackUnit { units: vec![shooter], target: enemy });
+        for _ in 0..25 {
+            sim.tick();
+        }
+
+        let blocker_hp = sim.world.healths.get(blocker).unwrap().current;
+        let enemy_hp = sim.world.healths.get(enemy).unwrap().current;
+        assert_eq!(
+            blocker_hp0 - blocker_hp,
+            UnitKind::LightTank.def().weapon.unwrap().damage,
+            "shell should directly hit friendly blocker in the line of fire"
+        );
+        assert_eq!(enemy_hp, enemy_hp0, "enemy behind friendly blocker should be shielded by the impact");
+    }
+
+    #[test]
+    fn explicit_attack_unit_and_attack_ground_allow_friendly_and_self_damage() {
+        let mut sim = empty_sim();
+        let shooter = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -11.5, z: -8.5 }, 0);
+        let ally = sim.world.spawn_unit(UnitKind::Scout, Position { x: -6.5, z: -8.5 }, 0);
+
+        // 1. Explicit AttackUnit command on a friendly unit destroys it
+        sim.push_command(Command::AttackUnit { units: vec![shooter], target: ally });
+        for _ in 0..40 {
+            sim.tick();
+        }
+        assert!(!sim.world.entities.is_alive(ally), "AttackUnit should be allowed against friendly units");
+        assert!(sim.world.attack_targets.get(shooter).is_none());
+
+        // 2. AttackGround right in front of shooter damages both a nearby ally and the shooter itself
+        let shooter2 = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -11.5, z: -4.5 }, 0);
+        let close_ally = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -10.0, z: -3.5 }, 0);
+        sim.world.weapons.remove(close_ally);
+        let shooter2_hp0 = sim.world.healths.get(shooter2).unwrap().current;
+        let close_ally_hp0 = sim.world.healths.get(close_ally).unwrap().current;
+
+        sim.push_command(Command::AttackGround {
+            units: vec![shooter2],
+            target: Position { x: -10.5, z: -4.5 },
+        });
+        for _ in 0..15 {
+            sim.tick();
+        }
+
+        assert!(
+            sim.world.healths.get(close_ally).unwrap().current < close_ally_hp0,
+            "AttackGround splash should damage friendly units"
+        );
+        assert!(
+            sim.world.healths.get(shooter2).unwrap().current < shooter2_hp0,
+            "point-blank splash should also damage the shooter itself"
+        );
     }
 
     #[test]

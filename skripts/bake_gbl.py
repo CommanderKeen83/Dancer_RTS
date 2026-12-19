@@ -65,15 +65,53 @@ def read_accessor(js, binary, idx):
     return np.frombuffer(binary, dtype=dt, count=a["count"] * comps, offset=off).reshape(-1, comps)
 
 
+def select_terrain_mesh(js, binary):
+    """Pick the Terrain mesh (preferring a node/mesh named 'Terrain', else largest XZ footprint)."""
+    meshes = js.get("meshes", [])
+    if len(meshes) == 1:
+        return 0
+
+    node_names_by_mesh = {}
+    for node in js.get("nodes", []):
+        if "mesh" in node and "name" in node:
+            node_names_by_mesh.setdefault(node["mesh"], []).append(node["name"])
+
+    for mi, mesh in enumerate(meshes):
+        names = [mesh.get("name", "")] + node_names_by_mesh.get(mi, [])
+        if any(n.lower() == "terrain" for n in names):
+            return mi
+
+    best_idx, best_area = 0, -1.0
+    for mi, mesh in enumerate(meshes):
+        prim = mesh["primitives"][0]
+        pos = read_accessor(js, binary, prim["attributes"]["POSITION"])
+        area = float((pos[:, 0].max() - pos[:, 0].min()) * (pos[:, 2].max() - pos[:, 2].min()))
+        if area > best_area:
+            best_idx, best_area = mi, area
+    return best_idx
+
+
 def load_terrain(path):
     js, binary = load_glb(path)
-    prim = js["meshes"][0]["primitives"][0]
+    mesh_idx = select_terrain_mesh(js, binary)
+    if len(js.get("meshes", [])) > 1:
+        mesh_name = js["meshes"][mesh_idx].get("name", f"mesh_{mesh_idx}")
+        print(f"selected mesh {mesh_idx} ({mesh_name}) out of {len(js['meshes'])} meshes")
+    prim = js["meshes"][mesh_idx]["primitives"][0]
     pos = read_accessor(js, binary, prim["attributes"]["POSITION"]).astype(np.float64)
     uv = read_accessor(js, binary, prim["attributes"]["TEXCOORD_0"]).astype(np.float64)
     idx = read_accessor(js, binary, prim["indices"]).reshape(-1, 3).astype(np.int64)
     tex = None
-    if js.get("images"):
-        v = js["bufferViews"][js["images"][0]["bufferView"]]
+    img_idx = None
+    if "material" in prim and js.get("materials"):
+        mat = js["materials"][prim["material"]]
+        bct = mat.get("pbrMetallicRoughness", {}).get("baseColorTexture")
+        if bct is not None and js.get("textures"):
+            img_idx = js["textures"][bct["index"]].get("source")
+    if img_idx is None and js.get("images"):
+        img_idx = 0
+    if img_idx is not None and js.get("images"):
+        v = js["bufferViews"][js["images"][img_idx]["bufferView"]]
         o = v.get("byteOffset", 0)
         tex = np.asarray(Image.open(io.BytesIO(binary[o:o + v["byteLength"]])).convert("RGB"))
     return pos, uv, idx, tex

@@ -50,7 +50,7 @@ pub struct World {
 impl World {
     pub fn new() -> Self {
         Self {
-            map: Map::from_rtsm(include_bytes!("../assets/test_map.rtsmap"))
+            map: Map::from_rtsm(include_bytes!("../assets/map.rtsmap"))
                 .expect("bundled map failed to load"),
             entities: Entities::new(),
             positions: SparseSet::new(),

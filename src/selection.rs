@@ -137,7 +137,7 @@ fn pick_unit_at(
     pick_unit_matching(world, camera, win, alpha, mouse, |owner| owner == LOCAL_PLAYER)
 }
 
-/// Picks the single best enemy (non-local-player) unit under `mouse`, for Attack / right-click targeting.
+/// Picks the single best enemy (non-local-player) unit under `mouse`, for right-click targeting.
 pub fn pick_enemy_at(
     world: &World,
     camera: &GameCamera,
@@ -146,6 +146,17 @@ pub fn pick_enemy_at(
     mouse: Vector2,
 ) -> Option<Entity> {
     pick_unit_matching(world, camera, win, alpha, mouse, |owner| owner != LOCAL_PLAYER)
+}
+
+/// Picks the single best unit of any party under `mouse`, for explicit Attack command targeting.
+pub fn pick_any_unit_at(
+    world: &World,
+    camera: &GameCamera,
+    win: Vector2,
+    alpha: f32,
+    mouse: Vector2,
+) -> Option<Entity> {
+    pick_unit_matching(world, camera, win, alpha, mouse, |_| true)
 }
 
 fn pick_unit_matching(
@@ -581,6 +592,8 @@ mod tests {
 
         assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, enemy_px), Some(enemy));
         assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, friendly_px), None);
+        assert_eq!(pick_any_unit_at(&w, &cam, win, 0.0, enemy_px), Some(enemy));
+        assert_eq!(pick_any_unit_at(&w, &cam, win, 0.0, friendly_px), Some(friendly));
         assert_ne!(friendly, enemy);
     }
 

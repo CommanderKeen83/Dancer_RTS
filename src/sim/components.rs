@@ -150,7 +150,7 @@ impl Anchor {
 /// Explicit attack order issued by the player (Attack command or right-clicking an enemy).
 #[derive(Clone, Copy, Debug)]
 pub enum AttackTarget {
-    /// Chase and attack a specific enemy unit until it is destroyed.
+    /// Chase and attack a specific unit (enemy or friendly) until it is destroyed.
     Unit(Entity),
     /// Drive until within weapon range and line of sight, then stop and fire at this ground position.
     Ground(Position),
