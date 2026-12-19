@@ -145,5 +145,6 @@ impl Renderer {
             self.portraits.draw(&mut d, &tiles);
         }
         ui.draw_portrait_overlays(&mut d, win);
+        ui.draw_map_context_menu(&mut d, win);
     }
 }

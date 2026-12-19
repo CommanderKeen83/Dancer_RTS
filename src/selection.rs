@@ -11,7 +11,7 @@ use crate::render::{
 };
 use crate::sim::{defs::UnitKind, ecs::Entity, World};
 
-const DRAG_THRESHOLD: f32 = 6.0;            // px; below this a drag counts as a click
+pub const DRAG_THRESHOLD: f32 = 6.0;         // px; below this a drag counts as a click
 const CLICK_PICK_MARGIN_INTERNAL: f32 = 2.0; // low-res px around a unit's rendered bounds
 
 pub struct Selection {
@@ -69,6 +69,13 @@ impl Selection {
             return None;
         }
         Some((min, max))
+    }
+
+    /// Cancel an in-progress mouse press/drag so releasing the button does not
+    /// select, deselect, or box-select (e.g. when a long-press opens a context menu).
+    pub fn cancel_drag(&mut self) {
+        self.drag_start = None;
+        self.press_hit = None;
     }
 
     pub fn update(&mut self, input: &FrameInput, world: &World, camera: &GameCamera, alpha: f32) {
@@ -613,5 +620,33 @@ mod tests {
         let mut sel = Selection::new();
         click_at(&mut sel, &w, &cam, px);
         assert!(sel.contains(tank), "clicking unit on 6-unit-high plateau should select it");
+    }
+
+    #[test]
+    fn cancel_drag_preserves_selection_on_release() {
+        let mut w = flat_world();
+        let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);
+        let win = win_size();
+
+        let empty_ground = world_to_window(&cam, Vector3::new(4.0, 0.0, 0.0), win).unwrap();
+        let mut sel = Selection::new();
+        sel.selected.insert(tank);
+
+        let mut press = blank_input(empty_ground);
+        press.left_pressed = true;
+        press.left_down = true;
+        sel.update(&press, &w, &cam, 0.0);
+
+        // Long-press triggers context menu and cancels selection drag
+        sel.cancel_drag();
+
+        let mut release = blank_input(empty_ground);
+        release.left_released = true;
+        sel.update(&release, &w, &cam, 0.0);
+
+        assert!(sel.contains(tank), "cancelled drag release must not clear existing selection");
+        assert!(sel.drag_rect().is_none());
     }
 }

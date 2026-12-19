@@ -22,6 +22,8 @@ pub struct FrameInput {
     pub action_anchor_down: bool,
     pub action_detach_pressed: bool,
     pub action_detach_down: bool,
+    pub build_hotkey_pressed: Option<usize>,
+    pub build_hotkey_down: Option<usize>,
 }
 
 impl Default for FrameInput {
@@ -47,6 +49,8 @@ impl Default for FrameInput {
             action_anchor_down: false,
             action_detach_pressed: false,
             action_detach_down: false,
+            build_hotkey_pressed: None,
+            build_hotkey_down: None,
         }
     }
 }

@@ -119,6 +119,9 @@ impl Application {
                     }
                 }
             }
+            UiAction::Build(_kind) => {
+                // Building placement/construction will be wired up later.
+            }
         }
     }
 
@@ -213,6 +216,15 @@ impl Application {
             has_selection,
         );
 
+        let build_keys = [
+            KeyboardKey::KEY_ONE,
+            KeyboardKey::KEY_TWO,
+            KeyboardKey::KEY_THREE,
+            KeyboardKey::KEY_FOUR,
+            KeyboardKey::KEY_FIVE,
+            KeyboardKey::KEY_SIX,
+        ];
+
         FrameInput {
             mouse_pos: self.rl.get_mouse_position(),
             window_size: Vector2::new(
@@ -238,6 +250,8 @@ impl Application {
             action_anchor_down: self.rl.is_key_down(KeyboardKey::KEY_E),
             action_detach_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_R),
             action_detach_down: self.rl.is_key_down(KeyboardKey::KEY_R),
+            build_hotkey_pressed: build_keys.iter().position(|&k| self.rl.is_key_pressed(k)),
+            build_hotkey_down: build_keys.iter().position(|&k| self.rl.is_key_down(k)),
         }
     }
 
@@ -252,6 +266,18 @@ impl Application {
 
         // after the ticks, so alpha matches what is about to be drawn
         let alpha = self.accumulator / TICK_DURATION;
+        let ground_at_cursor = if input.left_pressed && self.pending_order.is_none() {
+            self.renderer.window_to_ground(
+                input.mouse_pos,
+                input.window_size,
+                &self.sim.world.map,
+            )
+        } else {
+            None
+        };
+        if self.ui.update_map_hold(dt, input, ground_at_cursor, self.pending_order.is_some()) {
+            self.selection.cancel_drag();
+        }
         self.selection.update(input, &self.sim.world, &self.renderer.camera, alpha);
 
         let selected = self.selection.sorted();

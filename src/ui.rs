@@ -3,6 +3,7 @@ use sola_raylib::prelude::*;
 use crate::config::TICK_DURATION;
 use crate::input::FrameInput;
 use crate::render::units::owner_color_by_id;
+use crate::selection::DRAG_THRESHOLD;
 use crate::sim::{
     components::AnchorPhase,
     defs::UnitKind,
@@ -17,6 +18,8 @@ const SLIDE_SPEED: f32 = 5.0;     // full travel per second (0.2 s)
 const HIDE_DELAY: f32 = 0.15;     // seconds with nothing selected before it hides
 const MIN_STATS_W: i32 = 80;      // minimum stats column width in UI-scale units
 pub const MAX_PORTRAIT_TILES: usize = 16;
+pub const LONG_PRESS_DURATION: f32 = 0.35;        // seconds of stationary left-hold to open build menu
+pub const LONG_PRESS_INDICATOR_DELAY: f32 = 0.12; // seconds before showing the hold-progress ring
 
 /// A distinct `(kind, owner)` bucket derived from the current selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +53,40 @@ impl StatsView {
     }
 }
 
+/// Buildable structure types exposed by the map long-press build context menu.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BuildingKind {
+    Barracks,
+    Factory,
+    Turret,
+    Wall,
+    Depot,
+    Radar,
+}
+
+impl BuildingKind {
+    #[allow(dead_code)]
+    pub const ALL: [BuildingKind; 6] = [
+        BuildingKind::Barracks,
+        BuildingKind::Factory,
+        BuildingKind::Turret,
+        BuildingKind::Wall,
+        BuildingKind::Depot,
+        BuildingKind::Radar,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BuildingKind::Barracks => "Barracks",
+            BuildingKind::Factory => "Factory",
+            BuildingKind::Turret => "Turret",
+            BuildingKind::Wall => "Wall",
+            BuildingKind::Depot => "Depot",
+            BuildingKind::Radar => "Radar",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UiAction {
     /// Narrow the selection to this group (or remove it, with `remove`).
@@ -61,6 +98,7 @@ pub enum UiAction {
     Anchor,
     Detach,
     ToggleFormation(FormationKind),
+    Build(BuildingKind),
 }
 
 /// Active map-targeting mode armed from the command card (local client state).
@@ -77,6 +115,53 @@ struct ActionSlot {
     hotkey: &'static str,
     accent: Color,
 }
+
+#[derive(Clone, Copy)]
+struct BuildSlot {
+    kind: BuildingKind,
+    label: &'static str,
+    hotkey: &'static str,
+    accent: Color,
+}
+
+const BUILD_SLOTS: [BuildSlot; 6] = [
+    BuildSlot {
+        kind: BuildingKind::Barracks,
+        label: "BRK",
+        hotkey: "1",
+        accent: Color::new(80, 210, 110, 255),
+    },
+    BuildSlot {
+        kind: BuildingKind::Factory,
+        label: "FAC",
+        hotkey: "2",
+        accent: Color::new(235, 160, 55, 255),
+    },
+    BuildSlot {
+        kind: BuildingKind::Turret,
+        label: "TUR",
+        hotkey: "3",
+        accent: Color::new(230, 82, 82, 255),
+    },
+    BuildSlot {
+        kind: BuildingKind::Wall,
+        label: "WAL",
+        hotkey: "4",
+        accent: Color::new(165, 180, 200, 255),
+    },
+    BuildSlot {
+        kind: BuildingKind::Depot,
+        label: "DEP",
+        hotkey: "5",
+        accent: Color::new(235, 195, 75, 255),
+    },
+    BuildSlot {
+        kind: BuildingKind::Radar,
+        label: "RAD",
+        hotkey: "6",
+        accent: Color::new(90, 185, 240, 255),
+    },
+];
 
 /// 3 columns x 2 rows command card (row-major): top row holds Move, Attack, Patrol;
 /// bottom row displays Anchor/Detach for Artillery or Formations when >1 non-artillery unit is selected.
@@ -393,6 +478,17 @@ pub fn portrait_tiles(zone: Rectangle, n: usize) -> Vec<Rectangle> {
     }
 }
 
+/// Shared integer scale, panel height, padding, gap, and command button size derived from `win_h`.
+fn command_metrics(win_h: f32) -> (i32, f32, f32, f32, f32) {
+    let scale = (win_h as i32 / REF_HEIGHT).max(1);
+    let h = (((win_h * PANEL_FRACTION) as i32 / scale).max(1) * scale) as f32;
+    let pad = (6 * scale) as f32;
+    let gap = (4 * scale) as f32;
+    let side = (h - 2.0 * pad).max(1.0);
+    let btn = ((side - gap) / 2.0).floor().max(1.0);
+    (scale, h, pad, gap, btn)
+}
+
 /// All panel rectangles in window pixels, computed from the window size and group count alone.
 #[derive(Clone, Copy)]
 pub struct Layout {
@@ -407,19 +503,13 @@ pub struct Layout {
 impl Layout {
     /// `slide`: 0.0 = fully hidden below the window, 1.0 = fully shown.
     pub fn new(win_w: f32, win_h: f32, slide: f32, groups: usize) -> Self {
-        let scale = (win_h as i32 / REF_HEIGHT).max(1);
-        let h = ((win_h * PANEL_FRACTION) as i32 / scale).max(1) * scale;
-        let h = h as f32;
-
-        let pad = (6 * scale) as f32;
-        let gap = (4 * scale) as f32;
+        let (scale, h, pad, gap, btn) = command_metrics(win_h);
 
         let panel = Rectangle::new(0.0, win_h - h, win_w, h);
         let side = (h - 2.0 * pad).max(1.0);
         let top = panel.y + pad;
 
         // 3 columns x 2 rows of square buttons
-        let btn = ((side - gap) / 2.0).floor().max(1.0);
         let actions_w = 3.0 * btn + 2.0 * gap;
         let actions = Rectangle::new(win_w - pad - actions_w, top, actions_w, side);
 
@@ -448,6 +538,54 @@ impl Layout {
     }
 }
 
+/// Pure geometry of the floating map build context menu in window pixels.
+/// Uses the exact same button size and 3x2 grid layout as the Context Window's Action Buttons.
+#[derive(Clone, Copy)]
+pub struct BuildMenuLayout {
+    pub scale: i32,
+    pub frame: Rectangle,
+    pub header: Rectangle,
+    #[allow(dead_code)]
+    pub grid: Rectangle,
+    pub buttons: [Rectangle; 6],
+}
+
+impl BuildMenuLayout {
+    pub fn new(anchor: Vector2, win: Vector2, panel_top: Option<f32>) -> Self {
+        let (scale, _h, _pad, gap, btn) = command_metrics(win.y);
+        let frame_pad = (5 * scale) as f32;
+        let header_h = (10 * scale) as f32;
+        let grid_w = 3.0 * btn + 2.0 * gap;
+        let grid_h = 2.0 * btn + gap;
+        let menu_w = grid_w + 2.0 * frame_pad;
+        let menu_h = frame_pad + header_h + gap + grid_h + frame_pad;
+
+        let offset = (6 * scale) as f32;
+        let margin = (6 * scale) as f32;
+        let max_bottom = panel_top
+            .map_or(win.y - margin, |pt| (pt - margin).min(win.y - margin));
+
+        let mut x = anchor.x + offset;
+        if x + menu_w > win.x - margin {
+            x = anchor.x - offset - menu_w;
+        }
+        x = x.clamp(margin, (win.x - margin - menu_w).max(margin)).round();
+
+        let mut y = anchor.y + offset;
+        if y + menu_h > max_bottom {
+            y = anchor.y - offset - menu_h;
+        }
+        y = y.clamp(margin, (max_bottom - menu_h).max(margin)).round();
+
+        let frame = Rectangle::new(x, y, menu_w, menu_h);
+        let header = Rectangle::new(x + frame_pad, y + frame_pad, grid_w, header_h);
+        let grid = Rectangle::new(x + frame_pad, y + frame_pad + header_h + gap, grid_w, grid_h);
+        let buttons = action_button_rects(grid, scale);
+
+        Self { scale, frame, header, grid, buttons }
+    }
+}
+
 pub fn contains(r: Rectangle, p: Vector2) -> bool {
     p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height
 }
@@ -456,6 +594,22 @@ pub fn contains(r: Rectangle, p: Vector2) -> bool {
 enum AnchorActive {
     Anchored, // anchored or anchoring (highlights ANC slot)
     Mobile,   // detached / mobile (highlights DET slot)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MapHold {
+    origin: Vector2,
+    world_pos: Vector3,
+    elapsed: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BuildMenuState {
+    anchor: Vector2,
+    world_pos: Option<Vector3>,
+    awaiting_open_release: bool,
+    hover: Option<usize>,
+    pressed: Option<usize>,
 }
 
 pub struct Ui {
@@ -477,6 +631,8 @@ pub struct Ui {
     hover_tile: Option<usize>,
     hover_action: Option<usize>,
     pressed_action: Option<usize>,
+    map_hold: Option<MapHold>,
+    build_menu: Option<BuildMenuState>,
 }
 
 impl Ui {
@@ -500,6 +656,8 @@ impl Ui {
             hover_tile: None,
             hover_action: None,
             pressed_action: None,
+            map_hold: None,
+            build_menu: None,
         }
     }
 
@@ -510,6 +668,100 @@ impl Ui {
 
     fn layout(&self, win: Vector2) -> Layout {
         Layout::new(win.x, win.y, self.eased(), self.groups.len())
+    }
+
+    fn build_menu_layout_for(&self, anchor: Vector2, win: Vector2) -> BuildMenuLayout {
+        let panel_top = (self.slide > 0.0).then(|| self.layout(win).panel.y);
+        BuildMenuLayout::new(anchor, win, panel_top)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_build_menu_open(&self) -> bool {
+        self.build_menu.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn build_menu_world_pos(&self) -> Option<Vector3> {
+        self.build_menu.and_then(|m| m.world_pos)
+    }
+
+    #[allow(dead_code)]
+    pub fn build_menu_layout(&self, win: Vector2) -> Option<BuildMenuLayout> {
+        self.build_menu.map(|m| self.build_menu_layout_for(m.anchor, win))
+    }
+
+    #[allow(dead_code)]
+    pub fn close_build_menu(&mut self) {
+        self.build_menu = None;
+    }
+
+    /// Returns `(origin, 0..=1 progress)` once the player has held left-click long enough
+    /// to show the charging ring (before the build context menu pops open).
+    pub fn map_hold_progress(&self) -> Option<(Vector2, f32)> {
+        let hold = self.map_hold?;
+        if hold.elapsed < LONG_PRESS_INDICATOR_DELAY {
+            return None;
+        }
+        let span = (LONG_PRESS_DURATION - LONG_PRESS_INDICATOR_DELAY).max(1e-4);
+        let progress = ((hold.elapsed - LONG_PRESS_INDICATOR_DELAY) / span).clamp(0.0, 1.0);
+        Some((hold.origin, progress))
+    }
+
+    /// Tracks a stationary left-click hold onto the map.
+    /// Returns `true` on the frame the hold threshold completes and the build context menu opens.
+    pub fn update_map_hold(
+        &mut self,
+        dt: f32,
+        input: &FrameInput,
+        ground_at_cursor: Option<Vector3>,
+        suppressed: bool,
+    ) -> bool {
+        if suppressed || self.pending_order.is_some() || self.build_menu.is_some() {
+            self.map_hold = None;
+            return false;
+        }
+
+        if !input.left_down || input.left_released {
+            self.map_hold = None;
+            return false;
+        }
+
+        if input.left_pressed {
+            self.map_hold = ground_at_cursor.map(|world_pos| MapHold {
+                origin: input.mouse_pos,
+                world_pos,
+                elapsed: 0.0,
+            });
+            return false;
+        }
+
+        let Some(hold) = self.map_hold.as_mut() else {
+            return false;
+        };
+
+        let dx = (input.mouse_pos.x - hold.origin.x).abs();
+        let dy = (input.mouse_pos.y - hold.origin.y).abs();
+        if dx >= DRAG_THRESHOLD || dy >= DRAG_THRESHOLD {
+            self.map_hold = None;
+            return false;
+        }
+
+        hold.elapsed += dt;
+        if hold.elapsed >= LONG_PRESS_DURATION {
+            let origin = hold.origin;
+            let world_pos = hold.world_pos;
+            self.map_hold = None;
+            self.build_menu = Some(BuildMenuState {
+                anchor: origin,
+                world_pos: Some(world_pos),
+                awaiting_open_release: true,
+                hover: None,
+                pressed: None,
+            });
+            return true;
+        }
+
+        false
     }
 
     /// Number of groups rendered as 3D portraits (when overflowing capacity, the last tile is `+N`).
@@ -534,6 +786,10 @@ impl Ui {
     ) {
         let suppressed = pending_order.is_some();
         self.pending_order = pending_order;
+        if suppressed {
+            self.map_hold = None;
+            self.build_menu = None;
+        }
         self.has_selection = !selected.is_empty();
         self.interactive = self.has_selection && !suppressed;
         if !selected.is_empty() {
@@ -632,20 +888,83 @@ impl Ui {
     }
 
     pub fn wants_mouse(&self, mouse: Vector2, win: Vector2) -> bool {
+        if let Some(menu) = self.build_menu {
+            if contains(self.build_menu_layout_for(menu.anchor, win).frame, mouse) {
+                return true;
+            }
+        }
         self.pending_order.is_none()
             && self.slide > 0.0
             && contains(self.layout(win).panel, mouse)
     }
 
     /// Call once per frame, first. Returns a UI action if a widget was clicked or an action
-    /// hotkey (M / A / P, plus E / R for Artillery) was pressed while units are selected,
-    /// and swallows mouse presses that land on the panel. Releases pass through (see rule 2).
+    /// hotkey (M / A / P, plus E / R for Artillery, or 1..6 for the build menu) was pressed,
+    /// and swallows mouse presses that land on UI widgets. Releases pass through (see rule 2).
     pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
         let win = input.window_size;
         self.shift_queuing = input.shift_down;
         self.hover_tile = None;
         self.hover_action = None;
         self.pressed_action = None;
+
+        // Floating map build context menu takes priority while open
+        if let Some(menu_state) = self.build_menu.as_mut() {
+            if !input.left_down {
+                menu_state.awaiting_open_release = false;
+            }
+            let awaiting_release = menu_state.awaiting_open_release;
+            let anchor = menu_state.anchor;
+            let layout = self.build_menu_layout_for(anchor, win);
+
+            let mut hover = None;
+            let mut pressed = None;
+            let mut action = None;
+            let mut close_menu = false;
+
+            if let Some(idx) = input.build_hotkey_down.filter(|&i| i < BUILD_SLOTS.len()) {
+                pressed = Some(idx);
+            }
+            if let Some(idx) = input.build_hotkey_pressed.filter(|&i| i < BUILD_SLOTS.len()) {
+                action = Some(UiAction::Build(BUILD_SLOTS[idx].kind));
+                close_menu = true;
+            }
+
+            if let Some(i) = tile_hit(&layout.buttons, input.mouse_pos) {
+                hover = Some(i);
+                if input.left_down && !awaiting_release {
+                    pressed = Some(i);
+                }
+                if input.left_pressed {
+                    action = Some(UiAction::Build(BUILD_SLOTS[i].kind));
+                    close_menu = true;
+                }
+            }
+
+            let inside_menu = contains(layout.frame, input.mouse_pos);
+            if input.right_pressed || (input.left_pressed && !inside_menu) {
+                close_menu = true;
+            }
+
+            // Swallow mouse presses while the context menu is open so dismissing or clicking
+            // a build option never disturbs selection or issues map orders.
+            if input.left_pressed || input.right_pressed || inside_menu {
+                input.left_pressed = false;
+                input.right_pressed = false;
+            }
+            if inside_menu {
+                input.scroll = 0.0;
+            }
+
+            if close_menu {
+                self.build_menu = None;
+            } else if let Some(state) = self.build_menu.as_mut() {
+                state.hover = hover;
+                state.pressed = pressed;
+            }
+
+            return action;
+        }
 
         let mut action = None;
         if self.has_selection {
@@ -842,6 +1161,20 @@ impl Ui {
             }
         }
     }
+
+    /// Drawn last in Pass 3 so the long-press hold ring and floating build context menu
+    /// always render cleanly on top of the scene and bottom Context Window.
+    pub fn draw_map_context_menu(&self, d: &mut RaylibDrawHandle, win: Vector2) {
+        if let Some((origin, progress)) = self.map_hold_progress() {
+            let scale = (win.y as i32 / REF_HEIGHT).max(1);
+            draw_hold_progress(d, origin, scale, progress);
+        }
+
+        if let Some(menu) = self.build_menu {
+            let layout = self.build_menu_layout_for(menu.anchor, win);
+            draw_build_menu(d, menu.anchor, &layout, menu.hover, menu.pressed);
+        }
+    }
 }
 
 fn draw_stats(d: &mut RaylibDrawHandle, zone: Rectangle, scale: i32, stats: &StatsView) {
@@ -925,6 +1258,74 @@ fn tint_active_bg(accent: Color, strength: f32) -> Color {
     Color::new(blend(24, accent.r), blend(28, accent.g), blend(36, accent.b), 255)
 }
 
+fn draw_command_button(
+    d: &mut RaylibDrawHandle,
+    rect: Rectangle,
+    scale: i32,
+    hotkey: &str,
+    label: &str,
+    accent: Color,
+    is_hovered: bool,
+    is_pressed: bool,
+    is_active: bool,
+    draw_icon: impl FnOnce(&mut RaylibDrawHandle, i32, i32, i32, Color),
+) {
+    let (x, y, w, h) = (rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
+    let label_fs = 4 * scale;
+    let key_fs = 4 * scale;
+    let pad = 2 * scale;
+
+    let bg = if is_pressed {
+        if is_active { tint_active_bg(accent, 0.16) } else { Color::new(22, 28, 38, 255) }
+    } else if is_active && is_hovered {
+        tint_active_bg(accent, 0.34)
+    } else if is_active {
+        tint_active_bg(accent, 0.24)
+    } else if is_hovered {
+        Color::new(46, 56, 74, 255)
+    } else {
+        Color::new(34, 40, 52, 255)
+    };
+    let border = if is_hovered || is_pressed {
+        Color::YELLOW
+    } else if is_active {
+        accent
+    } else {
+        Color::new(66, 78, 98, 255)
+    };
+
+    d.draw_rectangle(x, y, w, h, bg);
+    d.draw_rectangle_lines(x, y, w, h, border);
+    if is_active {
+        // Top accent bar makes active toggle state unmistakable at a glance
+        d.draw_rectangle(x + scale, y + scale, (w - 2 * scale).max(1), scale, accent);
+    }
+
+    let off = if is_pressed { scale } else { 0 };
+    // Corner hotkey badge
+    let key_color = if is_active {
+        accent
+    } else {
+        Color::new(140, 152, 172, 255)
+    };
+    d.draw_text(hotkey, x + pad, y + pad + off, key_fs, key_color);
+
+    // Centered geometric icon
+    let cx = x + w / 2;
+    let cy = y + (h * 45) / 100 + off;
+    draw_icon(d, cx, cy, scale, accent);
+
+    // Bottom-centered short label
+    let tw = d.measure_text(label, label_fs);
+    d.draw_text(
+        label,
+        x + (w - tw) / 2,
+        y + h - label_fs - pad + off,
+        label_fs,
+        if is_active { Color::YELLOW } else { Color::RAYWHITE },
+    );
+}
+
 fn draw_actions(
     d: &mut RaylibDrawHandle,
     zone: Rectangle,
@@ -941,21 +1342,16 @@ fn draw_actions(
 ) {
     let buttons = action_button_rects(zone, scale);
     let slots = action_slots(show_formations, show_anchor, can_move, can_attack);
-    let label_fs = 4 * scale;
-    let key_fs = 4 * scale;
-    let pad = 2 * scale;
 
     for (i, (&rect, slot)) in buttons.iter().zip(slots.iter()).enumerate() {
-        let (x, y, w, h) = (rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
         let Some(slot) = slot else {
             // Recessed empty command slot
+            let (x, y, w, h) = (rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
             d.draw_rectangle(x, y, w, h, Color::new(20, 24, 32, 255));
             d.draw_rectangle_lines(x, y, w, h, Color::new(40, 46, 58, 255));
             continue;
         };
 
-        let is_pressed = pressed == Some(i);
-        let is_hovered = hover == Some(i);
         let is_active = match slot.action {
             UiAction::Attack => attack_active,
             UiAction::ToggleFormation(k) => active_formation == Some(k),
@@ -963,54 +1359,17 @@ fn draw_actions(
             UiAction::Detach => anchor_active == Some(AnchorActive::Mobile),
             _ => false,
         };
-        let bg = if is_pressed {
-            if is_active { tint_active_bg(slot.accent, 0.16) } else { Color::new(22, 28, 38, 255) }
-        } else if is_active && is_hovered {
-            tint_active_bg(slot.accent, 0.34)
-        } else if is_active {
-            tint_active_bg(slot.accent, 0.24)
-        } else if is_hovered {
-            Color::new(46, 56, 74, 255)
-        } else {
-            Color::new(34, 40, 52, 255)
-        };
-        let border = if is_hovered || is_pressed {
-            Color::YELLOW
-        } else if is_active {
-            slot.accent
-        } else {
-            Color::new(66, 78, 98, 255)
-        };
-
-        d.draw_rectangle(x, y, w, h, bg);
-        d.draw_rectangle_lines(x, y, w, h, border);
-        if is_active {
-            // Top accent bar makes active toggle state unmistakable at a glance
-            d.draw_rectangle(x + scale, y + scale, (w - 2 * scale).max(1), scale, slot.accent);
-        }
-
-        let off = if is_pressed { scale } else { 0 };
-        // Corner hotkey badge
-        let key_color = if is_active {
-            slot.accent
-        } else {
-            Color::new(140, 152, 172, 255)
-        };
-        d.draw_text(slot.hotkey, x + pad, y + pad + off, key_fs, key_color);
-
-        // Centered geometric icon
-        let cx = x + w / 2;
-        let cy = y + (h * 45) / 100 + off;
-        draw_action_icon(d, slot.action, cx, cy, scale, slot.accent);
-
-        // Bottom-centered short label
-        let tw = d.measure_text(slot.label, label_fs);
-        d.draw_text(
+        draw_command_button(
+            d,
+            rect,
+            scale,
+            slot.hotkey,
             slot.label,
-            x + (w - tw) / 2,
-            y + h - label_fs - pad + off,
-            label_fs,
-            if is_active { Color::YELLOW } else { Color::RAYWHITE },
+            slot.accent,
+            hover == Some(i),
+            pressed == Some(i),
+            is_active,
+            |d, cx, cy, s, color| draw_action_icon(d, slot.action, cx, cy, s, color),
         );
     }
 }
@@ -1092,7 +1451,158 @@ fn draw_action_icon(
                 }
             }
         }
+        UiAction::Build(kind) => draw_building_icon(d, kind, cx, cy, scale, color),
         UiAction::SelectGroup { .. } => {}
+    }
+}
+
+fn draw_building_icon(
+    d: &mut RaylibDrawHandle,
+    kind: BuildingKind,
+    cx: i32,
+    cy: i32,
+    scale: i32,
+    color: Color,
+) {
+    let r = 4 * scale;
+    let t = scale.max(1);
+    match kind {
+        BuildingKind::Barracks => {
+            // Pitched-roof barracks hall with centered doorway
+            let eave_y = cy - r / 4;
+            d.draw_line(cx, cy - r, cx - r, eave_y, color);
+            d.draw_line(cx, cy - r, cx + r, eave_y, color);
+            d.draw_rectangle_lines(cx - r + t, eave_y, 2 * (r - t), r + r / 4, color);
+            d.draw_rectangle(cx - t, cy + r / 4, 2 * t, r - r / 4, color);
+        }
+        BuildingKind::Factory => {
+            // Industrial hall with tall smokestack and sawtooth roofline
+            let body_top = cy - t;
+            d.draw_rectangle_lines(cx - r, body_top, 2 * r, r + t, color);
+            d.draw_rectangle(cx + r / 2 - t / 2, cy - r, 2 * t, r, color);
+            d.draw_line(cx - r, body_top, cx - r / 4, cy - r / 2, color);
+            d.draw_line(cx - r / 4, cy - r / 2, cx - r / 4, body_top, color);
+            d.draw_rectangle(cx - r / 2, cy + r / 4, r / 2, r - r / 4, color);
+        }
+        BuildingKind::Turret => {
+            // Circular gun mount with angled cannon barrel pointing upper-right
+            d.draw_circle_lines(cx - t, cy + t, (r - t) as f32, color);
+            d.draw_rectangle(cx - 2 * t, cy, 2 * t, 2 * t, color);
+            d.draw_line(cx - t, cy + t, cx + r, cy - r, color);
+            d.draw_line(cx, cy + t, cx + r, cy - r + t, color);
+        }
+        BuildingKind::Wall => {
+            // Crenellated fortification wall with 3 merlons and masonry course
+            let wall_top = cy - r / 4;
+            d.draw_rectangle_lines(cx - r, wall_top, 2 * r, r + r / 4, color);
+            d.draw_rectangle(cx - r, cy + r / 4, 2 * r, t, color);
+            let merlon_h = (r / 2).max(t);
+            let merlon_y = wall_top - merlon_h;
+            d.draw_rectangle(cx - r, merlon_y, 2 * t, merlon_h, color);
+            d.draw_rectangle(cx - t, merlon_y, 2 * t, merlon_h, color);
+            d.draw_rectangle(cx + r - 2 * t, merlon_y, 2 * t, merlon_h, color);
+        }
+        BuildingKind::Depot => {
+            // Supply crate / storage bay with lid and center latch
+            d.draw_rectangle(cx - r, cy - r + t, 2 * r, 2 * t, color);
+            d.draw_rectangle_lines(cx - r + t, cy - r + 3 * t, 2 * (r - t), 2 * r - 4 * t, color);
+            d.draw_rectangle(cx - t, cy - t, 2 * t, 2 * t, color);
+        }
+        BuildingKind::Radar => {
+            // Grounded radar dish tilted upper-right with signal pings
+            d.draw_rectangle(cx - r / 2, cy + r - t, r, t, color);
+            d.draw_rectangle(cx - t, cy + r / 4, t, r - r / 4, color);
+            d.draw_line(cx - r + t, cy - r / 2, cx + r / 4, cy + r / 2, color);
+            d.draw_line(cx - r / 4, cy, cx + r / 4, cy - r / 2, color);
+            d.draw_rectangle(cx + r / 2, cy - r + t, t, t, color);
+            d.draw_rectangle(cx + r - t, cy - r / 2, t, t, color);
+        }
+    }
+}
+
+fn draw_hold_progress(d: &mut RaylibDrawHandle, origin: Vector2, scale: i32, progress: f32) {
+    let cx = origin.x.round() as i32;
+    let cy = origin.y.round() as i32;
+    let r = (8 * scale) as f32;
+    let segments = 24usize;
+    let filled = ((progress.clamp(0.0, 1.0) * segments as f32).ceil() as usize).min(segments);
+
+    d.draw_circle_lines(cx, cy, r, Color::new(70, 80, 96, 180));
+    d.draw_rectangle(cx - scale / 2, cy - scale / 2, scale.max(1), scale.max(1), Color::YELLOW);
+
+    for step in 0..filled {
+        let a0 = -std::f32::consts::FRAC_PI_2
+            + (step as f32 / segments as f32) * std::f32::consts::TAU;
+        let a1 = -std::f32::consts::FRAC_PI_2
+            + ((step + 1) as f32 / segments as f32) * std::f32::consts::TAU;
+        for dr in 0..scale.max(1) {
+            let rad = (r - dr as f32).max(1.0);
+            let x0 = (origin.x + rad * a0.cos()).round() as i32;
+            let y0 = (origin.y + rad * a0.sin()).round() as i32;
+            let x1 = (origin.x + rad * a1.cos()).round() as i32;
+            let y1 = (origin.y + rad * a1.sin()).round() as i32;
+            d.draw_line(x0, y0, x1, y1, Color::YELLOW);
+        }
+    }
+}
+
+fn draw_build_menu(
+    d: &mut RaylibDrawHandle,
+    anchor: Vector2,
+    layout: &BuildMenuLayout,
+    hover: Option<usize>,
+    pressed: Option<usize>,
+) {
+    let s = layout.scale;
+
+    // Anchor marker at the clicked map point
+    let ax = anchor.x.round() as i32;
+    let ay = anchor.y.round() as i32;
+    let tick = 3 * s;
+    d.draw_circle_lines(ax, ay, (3 * s) as f32, Color::YELLOW);
+    d.draw_line(ax - tick, ay, ax + tick, ay, Color::YELLOW);
+    d.draw_line(ax, ay - tick, ax, ay + tick, Color::YELLOW);
+
+    // Subtle drop shadow + dark panel matching the Context Window palette
+    let (fx, fy, fw, fh) = (
+        layout.frame.x as i32,
+        layout.frame.y as i32,
+        layout.frame.width as i32,
+        layout.frame.height as i32,
+    );
+    d.draw_rectangle(fx + 2 * s, fy + 2 * s, fw, fh, Color::new(8, 10, 14, 150));
+    d.draw_rectangle(fx, fy, fw, fh, Color::new(24, 28, 36, 250));
+    d.draw_rectangle_lines(fx, fy, fw, fh, Color::new(70, 80, 96, 255));
+    d.draw_rectangle(fx, fy, fw, s, Color::new(70, 80, 96, 255));
+
+    // Header strip: shows "BUILD", or the hovered building's full name in yellow
+    let (title, title_color) = match hover.and_then(|i| BUILD_SLOTS.get(i)) {
+        Some(slot) => (slot.kind.name(), Color::YELLOW),
+        None => ("BUILD", Color::RAYWHITE),
+    };
+    let title_fs = 6 * s;
+    let hx = layout.header.x as i32;
+    let hy = layout.header.y as i32 + ((layout.header.height as i32 - title_fs) / 2).max(0);
+    d.draw_text(title, hx, hy, title_fs, title_color);
+
+    // Subtle divider line beneath the header
+    let div_y = (layout.header.y + layout.header.height) as i32 + s;
+    d.draw_rectangle(hx, div_y, layout.header.width as i32, s, Color::new(50, 58, 72, 255));
+
+    // 3x2 grid of Rectangle Buttons styled identically to Context Window Action Buttons
+    for (i, (&rect, slot)) in layout.buttons.iter().zip(BUILD_SLOTS.iter()).enumerate() {
+        draw_command_button(
+            d,
+            rect,
+            s,
+            slot.hotkey,
+            slot.label,
+            slot.accent,
+            hover == Some(i),
+            pressed == Some(i),
+            false,
+            |d, cx, cy, sc, color| draw_building_icon(d, slot.kind, cx, cy, sc, color),
+        );
     }
 }
 
@@ -1891,5 +2401,275 @@ mod tests {
         ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
         assert!(!ui.attack_active);
         assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::Attack));
+    }
+
+    #[test]
+    fn build_menu_layout_matches_action_button_size_and_stays_in_bounds() {
+        for (w, h) in [(640.0, 360.0), (1280.0, 720.0), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let win = Vector2::new(w, h);
+            let panel_layout = Layout::new(w, h, 1.0, 1);
+            let action_btns = action_button_rects(panel_layout.actions, panel_layout.scale);
+            let expected_btn = action_btns[0];
+
+            for panel_top in [None, Some(panel_layout.panel.y)] {
+                let max_y = panel_top.unwrap_or(h);
+                let anchors = [
+                    Vector2::new(0.0, 0.0),
+                    Vector2::new(w * 0.5, h * 0.5),
+                    Vector2::new(w - 1.0, 0.0),
+                    Vector2::new(0.0, max_y - 1.0),
+                    Vector2::new(w - 1.0, max_y - 1.0),
+                ];
+                for anchor in anchors {
+                    let menu = BuildMenuLayout::new(anchor, win, panel_top);
+                    assert_eq!(menu.scale, panel_layout.scale);
+                    assert!(
+                        menu.frame.x >= 0.0
+                            && menu.frame.y >= 0.0
+                            && menu.frame.x + menu.frame.width <= w
+                            && menu.frame.y + menu.frame.height <= max_y,
+                        "{w}x{h} anchor={anchor:?} frame outside bounds"
+                    );
+                    for (i, a) in menu.buttons.iter().enumerate() {
+                        assert_eq!(a.width, expected_btn.width, "{w}x{h} btn {i} width mismatch");
+                        assert_eq!(a.height, expected_btn.height, "{w}x{h} btn {i} height mismatch");
+                        assert!(
+                            a.x >= menu.grid.x
+                                && a.y >= menu.grid.y
+                                && a.x + a.width <= menu.grid.x + menu.grid.width
+                                && a.y + a.height <= menu.grid.y + menu.grid.height,
+                            "{w}x{h} btn {i} outside grid"
+                        );
+                        for (j, b) in menu.buttons.iter().enumerate().skip(i + 1) {
+                            let separated = a.x + a.width <= b.x
+                                || b.x + b.width <= a.x
+                                || a.y + a.height <= b.y
+                                || b.y + b.height <= a.y;
+                            assert!(separated, "{w}x{h} buttons {i} and {j} overlap");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_press_on_map_opens_build_menu_after_threshold() {
+        let win = Vector2::new(1280.0, 720.0);
+        let pos = Vector2::new(500.0, 300.0);
+        let ground = Vector3::new(3.5, 0.0, -2.0);
+        let mut ui = Ui::new();
+
+        // Initial press starts hold, indicator not shown yet
+        let press = FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert!(!ui.update_map_hold(0.016, &press, Some(ground), false));
+        assert!(!ui.is_build_menu_open());
+        assert!(ui.map_hold_progress().is_none());
+
+        // Hold past indicator delay, before open threshold
+        let hold = FrameInput {
+            mouse_pos: Vector2::new(pos.x + 2.0, pos.y - 2.0), // small jitter within DRAG_THRESHOLD
+            window_size: win,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert!(!ui.update_map_hold(LONG_PRESS_INDICATOR_DELAY + 0.05, &hold, None, false));
+        let (origin, progress) = ui.map_hold_progress().expect("indicator should be visible");
+        assert_eq!(origin, pos);
+        assert!(progress > 0.0 && progress < 1.0);
+        assert!(!ui.is_build_menu_open());
+
+        // Hold past LONG_PRESS_DURATION -> opens build context menu
+        assert!(ui.update_map_hold(LONG_PRESS_DURATION, &hold, None, false));
+        assert!(ui.is_build_menu_open());
+        assert!(ui.map_hold_progress().is_none());
+        assert_eq!(ui.build_menu_world_pos(), Some(ground));
+
+        // Releasing the left mouse button keeps the context menu open
+        let mut release = FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_released: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut release), None);
+        assert!(ui.is_build_menu_open());
+    }
+
+    #[test]
+    fn short_click_drag_off_map_and_suppressed_do_not_open_build_menu() {
+        let win = Vector2::new(1280.0, 720.0);
+        let pos = Vector2::new(500.0, 300.0);
+        let ground = Vector3::new(0.0, 0.0, 0.0);
+        let mut ui = Ui::new();
+
+        // 1. Short click released before threshold
+        let press = FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        let hold = FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        let release = FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_released: true,
+            ..FrameInput::default()
+        };
+        assert!(!ui.update_map_hold(0.016, &press, Some(ground), false));
+        assert!(!ui.update_map_hold(LONG_PRESS_DURATION * 0.5, &hold, None, false));
+        assert!(!ui.update_map_hold(0.016, &release, None, false));
+        assert!(!ui.is_build_menu_open());
+
+        // 2. Dragging past DRAG_THRESHOLD cancels the hold even if held for a long time
+        assert!(!ui.update_map_hold(0.016, &press, Some(ground), false));
+        let dragged = FrameInput {
+            mouse_pos: Vector2::new(pos.x + DRAG_THRESHOLD + 2.0, pos.y),
+            window_size: win,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert!(!ui.update_map_hold(1.0, &dragged, None, false));
+        assert!(!ui.is_build_menu_open());
+        assert!(ui.map_hold_progress().is_none());
+
+        // 3. Pressing off-map (ground == None) never starts a hold
+        assert!(!ui.update_map_hold(0.016, &press, None, false));
+        assert!(!ui.update_map_hold(1.0, &hold, None, false));
+        assert!(!ui.is_build_menu_open());
+
+        // 4. Suppressed (e.g. pending order armed) never opens the build menu
+        assert!(!ui.update_map_hold(0.016, &press, Some(ground), true));
+        assert!(!ui.update_map_hold(1.0, &hold, None, true));
+        assert!(!ui.is_build_menu_open());
+    }
+
+    #[test]
+    fn build_menu_clicks_buildings_hotkeys_and_dismisses_cleanly() {
+        let win = Vector2::new(1280.0, 720.0);
+        let anchor = Vector2::new(500.0, 300.0);
+        let ground = Vector3::new(1.0, 0.0, 1.0);
+        let center = |r: Rectangle| Vector2::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+
+        let open_menu = |ui: &mut Ui| {
+            let press = FrameInput {
+                mouse_pos: anchor,
+                window_size: win,
+                left_pressed: true,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            let hold = FrameInput {
+                mouse_pos: anchor,
+                window_size: win,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            ui.update_map_hold(0.016, &press, Some(ground), false);
+            assert!(ui.update_map_hold(LONG_PRESS_DURATION + 0.05, &hold, None, false));
+            let mut release = FrameInput {
+                mouse_pos: anchor,
+                window_size: win,
+                left_released: true,
+                ..FrameInput::default()
+            };
+            ui.handle_input(&mut release);
+        };
+
+        let mut ui = Ui::new();
+
+        // Clicking every building rectangle button emits the right Build action and closes the menu
+        for (idx, expected_kind) in BuildingKind::ALL.iter().copied().enumerate() {
+            open_menu(&mut ui);
+            let layout = ui.build_menu_layout(win).expect("menu open");
+            let btn_pos = center(layout.buttons[idx]);
+            assert!(ui.wants_mouse(btn_pos, win));
+
+            // Hover first
+            let mut hover = FrameInput {
+                mouse_pos: btn_pos,
+                window_size: win,
+                scroll: 2.0,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut hover), None);
+            assert_eq!(hover.scroll, 0.0, "scroll over menu must be swallowed");
+            assert_eq!(ui.build_menu.unwrap().hover, Some(idx));
+
+            // Click button
+            let mut click = FrameInput {
+                mouse_pos: btn_pos,
+                window_size: win,
+                left_pressed: true,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut click), Some(UiAction::Build(expected_kind)));
+            assert!(!click.left_pressed, "clicking build button must swallow left_pressed");
+            assert!(!ui.is_build_menu_open(), "clicking build button closes menu");
+        }
+
+        // Number hotkey selects building and closes menu
+        open_menu(&mut ui);
+        let mut hk = FrameInput {
+            mouse_pos: anchor,
+            window_size: win,
+            build_hotkey_pressed: Some(2),
+            build_hotkey_down: Some(2),
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut hk), Some(UiAction::Build(BuildingKind::Turret)));
+        assert!(!ui.is_build_menu_open());
+
+        // Clicking inside header keeps menu open and swallows left_pressed
+        open_menu(&mut ui);
+        let layout = ui.build_menu_layout(win).unwrap();
+        let mut header_click = FrameInput {
+            mouse_pos: center(layout.header),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut header_click), None);
+        assert!(!header_click.left_pressed);
+        assert!(ui.is_build_menu_open());
+
+        // Left-clicking outside dismisses menu and swallows click
+        let mut outside_left = FrameInput {
+            mouse_pos: Vector2::new(10.0, 10.0),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut outside_left), None);
+        assert!(!outside_left.left_pressed);
+        assert!(!ui.is_build_menu_open());
+
+        // Right-clicking anywhere dismisses menu and swallows right_pressed
+        open_menu(&mut ui);
+        let mut right_click = FrameInput {
+            mouse_pos: Vector2::new(10.0, 10.0),
+            window_size: win,
+            right_pressed: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut right_click), None);
+        assert!(!right_click.right_pressed);
+        assert!(!ui.is_build_menu_open());
     }
 }
