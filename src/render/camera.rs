@@ -48,6 +48,8 @@ impl GameCamera {
         self.focus.z += dz * speed;
 
         self.clamp_to_map(map);
+        let target_y = map.height_at(self.focus.x, self.focus.z);
+        self.focus.y += (target_y - self.focus.y) * t;
     }
 
     /// Keep the map in view on all four sides with symmetric screen-space margin.
@@ -128,6 +130,7 @@ impl GameCamera {
 
     /// Pixel in a `w` x `h` render target -> point on the ground plane (y = 0).
     /// None if the ray doesn't hit the ground (pointing at or above the horizon).
+    #[cfg(test)]
     pub fn ground_point(&self, px: Vector2, w: f32, h: f32) -> Option<Vector3> {
         let ray = self.ray(px, w, h);
         if ray.dir.y >= -1e-6 {

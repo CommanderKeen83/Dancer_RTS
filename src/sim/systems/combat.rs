@@ -279,8 +279,12 @@ fn fire_projectile(
 
     // Keep muzzle in front of turret without spawning behind a point-blank target
     let forward = weapon_def.muzzle_forward.min((d - 0.15).max(0.0));
-    let muzzle = Vec3::new(pos.x + fx * forward, weapon_def.muzzle_height, pos.z + fz * forward);
-    let aim_point = Vec3::new(tpos.x, aim_y, tpos.z);
+    let mx = pos.x + fx * forward;
+    let mz = pos.z + fz * forward;
+    let muzzle_ground = w.map.height_at(mx, mz);
+    let muzzle = Vec3::new(mx, muzzle_ground + weapon_def.muzzle_height, mz);
+    let target_ground = w.map.height_at(tpos.x, tpos.z);
+    let aim_point = Vec3::new(tpos.x, target_ground + aim_y, tpos.z);
 
     let proj = Projectile::launch(owner, weapon_def, muzzle, aim_point);
     w.projectiles.push(proj);
@@ -317,10 +321,14 @@ pub fn update_projectiles(w: &mut World) {
             impact_t = Some(impact_t.map_or(t, |cur| cur.min(t)));
         }
 
-        // 3. Ground plane impact (y <= 0)
-        if p.pos.y <= 0.0 {
-            let t = if start.y > 0.0 && (start.y - p.pos.y) > 1e-6 {
-                (start.y / (start.y - p.pos.y)).clamp(0.0, 1.0)
+        // 3. Terrain surface impact (y <= map.height_at(x, z))
+        let ground_end = w.map.height_at(p.pos.x, p.pos.z);
+        if p.pos.y <= ground_end {
+            let ground_start = w.map.height_at(start.x, start.z);
+            let d_start = start.y - ground_start;
+            let d_end = p.pos.y - ground_end;
+            let t = if d_start > 0.0 && (d_start - d_end) > 1e-6 {
+                (d_start / (d_start - d_end)).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -329,7 +337,8 @@ pub fn update_projectiles(w: &mut World) {
 
         if let Some(t) = impact_t {
             let mut hit_pos = start.lerp(p.pos, t);
-            hit_pos.y = hit_pos.y.max(0.0);
+            let ground_hit = w.map.height_at(hit_pos.x, hit_pos.z);
+            hit_pos.y = hit_pos.y.max(ground_hit);
             apply_splash_damage(w, p.owner, hit_pos, p.damage, p.splash_radius, p.hit_radius);
             w.impacts.push(ImpactEffect::new(p.kind, hit_pos, p.splash_radius));
             continue;
@@ -366,6 +375,7 @@ fn find_enemy_hit_t(
         }
         let radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0) + hit_radius;
         let height = w.kinds.get(e).copied().map_or(0.8, unit_hit_height) + hit_radius;
+        let ground_y = w.map.height_at(epos.x, epos.z);
 
         let t = if seg_len_sq > 1e-8 {
             (((epos.x - start.x) * seg_x + (epos.z - start.z) * seg_z) / seg_len_sq).clamp(0.0, 1.0)
@@ -376,7 +386,7 @@ fn find_enemy_hit_t(
         let py = start.y + (end.y - start.y) * t;
         let pz = start.z + seg_z * t;
 
-        if py < -hit_radius || py > height {
+        if py < ground_y - hit_radius || py > ground_y + height {
             continue;
         }
         let dx = px - epos.x;
@@ -398,10 +408,11 @@ fn find_rock_hit_t(map: &Map, start: Vec3, end: Vec3) -> Option<f32> {
     for s in 1..=steps {
         let t = s as f32 / steps as f32;
         let y = start.y + (end.y - start.y) * t;
-        if y >= ROCK_BLOCK_HEIGHT {
+        let p = Position { x: start.x + dx * t, z: start.z + dz * t };
+        let ground_y = map.height_at(p.x, p.z);
+        if y >= ground_y + ROCK_BLOCK_HEIGHT {
             continue;
         }
-        let p = Position { x: start.x + dx * t, z: start.z + dz * t };
         if let Some(tile) = map.world_to_tile(p) {
             if map.kind_at(tile) == Some(TerrainKind::Rock) {
                 return Some(t);

@@ -570,6 +570,7 @@ mod tests {
     fn full_player_army_traverses_ridge_gap_in_formation_legally() {
         for kind in [FormationKind::Line, FormationKind::Wedge, FormationKind::Column] {
             let mut sim = Sim::new();
+            sim.world.map = crate::sim::map::generate::test_map();
             // Pure formation traversal test: remove enemy units so combat doesn't interrupt marching
             let enemies: Vec<Entity> = sim
                 .world

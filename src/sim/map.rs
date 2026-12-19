@@ -1,3 +1,4 @@
+#[cfg(test)]
 pub mod generate;
 pub mod terrain;
 
@@ -16,20 +17,90 @@ pub struct Map {
     width: u32,             // tiles along X
     depth: u32,             // tiles along Z
     tiles: Vec<TerrainKind>, // row-major: z * width + x
+    heights: Vec<f32>,      // world-space elevation per tile (row-major: z * width + x)
+    min_height: f32,
+    max_height: f32,
 }
 
 impl Map {
+    #[cfg(test)]
     pub fn from_tiles(width: u32, depth: u32, tiles: Vec<TerrainKind>) -> Self {
-        assert_eq!(
-            tiles.len(),
-            (width * depth) as usize,
-            "tile count must match width * depth"
-        );
-        Self { width, depth, tiles }
+        let n = (width * depth) as usize;
+        Self::from_tiles_and_heights(width, depth, tiles, vec![0.0; n])
+    }
+
+    pub fn from_tiles_and_heights(
+        width: u32,
+        depth: u32,
+        tiles: Vec<TerrainKind>,
+        heights: Vec<f32>,
+    ) -> Self {
+        let n = (width * depth) as usize;
+        assert_eq!(tiles.len(), n, "tile count must match width * depth");
+        assert_eq!(heights.len(), n, "height count must match width * depth");
+        let (min_height, max_height) = if heights.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let mut mn = f32::INFINITY;
+            let mut mx = f32::NEG_INFINITY;
+            for &h in &heights {
+                mn = mn.min(h);
+                mx = mx.max(h);
+            }
+            (mn, mx)
+        };
+        Self { width, depth, tiles, heights, min_height, max_height }
+    }
+
+    /// Loads a map baked by `tools/bake_map.py` (.rtsmap, little endian).
+    pub fn from_rtsm(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() < 20 || &bytes[0..4] != b"RTSM" {
+            return Err("not an .rtsmap file");
+        }
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != 1 {
+            return Err("unsupported .rtsmap version");
+        }
+        let width = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        let depth = u16::from_le_bytes([bytes[10], bytes[11]]) as u32;
+        let tile_size = f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        if (tile_size - TILE_SIZE).abs() > 1e-4 {
+            return Err("map tile size does not match TILE_SIZE");
+        }
+        let height_scale = f32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        if !height_scale.is_finite() || height_scale < 0.0 {
+            return Err("invalid height scale");
+        }
+
+        let n = (width * depth) as usize;
+        if bytes.len() != 20 + n * 3 {
+            return Err("unexpected .rtsmap length");
+        }
+
+        let mut tiles = Vec::with_capacity(n);
+        for &k in &bytes[20..20 + n] {
+            tiles.push(match k {
+                0 => TerrainKind::Grass,
+                1 => TerrainKind::Sand,
+                2 => TerrainKind::Water,
+                3 => TerrainKind::Rock,
+                _ => return Err("unknown terrain kind"),
+            });
+        }
+
+        let mut heights = Vec::with_capacity(n);
+        for pair in bytes[20 + n..].chunks_exact(2) {
+            let raw = u16::from_le_bytes([pair[0], pair[1]]);
+            heights.push(raw as f32 * height_scale);
+        }
+
+        Ok(Self::from_tiles_and_heights(width, depth, tiles, heights))
     }
 
     pub fn width(&self) -> u32 { self.width }
     pub fn depth(&self) -> u32 { self.depth }
+    pub fn min_height(&self) -> f32 { self.min_height }
+    pub fn max_height(&self) -> f32 { self.max_height }
 
     pub fn world_width(&self) -> f32 { self.width as f32 * TILE_SIZE }
     pub fn world_depth(&self) -> f32 { self.depth as f32 * TILE_SIZE }
@@ -39,6 +110,124 @@ impl Map {
     pub fn max_x(&self) -> f32 { self.world_width() / 2.0 }
     pub fn min_z(&self) -> f32 { -self.world_depth() / 2.0 }
     pub fn max_z(&self) -> f32 { self.world_depth() / 2.0 }
+
+    /// Elevation of grid corner vertex `(vx, vz)` (`0..=width`, `0..=depth`), averaged across
+    /// all in-bounds tiles sharing that corner so adjacent tile quads meet without cracks.
+    pub fn corner_height(&self, vx: i32, vz: i32) -> f32 {
+        if self.width == 0 || self.depth == 0 {
+            return 0.0;
+        }
+        let w = self.width as i32;
+        let d = self.depth as i32;
+        let mut sum = 0.0_f32;
+        let mut count = 0u32;
+        for dz in [-1, 0] {
+            let tz = vz + dz;
+            if tz < 0 || tz >= d {
+                continue;
+            }
+            for dx in [-1, 0] {
+                let tx = vx + dx;
+                if tx < 0 || tx >= w {
+                    continue;
+                }
+                sum += self.heights[tz as usize * self.width as usize + tx as usize];
+                count += 1;
+            }
+        }
+        if count > 0 { sum / count as f32 } else { 0.0 }
+    }
+
+    /// Exact terrain surface elevation at world `(x, z)`, matching the rendered quad triangulation
+    /// (`(v0, v1, v2)` when `u <= v`, `(v0, v2, v3)` when `u > v`). Clamped outside map bounds.
+    pub fn height_at(&self, x: f32, z: f32) -> f32 {
+        if self.width == 0 || self.depth == 0 {
+            return 0.0;
+        }
+        if self.min_height == 0.0 && self.max_height == 0.0 {
+            return 0.0;
+        }
+        let fx = ((x - self.min_x()) / TILE_SIZE).clamp(0.0, self.width as f32);
+        let fz = ((z - self.min_z()) / TILE_SIZE).clamp(0.0, self.depth as f32);
+        let tx = (fx.floor() as i32).clamp(0, self.width as i32 - 1);
+        let tz = (fz.floor() as i32).clamp(0, self.depth as i32 - 1);
+        let u = (fx - tx as f32).clamp(0.0, 1.0);
+        let v = (fz - tz as f32).clamp(0.0, 1.0);
+
+        let h00 = self.corner_height(tx, tz);
+        let h01 = self.corner_height(tx, tz + 1);
+        let h11 = self.corner_height(tx + 1, tz + 1);
+        let h10 = self.corner_height(tx + 1, tz);
+
+        if u <= v {
+            h00 + (h01 - h00) * v + (h11 - h01) * u
+        } else {
+            h00 + (h10 - h00) * u + (h11 - h10) * v
+        }
+    }
+
+    /// Intersects a 3D ray `(origin, dir)` with the terrain surface.
+    /// Returns `None` if the ray points at/above the horizon or never hits the surface.
+    pub fn raycast(&self, origin: [f32; 3], dir: [f32; 3]) -> Option<[f32; 3]> {
+        if dir[1] >= -1e-6 {
+            return None;
+        }
+        // Fast exact path for flat maps
+        if (self.max_height - self.min_height).abs() < 1e-6 {
+            let plane_y = self.min_height;
+            let t = (plane_y - origin[1]) / dir[1];
+            if t <= 0.0 {
+                return None;
+            }
+            return Some([origin[0] + dir[0] * t, plane_y, origin[2] + dir[2] * t]);
+        }
+
+        let t_start = ((self.max_height + 0.5 - origin[1]) / dir[1]).max(0.0);
+        let t_end = ((self.min_height - 0.5 - origin[1]) / dir[1]).max(t_start);
+        if t_end <= 0.0 {
+            return None;
+        }
+
+        let above = |t: f32| -> f32 {
+            let x = origin[0] + dir[0] * t;
+            let y = origin[1] + dir[1] * t;
+            let z = origin[2] + dir[2] * t;
+            y - self.height_at(x, z)
+        };
+
+        const STEP: f32 = 0.25;
+        let mut t_prev = t_start;
+        if above(t_prev) <= 0.0 {
+            let x = origin[0] + dir[0] * t_prev;
+            let z = origin[2] + dir[2] * t_prev;
+            return Some([x, self.height_at(x, z), z]);
+        }
+
+        let mut t = t_prev;
+        while t < t_end {
+            t = (t + STEP).min(t_end);
+            if above(t) <= 0.0 {
+                // Refine exact crossing with binary search
+                let mut lo = t_prev;
+                let mut hi = t;
+                for _ in 0..12 {
+                    let mid = 0.5 * (lo + hi);
+                    if above(mid) > 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let hit_t = 0.5 * (lo + hi);
+                let x = origin[0] + dir[0] * hit_t;
+                let z = origin[2] + dir[2] * hit_t;
+                return Some([x, self.height_at(x, z), z]);
+            }
+            t_prev = t;
+        }
+
+        None
+    }
 
     /// Nearest legal position. `margin` keeps a unit's body inside the edge.
     pub fn clamp(&self, p: Position, margin: f32) -> Position {
@@ -241,5 +430,38 @@ mod tests {
         // All-blocked map returns None
         let blocked = Map::from_tiles(4, 4, vec![TerrainKind::Rock; 16]);
         assert!(blocked.nearest_passable(Position { x: 0.0, z: 0.0 }).is_none());
+    }
+
+    #[test]
+    fn rtsm_test_map_loads() {
+        let map = Map::from_rtsm(include_bytes!("../../assets/test_map.rtsmap"))
+            .expect("bundled map should load");
+        assert_eq!((map.width(), map.depth()), (60, 60));
+        assert!(map.max_height() > 5.0, "bundled plateau should be elevated (got {})", map.max_height());
+        // The plateau ring is rock, the surroundings are grass.
+        assert!(map.is_passable(map.tile_center(TileCoord { x: 5, z: 5 })));
+        // Plain grass around (-15, -15) is lower than the plateau top at (0.5, 12.5)
+        let plain_h = map.height_at(-15.0, -15.0);
+        let plateau_h = map.height_at(0.5, 12.5);
+        assert!(
+            plateau_h > plain_h + 4.0,
+            "plateau top ({plateau_h}) should rise well above the surrounding plain ({plain_h})"
+        );
+        // Ray straight down onto plateau top hits at plateau_h
+        let hit = map
+            .raycast([0.5, 25.0, 12.5], [0.0, -1.0, 0.0])
+            .expect("downward ray should hit plateau");
+        assert!((hit[1] - plateau_h).abs() < 1e-3);
+        let rocks = (0..60)
+            .flat_map(|z| (0..60).map(move |x| TileCoord { x, z }))
+            .filter(|&t| map.kind_at(t) == Some(TerrainKind::Rock))
+            .count();
+        assert!(rocks > 0);
+    }
+
+    #[test]
+    fn rtsm_rejects_garbage() {
+        assert!(Map::from_rtsm(b"nope").is_err());
+        assert!(Map::from_rtsm(&[0u8; 64]).is_err());
     }
 }

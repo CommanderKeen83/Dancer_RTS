@@ -66,12 +66,18 @@ impl Renderer {
         }
     }
 
-    /// Window pixel -> point on the ground, through letterbox and low-res target.
-    pub fn window_to_ground(&self, p: Vector2, win: Vector2) -> Option<Vector3> {
+    /// Window pixel -> point on the 3D terrain surface, through letterbox and low-res target.
+    pub fn window_to_ground(&self, p: Vector2, win: Vector2, map: &Map) -> Option<Vector3> {
         let vp = Viewport::new(win.x as i32, win.y as i32);
         let internal = vp.window_to_internal(p)?;
-        self.camera
-            .ground_point(internal, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32)
+        let ray = self
+            .camera
+            .ray(internal, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32);
+        let hit = map.raycast(
+            [ray.origin.x, ray.origin.y, ray.origin.z],
+            [ray.dir.x, ray.dir.y, ray.dir.z],
+        )?;
+        Some(Vector3::new(hit[0], hit[1], hit[2]))
     }
 
     pub fn draw(

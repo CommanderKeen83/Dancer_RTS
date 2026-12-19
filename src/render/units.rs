@@ -305,7 +305,7 @@ fn draw_anchor_bar(
     progress: f32,
     color: Color,
 ) {
-    let y = model_height(kind) + 0.48;
+    let y = ground.y + model_height(kind) + 0.48;
     let total_w = 0.9;
     let filled_w = (total_w * progress.clamp(0.0, 1.0)).max(0.04);
     d3.draw_cube(
@@ -341,7 +341,7 @@ pub fn draw_units(
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
         let owner = world.owners.get(e).map(|o| o.0);
         let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
-        let ground = Vector3::new(at.x, 0.0, at.z);
+        let ground = Vector3::new(at.x, world.map.height_at(at.x, at.z), at.z);
         draw_unit_model(d3, kind, ground, yaw, color);
         if let Some(anchor) = world.anchors.get(e) {
             let progress = anchor.deploy_progress();
@@ -406,29 +406,59 @@ fn draw_unit_outline(
     });
 }
 
+/// Draws a terrain-hugging line between `(ax, az)` and `(bx, bz)` slightly above the surface.
+fn draw_ground_line(
+    d3: &mut impl RaylibDraw3D,
+    map: &crate::sim::map::Map,
+    a: (f32, f32),
+    b: (f32, f32),
+    y_off: f32,
+    color: Color,
+) {
+    let dx = b.0 - a.0;
+    let dz = b.1 - a.1;
+    let len = (dx * dx + dz * dz).sqrt();
+    if len <= 1e-4 {
+        return;
+    }
+    let steps = (len / 0.75).ceil().max(1.0) as usize;
+    let mut prev = Vector3::new(a.0, map.height_at(a.0, a.1) + y_off, a.1);
+    for s in 1..=steps {
+        let t = s as f32 / steps as f32;
+        let x = a.0 + dx * t;
+        let z = a.1 + dz * t;
+        let next = Vector3::new(x, map.height_at(x, z) + y_off, z);
+        d3.draw_line_3D(prev, next, color);
+        prev = next;
+    }
+}
+
 pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selection: &Selection) {
     let move_color = Color::new(80, 210, 110, 255);
     let attack_color = Color::new(230, 82, 82, 255);
+    let map = &world.map;
     for (e, path) in world.paths.iter() {
         if !selection.contains(e) || world.attack_targets.get(e).is_some() {
             continue;
         }
         let at = render_position(world, e, alpha);
-        let mut from = Vector3::new(at.x, 0.05, at.z);
+        let mut from = (at.x, at.z);
         let remaining = &path.waypoints[path.next.min(path.waypoints.len())..];
         for wp in remaining {
-            let to = Vector3::new(wp.x, 0.05, wp.z);
-            d3.draw_line_3D(from, to, move_color);
+            let to = (wp.x, wp.z);
+            draw_ground_line(d3, map, from, to, 0.07, move_color);
             from = to;
         }
         if let Some(dest) = remaining.last() {
-            d3.draw_cube(Vector3::new(dest.x, 0.08, dest.z), 0.24, 0.12, 0.24, move_color);
+            let y = map.height_at(dest.x, dest.z) + 0.08;
+            d3.draw_cube(Vector3::new(dest.x, y, dest.z), 0.24, 0.12, 0.24, move_color);
         }
         if let Some(queue) = world.move_queues.get(e) {
             for wp in &queue.0 {
-                let to = Vector3::new(wp.x, 0.05, wp.z);
-                d3.draw_line_3D(from, to, move_color);
-                d3.draw_cube(Vector3::new(wp.x, 0.08, wp.z), 0.2, 0.12, 0.2, move_color);
+                let to = (wp.x, wp.z);
+                draw_ground_line(d3, map, from, to, 0.07, move_color);
+                let y = map.height_at(wp.x, wp.z) + 0.08;
+                d3.draw_cube(Vector3::new(wp.x, y, wp.z), 0.2, 0.12, 0.2, move_color);
                 from = to;
             }
         }
@@ -439,36 +469,37 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
             continue;
         }
         let at = render_position(world, e, alpha);
-        let mut from = Vector3::new(at.x, 0.06, at.z);
+        let mut from = (at.x, at.z);
 
         // If approaching out of range, follow the single A* route; otherwise draw directly to target
         if let Some(path) = world.paths.get(e) {
             let remaining = &path.waypoints[path.next.min(path.waypoints.len())..];
             for wp in remaining {
-                let to = Vector3::new(wp.x, 0.06, wp.z);
-                d3.draw_line_3D(from, to, attack_color);
+                let to = (wp.x, wp.z);
+                draw_ground_line(d3, map, from, to, 0.08, attack_color);
                 from = to;
             }
         }
 
         match *target {
             crate::sim::components::AttackTarget::Ground(gpos) => {
-                let to = Vector3::new(gpos.x, 0.06, gpos.z);
-                let dx = to.x - from.x;
-                let dz = to.z - from.z;
+                let to = (gpos.x, gpos.z);
+                let dx = to.0 - from.0;
+                let dz = to.1 - from.1;
                 if dx * dx + dz * dz > 0.05 * 0.05 {
-                    d3.draw_line_3D(from, to, attack_color);
+                    draw_ground_line(d3, map, from, to, 0.08, attack_color);
                 }
-                d3.draw_cube(Vector3::new(gpos.x, 0.08, gpos.z), 0.24, 0.12, 0.24, attack_color);
+                let y = map.height_at(gpos.x, gpos.z) + 0.08;
+                d3.draw_cube(Vector3::new(gpos.x, y, gpos.z), 0.24, 0.12, 0.24, attack_color);
             }
             crate::sim::components::AttackTarget::Unit(enemy) => {
                 if world.entities.is_alive(enemy) {
                     let epos = render_position(world, enemy, alpha);
-                    let to = Vector3::new(epos.x, 0.06, epos.z);
-                    let dx = to.x - from.x;
-                    let dz = to.z - from.z;
+                    let to = (epos.x, epos.z);
+                    let dx = to.0 - from.0;
+                    let dz = to.1 - from.1;
                     if dx * dx + dz * dz > 0.05 * 0.05 {
-                        d3.draw_line_3D(from, to, attack_color);
+                        draw_ground_line(d3, map, from, to, 0.08, attack_color);
                     }
                 }
             }
@@ -484,20 +515,22 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
         };
         let ax = group.prev_anchor.x + (group.anchor.x - group.prev_anchor.x) * alpha;
         let az = group.prev_anchor.z + (group.anchor.z - group.prev_anchor.z) * alpha;
-        let mut from = Vector3::new(ax, 0.05, az);
+        let mut from = (ax, az);
         let remaining = &path.waypoints[path.next.min(path.waypoints.len())..];
         for wp in remaining {
-            let to = Vector3::new(wp.x, 0.05, wp.z);
-            d3.draw_line_3D(from, to, move_color);
+            let to = (wp.x, wp.z);
+            draw_ground_line(d3, map, from, to, 0.07, move_color);
             from = to;
         }
         if let Some(dest) = remaining.last() {
-            d3.draw_cube(Vector3::new(dest.x, 0.08, dest.z), 0.24, 0.12, 0.24, move_color);
+            let y = map.height_at(dest.x, dest.z) + 0.08;
+            d3.draw_cube(Vector3::new(dest.x, y, dest.z), 0.24, 0.12, 0.24, move_color);
         }
         for wp in &group.queue {
-            let to = Vector3::new(wp.x, 0.05, wp.z);
-            d3.draw_line_3D(from, to, move_color);
-            d3.draw_cube(Vector3::new(wp.x, 0.08, wp.z), 0.2, 0.12, 0.2, move_color);
+            let to = (wp.x, wp.z);
+            draw_ground_line(d3, map, from, to, 0.07, move_color);
+            let y = map.height_at(wp.x, wp.z) + 0.08;
+            d3.draw_cube(Vector3::new(wp.x, y, wp.z), 0.2, 0.12, 0.2, move_color);
             from = to;
         }
     }
@@ -534,9 +567,11 @@ pub fn draw_attack_ranges(
             let p0 = (at.x + a0.cos() * r, at.z + a0.sin() * r);
             let p1 = (at.x + a1.cos() * r, at.z + a1.sin() * r);
             if let Some(((x0, z0), (x1, z1))) = clip_segment_to_rect(p0, p1, min_x, max_x, min_z, max_z) {
+                let y0 = world.map.height_at(x0, z0) + 0.09;
+                let y1 = world.map.height_at(x1, z1) + 0.09;
                 d3.draw_line_3D(
-                    Vector3::new(x0, 0.06, z0),
-                    Vector3::new(x1, 0.06, z1),
+                    Vector3::new(x0, y0, z0),
+                    Vector3::new(x1, y1, z1),
                     ring_color,
                 );
             }

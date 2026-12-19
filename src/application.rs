@@ -157,7 +157,11 @@ impl Application {
             let alpha = self.accumulator / TICK_DURATION;
             match order {
                 PendingOrder::Move => {
-                    if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
+                    if let Some(p) = self.renderer.window_to_ground(
+                        input.mouse_pos,
+                        input.window_size,
+                        &self.sim.world.map,
+                    ) {
                         self.sim.push_command(Command::Move {
                             units,
                             target: Position { x: p.x, z: p.z },
@@ -182,7 +186,11 @@ impl Application {
                         self.sim.push_command(Command::AttackUnit { units, target: enemy });
                         self.pending_order = None;
                         self.order_queued_any = false;
-                    } else if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
+                    } else if let Some(p) = self.renderer.window_to_ground(
+                        input.mouse_pos,
+                        input.window_size,
+                        &self.sim.world.map,
+                    ) {
                         self.sim.push_command(Command::AttackGround {
                             units,
                             target: Position { x: p.x, z: p.z },
@@ -265,7 +273,11 @@ impl Application {
                     units: selected.clone(),
                     target: enemy,
                 });
-            } else if let Some(p) = self.renderer.window_to_ground(input.mouse_pos, input.window_size) {
+            } else if let Some(p) = self.renderer.window_to_ground(
+                input.mouse_pos,
+                input.window_size,
+                &self.sim.world.map,
+            ) {
                 self.sim.push_command(Command::Move {
                     units: selected.clone(),
                     target: Position { x: p.x, z: p.z },

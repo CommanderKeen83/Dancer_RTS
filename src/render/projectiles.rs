@@ -58,7 +58,8 @@ pub fn draw_projectiles(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32) {
         draw_projectile(d3, p, alpha);
     }
     for imp in &world.impacts {
-        draw_impact(d3, imp, alpha);
+        let ground_y = world.map.height_at(imp.pos.x, imp.pos.z);
+        draw_impact(d3, imp, ground_y, alpha);
     }
 }
 
@@ -120,7 +121,7 @@ fn draw_trail(d3: &mut impl RaylibDraw3D, p: &Projectile, head: Vec3, s: &ShellS
     }
 }
 
-fn draw_impact(d3: &mut impl RaylibDraw3D, imp: &ImpactEffect, alpha: f32) {
+fn draw_impact(d3: &mut impl RaylibDraw3D, imp: &ImpactEffect, ground_y: f32, alpha: f32) {
     let s = style(imp.kind);
     let age = imp.prev_age + (imp.age - imp.prev_age) * alpha;
     let t = (age / imp.duration).clamp(0.0, 1.0);
@@ -131,7 +132,7 @@ fn draw_impact(d3: &mut impl RaylibDraw3D, imp: &ImpactEffect, alpha: f32) {
     let ring_alpha = (inv * 190.0).round() as u8;
     let ring_color = Color::new(s.trail_hot.0, s.trail_hot.1, s.trail_hot.2, ring_alpha);
     d3.draw_cylinder(
-        Vector3::new(imp.pos.x, 0.03, imp.pos.z),
+        Vector3::new(imp.pos.x, ground_y + 0.03, imp.pos.z),
         radius,
         radius,
         0.05,
@@ -144,7 +145,7 @@ fn draw_impact(d3: &mut impl RaylibDraw3D, imp: &ImpactEffect, alpha: f32) {
     let core_alpha = (inv * 245.0).round() as u8;
     let core_color = Color::new(s.trail_hot.0, s.trail_hot.1, s.trail_hot.2, core_alpha);
     d3.draw_cube(
-        Vector3::new(imp.pos.x, imp.pos.y.max(core_size * 0.5), imp.pos.z),
+        Vector3::new(imp.pos.x, imp.pos.y.max(ground_y + core_size * 0.5), imp.pos.z),
         core_size,
         core_size,
         core_size,

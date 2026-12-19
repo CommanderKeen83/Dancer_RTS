@@ -175,9 +175,10 @@ fn pick_unit_matching(
             continue;
         }
         let at = render_position(world, e, alpha);
+        let ground_y = world.map.height_at(at.x, at.z);
         let yaw = render_facing(world, e, alpha);
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z), yaw);
+        let boxes = unit_bounds(kind, Vector3::new(at.x, ground_y, at.z), yaw);
 
         let mut min_dist_sq = f32::INFINITY;
         for b in boxes.into_iter().flatten() {
@@ -191,7 +192,7 @@ fn pick_unit_matching(
 
         let center_dist_sq = world_to_window(
             camera,
-            Vector3::new(at.x, visual_center(kind), at.z),
+            Vector3::new(at.x, ground_y + visual_center(kind), at.z),
             win,
         )
         .map_or(f32::INFINITY, |c| {
@@ -227,9 +228,10 @@ fn ray_pick_unit(
             continue;
         }
         let at = render_position(world, e, alpha);
+        let ground_y = world.map.height_at(at.x, at.z);
         let yaw = render_facing(world, e, alpha);
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z), yaw);
+        let boxes = unit_bounds(kind, Vector3::new(at.x, ground_y, at.z), yaw);
         for b in boxes.into_iter().flatten() {
             if let Some(t) = b.ray_hit(ray.origin, ray.dir) {
                 if best.is_none_or(|(_, best_t)| t < best_t) {
@@ -284,9 +286,10 @@ fn units_in_rect(
             continue;
         }
         let at = render_position(world, e, alpha);
+        let ground_y = world.map.height_at(at.x, at.z);
         let yaw = render_facing(world, e, alpha);
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z), yaw);
+        let boxes = unit_bounds(kind, Vector3::new(at.x, ground_y, at.z), yaw);
         let overlaps = boxes
             .into_iter()
             .flatten()
@@ -398,9 +401,15 @@ mod tests {
         assert!(sel.contains(s) && !sel.contains(t));
     }
 
+    fn flat_world() -> World {
+        let mut w = World::new();
+        w.map = crate::sim::map::generate::test_map();
+        w
+    }
+
     #[test]
     fn zoomed_in_click_hits_body_edges_and_turret() {
-        let mut w = World::new();
+        let mut w = flat_world();
         let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
         let mut cam = GameCamera::new();
         cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0); // max zoom in
@@ -441,7 +450,7 @@ mod tests {
 
     #[test]
     fn zoomed_in_overlapping_units_click_picks_frontmost_only() {
-        let mut w = World::new();
+        let mut w = flat_world();
         // Camera looks north (-Z) from south (+Z), so larger Z is closer to the camera
         let back = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: -0.6 }, LOCAL_PLAYER);
         let front = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.2 }, LOCAL_PLAYER);
@@ -458,7 +467,7 @@ mod tests {
 
     #[test]
     fn zoomed_out_click_has_screen_space_forgiveness() {
-        let mut w = World::new();
+        let mut w = flat_world();
         let scout = w.spawn_unit(UnitKind::Scout, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
         let mut cam = GameCamera::new();
         cam.set_view(Vector3::new(0.0, 0.0, 0.0), 60.0); // max zoom out
@@ -474,7 +483,7 @@ mod tests {
 
     #[test]
     fn click_selects_fast_moving_unit_that_leaves_cursor_before_release() {
-        let mut w = World::new();
+        let mut w = flat_world();
         let scout = w.spawn_unit(UnitKind::Scout, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
         let mut cam = GameCamera::new();
         cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
@@ -500,7 +509,7 @@ mod tests {
 
     #[test]
     fn drag_box_overlapping_zoomed_in_unit_edge_selects_it() {
-        let mut w = World::new();
+        let mut w = flat_world();
         let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
         let mut cam = GameCamera::new();
         cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
@@ -524,7 +533,7 @@ mod tests {
         use crate::sim::components::{Facing, PrevFacing};
         use std::f32::consts::FRAC_PI_2;
 
-        let mut w = World::new();
+        let mut w = flat_world();
         let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
         let mut cam = GameCamera::new();
         cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
@@ -560,7 +569,7 @@ mod tests {
 
     #[test]
     fn pick_enemy_at_hits_enemy_and_ignores_friendly_unit() {
-        let mut w = World::new();
+        let mut w = flat_world();
         let friendly = w.spawn_unit(UnitKind::MediumTank, Position { x: -2.0, z: 0.0 }, LOCAL_PLAYER);
         let enemy = w.spawn_unit(UnitKind::HeavyTank, Position { x: 2.0, z: 0.0 }, 1);
         let mut cam = GameCamera::new();
@@ -573,5 +582,23 @@ mod tests {
         assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, enemy_px), Some(enemy));
         assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, friendly_px), None);
         assert_ne!(friendly, enemy);
+    }
+
+    #[test]
+    fn pick_unit_on_elevated_terrain() {
+        let mut w = World::new();
+        // Top of the bundled plateau (~6.0 units high)
+        let pos = Position { x: 0.5, z: 12.5 };
+        let h = w.map.height_at(pos.x, pos.z);
+        assert!(h > 5.0);
+        let tank = w.spawn_unit(UnitKind::HeavyTank, pos, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(pos.x, h, pos.z), 12.0);
+        let win = win_size();
+
+        let px = world_to_window(&cam, Vector3::new(pos.x, h + 0.4, pos.z), win).unwrap();
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, px);
+        assert!(sel.contains(tank), "clicking unit on 6-unit-high plateau should select it");
     }
 }

@@ -50,7 +50,8 @@ pub struct World {
 impl World {
     pub fn new() -> Self {
         Self {
-            map: map::generate::test_map(),
+            map: Map::from_rtsm(include_bytes!("../assets/test_map.rtsmap"))
+                .expect("bundled map failed to load"),
             entities: Entities::new(),
             positions: SparseSet::new(),
             prev_positions: SparseSet::new(),
@@ -278,13 +279,13 @@ impl Sim {
         world.spawn_unit(UnitKind::Artillery, Position { x: -12.5, z: -7.5 }, 0);
 
         // Enemy (owner 1): 2 Scouts, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery
-        world.spawn_unit(UnitKind::Scout, Position { x: 9.5, z: 6.5 }, 1);
-        world.spawn_unit(UnitKind::Scout, Position { x: 11.5, z: 6.5 }, 1);
-        world.spawn_unit(UnitKind::MediumTank, Position { x: 9.5, z: 8.5 }, 1);
-        world.spawn_unit(UnitKind::MediumTank, Position { x: 11.5, z: 8.5 }, 1);
-        world.spawn_unit(UnitKind::LightTank, Position { x: 10.5, z: 7.5 }, 1);
-        world.spawn_unit(UnitKind::HeavyTank, Position { x: 10.5, z: 9.5 }, 1);
-        world.spawn_unit(UnitKind::Artillery, Position { x: 12.5, z: 8.5 }, 1);
+        world.spawn_unit(UnitKind::Scout, Position { x: 12.5, z: 6.5 }, 1);
+        world.spawn_unit(UnitKind::Scout, Position { x: 14.5, z: 6.5 }, 1);
+        world.spawn_unit(UnitKind::MediumTank, Position { x: 12.5, z: 8.5 }, 1);
+        world.spawn_unit(UnitKind::MediumTank, Position { x: 14.5, z: 8.5 }, 1);
+        world.spawn_unit(UnitKind::LightTank, Position { x: 13.5, z: 7.5 }, 1);
+        world.spawn_unit(UnitKind::HeavyTank, Position { x: 13.5, z: 9.5 }, 1);
+        world.spawn_unit(UnitKind::Artillery, Position { x: 15.5, z: 8.5 }, 1);
 
         Sim { world, tick_count: 0, pending_commands: Vec::new() }
     }
@@ -322,6 +323,7 @@ mod tests {
     #[test]
     fn unit_routes_through_the_gap_and_arrives() {
         let mut sim = Sim::new();
+        sim.world.map = map::generate::test_map();
         // Pure routing test: remove enemy units so combat doesn't destroy the scouting unit
         let enemies: Vec<Entity> = sim
             .world
@@ -353,6 +355,33 @@ mod tests {
         assert!((p.x - target.x).abs() < 0.01 && (p.z - target.z).abs() < 0.01);
         assert!(sim.world.paths.get(e).is_none());
         assert!(sim.world.move_targets.get(e).is_none());
+    }
+
+    #[test]
+    fn unit_routes_around_rtsmap_plateau_ring() {
+        let mut sim = Sim {
+            world: World::new(),
+            tick_count: 0,
+            pending_commands: Vec::new(),
+        };
+        // Opposite sides of the rock cliff ring (which spans x = -7.5..8.5, z = -0.5..24.5)
+        let start = Position { x: -14.5, z: 10.5 };
+        let target = Position { x: 14.5, z: 10.5 };
+        let e = sim.world.spawn_unit(UnitKind::Scout, start, 0);
+        sim.push_command(Command::Move { units: vec![e], target, append: false });
+
+        for _ in 0..600 {
+            sim.tick();
+            let p = *sim.world.positions.get(e).unwrap();
+            assert!(
+                sim.world.map.is_passable(p),
+                "unit walked onto rock cliff ring at {:?}",
+                (p.x, p.z)
+            );
+        }
+
+        let p = *sim.world.positions.get(e).unwrap();
+        assert!((p.x - target.x).abs() < 0.05 && (p.z - target.z).abs() < 0.05);
     }
 
     #[test]

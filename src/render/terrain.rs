@@ -9,33 +9,78 @@ const _: () = assert!((CHUNK_TILES * CHUNK_TILES * 4) as usize <= u16::MAX as us
 /// Plain CPU-side mesh data. No raylib calls, so it can be tested headless.
 pub struct ChunkGeometry {
     pub vertices: Vec<Vector3>,
+    pub normals: Vec<Vector3>,
     pub colors: Vec<Color>,
     pub indices: Vec<u16>,
 }
 
-/// Geometry for one chunk of tiles. Each tile is a flat quad at y = 0.
-/// Winding is counter-clockwise seen from above, so the face points up (+Y).
+/// Directional sun vector (upper-northwest) normalized once for terrain shading.
+fn sun_dir() -> (f32, f32, f32) {
+    let (x, y, z) = (-0.55_f32, 0.72_f32, -0.42_f32);
+    let len = (x * x + y * y + z * z).sqrt();
+    (x / len, y / len, z / len)
+}
+
+fn shade_color(base: Color, factor: f32) -> Color {
+    let scale = |c: u8| -> u8 { (c as f32 * factor).round().clamp(0.0, 255.0) as u8 };
+    Color::new(scale(base.r), scale(base.g), scale(base.b), base.a)
+}
+
+/// Geometry for one chunk of tiles using per-corner terrain elevation and baked directional shading.
+/// Winding is counter-clockwise seen from above, so every face points up (+Y).
 pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
-    let mut g = ChunkGeometry { vertices: vec![], colors: vec![], indices: vec![] };
+    let mut g = ChunkGeometry {
+        vertices: vec![],
+        normals: vec![],
+        colors: vec![],
+        indices: vec![],
+    };
 
     let x0 = chunk_x * CHUNK_TILES;
     let z0 = chunk_z * CHUNK_TILES;
     let h = TILE_SIZE / 2.0;
+    let (sun_x, sun_y, sun_z) = sun_dir();
+    let min_h = map.min_height();
+    let height_span = map.max_height() - min_h;
 
     for tz in z0..(z0 + CHUNK_TILES).min(map.depth() as i32) {
         for tx in x0..(x0 + CHUNK_TILES).min(map.width() as i32) {
             let t = TileCoord { x: tx, z: tz };
             let Some(kind) = map.kind_at(t) else { continue };
             let c = map.tile_center(t);
-            let color = tile_color(kind, t);
+
+            let h00 = map.corner_height(tx, tz);
+            let h01 = map.corner_height(tx, tz + 1);
+            let h11 = map.corner_height(tx + 1, tz + 1);
+            let h10 = map.corner_height(tx + 1, tz);
+
+            // Tile surface normal from corner height differences
+            let nx_raw = ((h00 + h01) - (h10 + h11)) * 0.5 / TILE_SIZE;
+            let nz_raw = ((h00 + h10) - (h01 + h11)) * 0.5 / TILE_SIZE;
+            let nlen = (nx_raw * nx_raw + 1.0 + nz_raw * nz_raw).sqrt();
+            let normal = Vector3::new(nx_raw / nlen, 1.0 / nlen, nz_raw / nlen);
+
+            // Directional sun lighting calibrated so flat ground stays at ~1.0 brightness,
+            // plus subtle elevation lift so high plateaus pop visually above valleys.
+            let ndotl = (normal.x * sun_x + normal.y * sun_y + normal.z * sun_z).clamp(0.0, 1.0);
+            let diffuse = 0.42 + 0.58 * (ndotl / sun_y);
+            let elev_boost = if height_span > 0.1 {
+                let avg_h = 0.25 * (h00 + h01 + h11 + h10);
+                let frac = ((avg_h - min_h) / height_span).clamp(0.0, 1.0);
+                0.94 + 0.14 * frac
+            } else {
+                1.0
+            };
+            let color = shade_color(tile_color(kind, t), diffuse * elev_boost);
 
             let base = g.vertices.len() as u16;
             g.vertices.extend([
-                Vector3::new(c.x - h, 0.0, c.z - h),
-                Vector3::new(c.x - h, 0.0, c.z + h),
-                Vector3::new(c.x + h, 0.0, c.z + h),
-                Vector3::new(c.x + h, 0.0, c.z - h),
+                Vector3::new(c.x - h, h00, c.z - h),
+                Vector3::new(c.x - h, h01, c.z + h),
+                Vector3::new(c.x + h, h11, c.z + h),
+                Vector3::new(c.x + h, h10, c.z - h),
             ]);
+            g.normals.extend([normal; 4]);
             g.colors.extend([color; 4]);
             g.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -76,11 +121,11 @@ fn upload(rl: &mut RaylibHandle, thread: &RaylibThread, g: &ChunkGeometry) -> Mo
     use sola_raylib::ffi;
 
     let mut vertices = Vec::with_capacity(g.vertices.len() * 3);
-    let mut normals = Vec::with_capacity(g.vertices.len() * 3);
+    let mut normals = Vec::with_capacity(g.normals.len() * 3);
     let mut colors = Vec::with_capacity(g.colors.len() * 4);
-    for (v, c) in g.vertices.iter().zip(g.colors.iter()) {
+    for ((v, n), c) in g.vertices.iter().zip(g.normals.iter()).zip(g.colors.iter()) {
         vertices.extend([v.x, v.y, v.z]);
-        normals.extend([0.0f32, 1.0, 0.0]);
+        normals.extend([n.x, n.y, n.z]);
         colors.extend([c.r, c.g, c.b, c.a]);
     }
     let texcoords = vec![0.0f32; g.vertices.len() * 2];
@@ -157,6 +202,7 @@ mod tests {
     fn full_chunk_has_four_vertices_and_six_indices_per_tile() {
         let g = build_chunk(&test_map(), 0, 0);
         assert_eq!(g.vertices.len(), 16 * 16 * 4);
+        assert_eq!(g.normals.len(), g.vertices.len());
         assert_eq!(g.colors.len(), g.vertices.len());
         assert_eq!(g.indices.len(), 16 * 16 * 6);
     }
@@ -185,5 +231,35 @@ mod tests {
             .map(|(cx, cz)| build_chunk(&map, cx, cz).vertices.len())
             .sum();
         assert_eq!(total, 32 * 32 * 4);
+    }
+
+    #[test]
+    fn rtsmap_chunks_produce_elevated_plateau_and_directional_slope_shading() {
+        let map = Map::from_rtsm(include_bytes!("../../assets/test_map.rtsmap"))
+            .expect("bundled map should load");
+        // Chunk (1, 2) covers tiles x=16..32, z=32..48, spanning the west cliff wall and plateau top
+        let g = build_chunk(&map, 1, 2);
+        let min_y = g.vertices.iter().map(|v| v.y).fold(f32::INFINITY, f32::min);
+        let max_y = g.vertices.iter().map(|v| v.y).fold(f32::NEG_INFINITY, f32::max);
+        assert!(max_y - min_y > 4.0, "chunk should span from plain ({min_y}) up onto plateau ({max_y})");
+
+        // Chunk (2, 2) covers tiles x=32..48, z=32..48 (east cliff wall facing away from NW sun)
+        let east_chunk = build_chunk(&map, 2, 2);
+        let brightest_west = g
+            .colors
+            .iter()
+            .map(|c| c.r as u32 + c.g as u32 + c.b as u32)
+            .max()
+            .unwrap();
+        let darkest_east = east_chunk
+            .colors
+            .iter()
+            .map(|c| c.r as u32 + c.g as u32 + c.b as u32)
+            .min()
+            .unwrap();
+        assert!(
+            brightest_west > darkest_east + 80,
+            "sunlit west slope ({brightest_west}) should be clearly brighter than shaded east slope ({darkest_east})"
+        );
     }
 }
