@@ -3,15 +3,17 @@ pub enum UnitKind {
     Scout,
     Soldier,
     LightTank,
+    Artillery,
     MediumTank,
     HeavyTank,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ProjectileKind {
-    LightShell,  // black shell with yellowish-beige trail
-    MediumShell, // black shell with orange trail
-    HeavyShell,  // fat slow black shell with red trail
+    LightShell,     // black shell with yellowish-beige trail
+    MediumShell,    // black shell with orange trail
+    HeavyShell,     // fat slow black shell with red trail
+    ArtilleryShell, // heavy high-arc black shell with bold red trail
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -23,6 +25,9 @@ pub struct WeaponDef {
     pub projectile_speed: f32, // horizontal speed in world units per second
     pub splash_radius: f32,    // splash damage radius on impact
     pub gravity: f32,          // downward acceleration for ballistic arc
+    pub min_arc_height: f32,   // minimum ballistic apex lift above launch/target (0 for flat tank fire)
+    pub max_arc_height: f32,   // maximum ballistic apex lift so high-arc shells stay in view
+    pub indirect_fire: bool,   // true for high-arc artillery that can lob over rock ridges
     pub hit_radius: f32,       // projectile collision radius
     pub muzzle_height: f32,    // Y height of barrel tip
     pub muzzle_forward: f32,   // +Z local offset of barrel tip
@@ -34,6 +39,7 @@ pub struct UnitDef {
     pub speed: f32,              // world units per second
     pub radius: f32,             // gameplay radius, must be <= 0.5 (pathfinder walks tile centers)
     pub turn_speed: Option<f32>, // radians per second; None for agile units that don't rotate
+    pub anchor_time: Option<f32>,// seconds to deploy ground anchors before firing; None if mobile-firing
     pub weapon: Option<WeaponDef>,
 }
 
@@ -50,10 +56,11 @@ pub const MAX_UNIT_RADIUS: f32 = 0.5;
 impl UnitKind {
     /// Every kind, for tests and for iterating (spawn menus, build lists) later.
     #[allow(dead_code)]
-    pub const ALL: [UnitKind; 5] = [
+    pub const ALL: [UnitKind; 6] = [
         UnitKind::Scout,
         UnitKind::Soldier,
         UnitKind::LightTank,
+        UnitKind::Artillery,
         UnitKind::MediumTank,
         UnitKind::HeavyTank,
     ];
@@ -66,6 +73,7 @@ impl UnitKind {
                 speed: 5.0,
                 radius: 0.35,
                 turn_speed: None,
+                anchor_time: None,
                 weapon: None,
             },
             UnitKind::Soldier => &UnitDef {
@@ -74,6 +82,7 @@ impl UnitKind {
                 speed: 3.2,
                 radius: 0.35,
                 turn_speed: None,
+                anchor_time: None,
                 weapon: None,
             },
             UnitKind::LightTank => &UnitDef {
@@ -82,6 +91,7 @@ impl UnitKind {
                 speed: 4.0,
                 radius: 0.45,
                 turn_speed: Some(8.0),
+                anchor_time: None,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::LightShell,
                     damage: 35,
@@ -90,9 +100,35 @@ impl UnitKind {
                     projectile_speed: 14.0,
                     splash_radius: 0.8,
                     gravity: 7.0,
+                    min_arc_height: 0.0,
+                    max_arc_height: f32::INFINITY,
+                    indirect_fire: false,
                     hit_radius: 0.12,
                     muzzle_height: 0.46,
                     muzzle_forward: 0.63,
+                }),
+            },
+            UnitKind::Artillery => &UnitDef {
+                name: "Artillery",
+                max_hp: 150,
+                speed: 1.0,
+                radius: 0.5,
+                turn_speed: Some(2.5),
+                anchor_time: Some(5.0),
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::ArtilleryShell,
+                    damage: 150,
+                    range: 20.0,
+                    cooldown: 7.0,
+                    projectile_speed: 6.5,
+                    splash_radius: 2.8,
+                    gravity: 6.5,
+                    min_arc_height: 3.2,
+                    max_arc_height: 6.5,
+                    indirect_fire: true,
+                    hit_radius: 0.26,
+                    muzzle_height: 0.96,
+                    muzzle_forward: 0.72,
                 }),
             },
             UnitKind::MediumTank => &UnitDef {
@@ -101,6 +137,7 @@ impl UnitKind {
                 speed: 2.5,
                 radius: 0.5,
                 turn_speed: Some(5.5),
+                anchor_time: None,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::MediumShell,
                     damage: 65,
@@ -109,6 +146,9 @@ impl UnitKind {
                     projectile_speed: 10.5,
                     splash_radius: 1.3,
                     gravity: 6.0,
+                    min_arc_height: 0.0,
+                    max_arc_height: f32::INFINITY,
+                    indirect_fire: false,
                     hit_radius: 0.16,
                     muzzle_height: 0.59,
                     muzzle_forward: 0.72,
@@ -120,6 +160,7 @@ impl UnitKind {
                 speed: 1.6,
                 radius: 0.5,
                 turn_speed: Some(4.0),
+                anchor_time: None,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::HeavyShell,
                     damage: 120,
@@ -128,6 +169,9 @@ impl UnitKind {
                     projectile_speed: 6.5,
                     splash_radius: 2.1,
                     gravity: 4.5,
+                    min_arc_height: 0.0,
+                    max_arc_height: f32::INFINITY,
+                    indirect_fire: false,
                     hit_radius: 0.24,
                     muzzle_height: 0.79,
                     muzzle_forward: 0.85,
@@ -153,10 +197,12 @@ mod tests {
             );
             assert!(d.max_hp > 0 && d.speed > 0.0, "{}", d.name);
             assert!(d.turn_speed.is_none_or(|ts| ts > 0.0), "{}", d.name);
+            assert!(d.anchor_time.is_none_or(|t| t > 0.0), "{}", d.name);
             if let Some(w) = d.weapon {
                 assert!(w.damage > 0 && w.range > 0.0 && w.cooldown > 0.0, "{}", d.name);
                 assert!(w.projectile_speed > 0.0 && w.gravity > 0.0, "{}", d.name);
                 assert!(w.splash_radius >= 0.0 && w.hit_radius > 0.0, "{}", d.name);
+                assert!(w.min_arc_height >= 0.0 && w.max_arc_height >= w.min_arc_height);
             }
         }
         assert!(SEPARATION_CELL >= 2.0 * MAX_UNIT_RADIUS);
@@ -185,6 +231,18 @@ mod tests {
         assert!(hw.splash_radius > mw.splash_radius && mw.splash_radius > lw.splash_radius);
         assert!(hw.projectile_speed < mw.projectile_speed && mw.projectile_speed < lw.projectile_speed);
         assert!(hw.hit_radius > mw.hit_radius && mw.hit_radius > lw.hit_radius);
+    }
+
+    #[test]
+    fn artillery_is_slower_than_heavy_tank_has_5s_anchor_and_wide_high_arc_range() {
+        let art = UnitKind::Artillery.def();
+        let heavy = UnitKind::HeavyTank.def();
+        assert!(art.speed < heavy.speed, "artillery should be slower than heavy tank");
+        assert_eq!(art.anchor_time, Some(5.0));
+        let aw = art.weapon.expect("artillery weapon");
+        let hw = heavy.weapon.expect("heavy tank weapon");
+        assert!(aw.range > hw.range * 1.5, "artillery should have a much wider range");
+        assert!(aw.min_arc_height > 2.0 && aw.indirect_fire);
     }
 
     #[test]

@@ -85,7 +85,13 @@ pub fn separation(w: &mut World) {
             }
         }
 
-        let mobility = if moving { MOVING_YIELD } else { 1.0 };
+        let mobility = if !w.can_move(e) {
+            0.0
+        } else if moving {
+            MOVING_YIELD
+        } else {
+            1.0
+        };
         let mut sx = px * SEPARATION_STRENGTH * mobility;
         let mut sz = pz * SEPARATION_STRENGTH * mobility;
 

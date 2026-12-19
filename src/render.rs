@@ -10,14 +10,14 @@ use sola_raylib::prelude::*;
 use crate::config::*;
 use crate::selection::Selection;
 use crate::sim::{map::Map, Sim};
-use crate::ui::Ui;
+use crate::ui::{PendingOrder, Ui};
 
 use camera::{GameCamera, PickRay};
 use portrait::PortraitSet;
 use projectiles::draw_projectiles;
 use target::{LowResTarget, Viewport};
 use terrain::TerrainRenderer;
-use units::{draw_paths, draw_units};
+use units::{draw_attack_ranges, draw_paths, draw_units};
 
 pub struct Renderer {
     pub camera: GameCamera,
@@ -103,6 +103,9 @@ impl Renderer {
             self.terrain.draw(&mut d3);
             draw_units(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_paths(&mut d3, &sim.world, alpha, selection);
+            if ui.pending_order() == Some(PendingOrder::Attack) {
+                draw_attack_ranges(&mut d3, &sim.world, alpha, selection);
+            }
             draw_projectiles(&mut d3, &sim.world, alpha);
         }
 

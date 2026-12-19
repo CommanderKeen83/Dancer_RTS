@@ -52,10 +52,18 @@ impl Projectile {
         let horiz_dist = (dx * dx + dz * dz).sqrt();
         let flight_time = (horiz_dist / weapon.projectile_speed).max(TICK_DURATION);
 
+        let natural_lift = 0.125 * weapon.gravity * flight_time * flight_time;
+        let clamped_lift = natural_lift.clamp(weapon.min_arc_height, weapon.max_arc_height);
+        let gravity = if (clamped_lift - natural_lift).abs() > 1e-5 {
+            8.0 * clamped_lift / (flight_time * flight_time)
+        } else {
+            weapon.gravity
+        };
+
         let vx = dx / flight_time;
         let vz = dz / flight_time;
         // Exact vertical launch velocity so `y(T) = muzzle.y + vy*T - 0.5*g*T^2 == target.y`
-        let vy = (target.y - muzzle.y) / flight_time + 0.5 * weapon.gravity * flight_time;
+        let vy = (target.y - muzzle.y) / flight_time + 0.5 * gravity * flight_time;
 
         let mut trail = VecDeque::with_capacity(MAX_TRAIL_POINTS);
         trail.push_back(muzzle);
@@ -66,7 +74,7 @@ impl Projectile {
             pos: muzzle,
             prev_pos: muzzle,
             vel: Vec3::new(vx, vy, vz),
-            gravity: weapon.gravity,
+            gravity,
             damage: weapon.damage,
             splash_radius: weapon.splash_radius,
             hit_radius: weapon.hit_radius,
@@ -104,6 +112,7 @@ pub struct ImpactEffect {
 impl ImpactEffect {
     pub fn new(kind: ProjectileKind, pos: Vec3, splash_radius: f32) -> Self {
         let duration = match kind {
+            ProjectileKind::ArtilleryShell => 0.44,
             ProjectileKind::HeavyShell => 0.36,
             ProjectileKind::MediumShell => 0.28,
             ProjectileKind::LightShell => 0.22,
@@ -135,5 +144,24 @@ mod tests {
         assert!((p.pos.x - target.x).abs() < 1e-3, "x={} != {}", p.pos.x, target.x);
         assert!((p.pos.y - target.y).abs() < 1e-3, "y={} != {}", p.pos.y, target.y);
         assert!((p.pos.z - target.z).abs() < 1e-3, "z={} != {}", p.pos.z, target.z);
+    }
+
+    #[test]
+    fn artillery_shell_flies_in_high_arc_and_lands_accurately() {
+        let weapon = UnitKind::Artillery.def().weapon.unwrap();
+        let muzzle = Vec3::new(0.0, weapon.muzzle_height, 0.0);
+        let target = Vec3::new(13.0, 0.0, 0.0); // 13.0 / 6.5 = exactly 2.0s (40 ticks)
+
+        let mut p = Projectile::launch(0, weapon, muzzle, target);
+        let mut max_y = muzzle.y;
+        for _ in 0..40 {
+            p.prev_pos = p.pos;
+            p.step(TICK_DURATION);
+            max_y = max_y.max(p.pos.y);
+        }
+
+        assert!(max_y > 3.5, "artillery shell should fly in a high arc (max_y={max_y})");
+        assert!((p.pos.x - target.x).abs() < 1e-2, "x={} != {}", p.pos.x, target.x);
+        assert!((p.pos.y - target.y).abs() < 1e-2, "y={} != {}", p.pos.y, target.y);
     }
 }

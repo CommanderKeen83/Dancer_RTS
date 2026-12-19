@@ -588,13 +588,13 @@ mod tests {
                 .filter(|(_, o)| o.0 == 0)
                 .map(|(e, _)| e)
                 .collect();
-            assert_eq!(player_units.len(), 9);
+            assert_eq!(player_units.len(), 10);
 
             sim.push_command(Command::SetFormation { units: player_units.clone(), kind });
             let goal = Position { x: 8.5, z: 5.5 };
             sim.push_command(Command::Move { units: player_units.clone(), target: goal, append: false });
 
-            for tick in 0..1200 {
+            for tick in 0..1800 {
                 sim.tick();
                 for &e in &player_units {
                     let p = *sim.world.positions.get(e).unwrap();

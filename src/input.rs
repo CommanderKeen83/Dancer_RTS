@@ -18,6 +18,10 @@ pub struct FrameInput {
     pub action_attack_down: bool,
     pub action_patrol_pressed: bool,
     pub action_patrol_down: bool,
+    pub action_anchor_pressed: bool,
+    pub action_anchor_down: bool,
+    pub action_detach_pressed: bool,
+    pub action_detach_down: bool,
 }
 
 impl Default for FrameInput {
@@ -39,6 +43,10 @@ impl Default for FrameInput {
             action_attack_down: false,
             action_patrol_pressed: false,
             action_patrol_down: false,
+            action_anchor_pressed: false,
+            action_anchor_down: false,
+            action_detach_pressed: false,
+            action_detach_down: false,
         }
     }
 }

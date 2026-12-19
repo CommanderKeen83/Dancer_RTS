@@ -1,7 +1,7 @@
 use sola_raylib::prelude::*;
 
 use crate::selection::Selection;
-use crate::sim::components::Position;
+use crate::sim::components::{AnchorPhase, Position};
 use crate::sim::defs::UnitKind;
 use crate::sim::ecs::Entity;
 use crate::sim::World;
@@ -12,15 +12,29 @@ use crate::sim::World;
 struct BoxPart {
     center: (f32, f32, f32),
     size: (f32, f32, f32),
+    /// Optional pitch around local `+X` in degrees (negative tilts `+Z` upward).
+    pitch_deg: f32,
 }
 
 impl BoxPart {
+    const fn flat(center: (f32, f32, f32), size: (f32, f32, f32)) -> Self {
+        Self { center, size, pitch_deg: 0.0 }
+    }
+
     fn to_obb(self, origin: Vector3, yaw: f32) -> Obb {
         let (cx, cy, cz) = self.center;
         let (w, h, d) = self.size;
+        // Expand vertical/longitudinal local bounds slightly if pitched so picking covers the full elevated barrel
+        let (eff_h, eff_d) = if self.pitch_deg.abs() > 1e-3 {
+            let rad = self.pitch_deg.abs().to_radians();
+            let (s, c) = rad.sin_cos();
+            (h * c + d * s, d * c + h * s)
+        } else {
+            (h, d)
+        };
         Obb {
-            local_min: Vector3::new(cx - w / 2.0, cy - h / 2.0, cz - d / 2.0),
-            local_max: Vector3::new(cx + w / 2.0, cy + h / 2.0, cz + d / 2.0),
+            local_min: Vector3::new(cx - w / 2.0, cy - eff_h / 2.0, cz - eff_d / 2.0),
+            local_max: Vector3::new(cx + w / 2.0, cy + eff_h / 2.0, cz + eff_d / 2.0),
             origin,
             yaw,
         }
@@ -37,29 +51,38 @@ struct Look {
 fn look(kind: UnitKind) -> Look {
     match kind {
         UnitKind::Scout => Look {
-            body: BoxPart { center: (0.0, 0.30, 0.0), size: (0.45, 0.60, 0.45) },
+            body: BoxPart::flat((0.0, 0.30, 0.0), (0.45, 0.60, 0.45)),
             turret: None,
             barrel: None,
         },
         UnitKind::Soldier => Look {
-            body: BoxPart { center: (0.0, 0.40, 0.0), size: (0.50, 0.80, 0.50) },
+            body: BoxPart::flat((0.0, 0.40, 0.0), (0.50, 0.80, 0.50)),
             turret: None,
             barrel: None,
         },
         UnitKind::LightTank => Look {
-            body: BoxPart { center: (0.0, 0.175, 0.0), size: (0.74, 0.35, 0.92) },
-            turret: Some(BoxPart { center: (0.0, 0.45, -0.04), size: (0.40, 0.20, 0.42) }),
-            barrel: Some(BoxPart { center: (0.0, 0.46, 0.39), size: (0.12, 0.10, 0.48) }),
+            body: BoxPart::flat((0.0, 0.175, 0.0), (0.74, 0.35, 0.92)),
+            turret: Some(BoxPart::flat((0.0, 0.45, -0.04), (0.40, 0.20, 0.42))),
+            barrel: Some(BoxPart::flat((0.0, 0.46, 0.39), (0.12, 0.10, 0.48))),
+        },
+        UnitKind::Artillery => Look {
+            body: BoxPart::flat((0.0, 0.21, 0.0), (0.88, 0.42, 0.98)),
+            turret: Some(BoxPart::flat((0.0, 0.57, -0.14), (0.48, 0.30, 0.44))),
+            barrel: Some(BoxPart {
+                center: (0.0, 0.78, 0.34),
+                size: (0.20, 0.18, 0.86),
+                pitch_deg: -30.0,
+            }),
         },
         UnitKind::MediumTank => Look {
-            body: BoxPart { center: (0.0, 0.225, 0.0), size: (0.86, 0.45, 0.96) },
-            turret: Some(BoxPart { center: (0.0, 0.575, -0.04), size: (0.50, 0.25, 0.50) }),
-            barrel: Some(BoxPart { center: (0.0, 0.59, 0.45), size: (0.15, 0.13, 0.54) }),
+            body: BoxPart::flat((0.0, 0.225, 0.0), (0.86, 0.45, 0.96)),
+            turret: Some(BoxPart::flat((0.0, 0.575, -0.04), (0.50, 0.25, 0.50))),
+            barrel: Some(BoxPart::flat((0.0, 0.59, 0.45), (0.15, 0.13, 0.54))),
         },
         UnitKind::HeavyTank => Look {
-            body: BoxPart { center: (0.0, 0.30, 0.0), size: (0.95, 0.60, 0.98) },
-            turret: Some(BoxPart { center: (0.0, 0.775, 0.0), size: (0.70, 0.35, 0.70) }),
-            barrel: Some(BoxPart { center: (0.0, 0.79, 0.55), size: (0.22, 0.18, 0.60) }),
+            body: BoxPart::flat((0.0, 0.30, 0.0), (0.95, 0.60, 0.98)),
+            turret: Some(BoxPart::flat((0.0, 0.775, 0.0), (0.70, 0.35, 0.70))),
+            barrel: Some(BoxPart::flat((0.0, 0.79, 0.55), (0.22, 0.18, 0.60))),
         },
     }
 }
@@ -184,21 +207,120 @@ fn with_yaw_transform(ground: Vector3, yaw: f32, draw: impl FnOnce()) {
 }
 
 fn draw_part(d3: &mut impl RaylibDraw3D, p: BoxPart, color: Color) {
-    d3.draw_cube(
-        Vector3::new(p.center.0, p.center.1, p.center.2),
-        p.size.0,
-        p.size.1,
-        p.size.2,
-        color,
-    );
+    if p.pitch_deg.abs() > 1e-3 {
+        use sola_raylib::ffi;
+        unsafe {
+            ffi::rlPushMatrix();
+            ffi::rlTranslatef(p.center.0, p.center.1, p.center.2);
+            ffi::rlRotatef(p.pitch_deg, 1.0, 0.0, 0.0);
+        }
+        d3.draw_cube(Vector3::zero(), p.size.0, p.size.1, p.size.2, color);
+        unsafe {
+            ffi::rlPopMatrix();
+        }
+    } else {
+        d3.draw_cube(
+            Vector3::new(p.center.0, p.center.1, p.center.2),
+            p.size.0,
+            p.size.1,
+            p.size.2,
+            color,
+        );
+    }
 }
 
 fn draw_part_wires(d3: &mut impl RaylibDraw3D, p: BoxPart, pad: f32, color: Color) {
-    d3.draw_cube_wires(
-        Vector3::new(p.center.0, p.center.1, p.center.2),
-        p.size.0 + pad,
-        p.size.1 + pad,
-        p.size.2 + pad,
+    if p.pitch_deg.abs() > 1e-3 {
+        use sola_raylib::ffi;
+        unsafe {
+            ffi::rlPushMatrix();
+            ffi::rlTranslatef(p.center.0, p.center.1, p.center.2);
+            ffi::rlRotatef(p.pitch_deg, 1.0, 0.0, 0.0);
+        }
+        d3.draw_cube_wires(
+            Vector3::zero(),
+            p.size.0 + pad,
+            p.size.1 + pad,
+            p.size.2 + pad,
+            color,
+        );
+        unsafe {
+            ffi::rlPopMatrix();
+        }
+    } else {
+        d3.draw_cube_wires(
+            Vector3::new(p.center.0, p.center.1, p.center.2),
+            p.size.0 + pad,
+            p.size.1 + pad,
+            p.size.2 + pad,
+            color,
+        );
+    }
+}
+
+/// Draws 4 stabilizer outrigger legs extending from the hull corners as ground anchors deploy
+/// (and retracting back into the hull in reverse when detaching).
+fn draw_anchor_legs(
+    d3: &mut impl RaylibDraw3D,
+    ground: Vector3,
+    yaw: f32,
+    progress: f32,
+    locked: bool,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.01 {
+        return;
+    }
+    let leg_color = Color::new(72, 76, 86, 255);
+    let pad_color = Color::new(235, 160, 55, 255);
+    let reach = 0.42 + 0.24 * p;
+    let height = 0.06 + 0.14 * (1.0 - p);
+    with_yaw_transform(ground, yaw, || {
+        for &(sx, sz) in &[(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            d3.draw_cube(
+                Vector3::new(sx * reach, height, sz * reach),
+                0.16,
+                0.12,
+                0.16,
+                leg_color,
+            );
+            if locked {
+                d3.draw_cube(
+                    Vector3::new(sx * reach, 0.04, sz * reach),
+                    0.22,
+                    0.06,
+                    0.22,
+                    pad_color,
+                );
+            }
+        }
+    });
+}
+
+/// Draws a small world-space progress bar above a unit while it is anchoring or detaching.
+fn draw_anchor_bar(
+    d3: &mut impl RaylibDraw3D,
+    ground: Vector3,
+    kind: UnitKind,
+    progress: f32,
+    color: Color,
+) {
+    let y = model_height(kind) + 0.48;
+    let total_w = 0.9;
+    let filled_w = (total_w * progress.clamp(0.0, 1.0)).max(0.04);
+    d3.draw_cube(
+        Vector3::new(ground.x, y, ground.z),
+        total_w + 0.06,
+        0.10,
+        0.10,
+        Color::new(20, 24, 32, 220),
+    );
+    let fill_x = ground.x - (total_w - filled_w) * 0.5;
+    d3.draw_cube(
+        Vector3::new(fill_x, y + 0.01, ground.z),
+        filled_w,
+        0.08,
+        0.12,
         color,
     );
 }
@@ -221,6 +343,22 @@ pub fn draw_units(
         let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
         let ground = Vector3::new(at.x, 0.0, at.z);
         draw_unit_model(d3, kind, ground, yaw, color);
+        if let Some(anchor) = world.anchors.get(e) {
+            let progress = anchor.deploy_progress();
+            if progress > 0.0 {
+                let locked = anchor.phase == AnchorPhase::Anchored;
+                draw_anchor_legs(d3, ground, yaw, progress, locked);
+            }
+            match anchor.phase {
+                AnchorPhase::Anchoring { .. } => {
+                    draw_anchor_bar(d3, ground, kind, progress, Color::new(235, 160, 55, 255));
+                }
+                AnchorPhase::Detaching { .. } => {
+                    draw_anchor_bar(d3, ground, kind, progress, Color::new(95, 200, 210, 255));
+                }
+                AnchorPhase::Mobile | AnchorPhase::Anchored => {}
+            }
+        }
         if is_selected && hovered == owner.map(|o| (kind, o)) {
             draw_unit_outline(d3, kind, ground, yaw, Color::YELLOW);
         }
@@ -365,6 +503,87 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
     }
 }
 
+/// Draws weapon-range indicator circles on the ground around selected anchored units
+/// (e.g. Artillery) while Attack targeting mode is active.
+pub fn draw_attack_ranges(
+    d3: &mut impl RaylibDraw3D,
+    world: &World,
+    alpha: f32,
+    selection: &Selection,
+) {
+    const SEGMENTS: usize = 96;
+    let ring_color = Color::new(235, 78, 78, 225);
+    let min_x = world.map.min_x();
+    let max_x = world.map.max_x();
+    let min_z = world.map.min_z();
+    let max_z = world.map.max_z();
+
+    for (e, anchor) in world.anchors.iter() {
+        if anchor.phase != AnchorPhase::Anchored || !selection.contains(e) {
+            continue;
+        }
+        let Some(weapon) = world.weapons.get(e) else {
+            continue;
+        };
+        let at = render_position(world, e, alpha);
+        let r = weapon.def.range;
+
+        for i in 0..SEGMENTS {
+            let a0 = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+            let a1 = ((i + 1) as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+            let p0 = (at.x + a0.cos() * r, at.z + a0.sin() * r);
+            let p1 = (at.x + a1.cos() * r, at.z + a1.sin() * r);
+            if let Some(((x0, z0), (x1, z1))) = clip_segment_to_rect(p0, p1, min_x, max_x, min_z, max_z) {
+                d3.draw_line_3D(
+                    Vector3::new(x0, 0.06, z0),
+                    Vector3::new(x1, 0.06, z1),
+                    ring_color,
+                );
+            }
+        }
+    }
+}
+
+/// Liang-Barsky 2D segment clipping against an axis-aligned rectangle `[min_x, max_x] x [min_z, max_z]`.
+fn clip_segment_to_rect(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+) -> Option<((f32, f32), (f32, f32))> {
+    let dx = p1.0 - p0.0;
+    let dz = p1.1 - p0.1;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+
+    for (p, q) in [
+        (-dx, p0.0 - min_x),
+        (dx, max_x - p0.0),
+        (-dz, p0.1 - min_z),
+        (dz, max_z - p0.1),
+    ] {
+        if p.abs() < 1e-8 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                t0 = t0.max(r);
+            } else {
+                t1 = t1.min(r);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+
+    Some(((p0.0 + dx * t0, p0.1 + dz * t0), (p0.0 + dx * t1, p0.1 + dz * t1)))
+}
+
 /// Where to draw an entity this frame: a blend of its previous and current sim position.
 pub fn render_position(world: &World, e: Entity, alpha: f32) -> Position {
     let Some(pos) = world.positions.get(e) else {
@@ -460,5 +679,16 @@ mod tests {
             (mid.abs() - PI).abs() < 1e-5,
             "halfway across ±PI seam should be ±PI, got {mid}"
         );
+    }
+
+    #[test]
+    fn clip_segment_to_rect_clips_at_map_edges() {
+        // Segment crossing west edge x = -16.0
+        let clipped = clip_segment_to_rect((-20.0, 0.0), (-10.0, 0.0), -16.0, 16.0, -16.0, 16.0)
+            .expect("segment crossing border should remain visible inside map");
+        assert!((clipped.0 .0 - (-16.0)).abs() < 1e-5 && (clipped.1 .0 - (-10.0)).abs() < 1e-5);
+
+        // Segment completely outside map
+        assert!(clip_segment_to_rect((-25.0, 0.0), (-18.0, 5.0), -16.0, 16.0, -16.0, 16.0).is_none());
     }
 }

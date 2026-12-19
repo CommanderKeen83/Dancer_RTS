@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use super::components::{AttackTarget, MoveQueue, MoveTarget, Position};
+use super::components::{AnchorPhase, AttackTarget, MoveQueue, MoveTarget, Position};
 use super::defs::MAX_UNIT_RADIUS;
 use super::ecs::Entity;
 use super::formation::{
@@ -13,6 +13,8 @@ pub enum Command {
     Move { units: Vec<Entity>, target: Position, append: bool },
     AttackUnit { units: Vec<Entity>, target: Entity },
     AttackGround { units: Vec<Entity>, target: Position },
+    Anchor { units: Vec<Entity> },
+    Detach { units: Vec<Entity> },
     SetFormation { units: Vec<Entity>, kind: FormationKind },
     ClearFormation { units: Vec<Entity> },
     DebugDamage { units: Vec<Entity>, amount: i32 },
@@ -24,6 +26,8 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
             Command::Move { units, target, append } => order_move(w, &units, target, append),
             Command::AttackUnit { units, target } => order_attack_unit(w, &units, target),
             Command::AttackGround { units, target } => order_attack_ground(w, &units, target),
+            Command::Anchor { units } => order_anchor(w, &units),
+            Command::Detach { units } => order_detach(w, &units),
             Command::SetFormation { units, kind } => set_formation(w, &units, kind),
             Command::ClearFormation { units } => clear_formation(w, &units),
             Command::DebugDamage { units, amount } => apply_debug_damage(w, &units, amount),
@@ -34,7 +38,7 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
 fn collect_movers(w: &World, units: &[Entity]) -> Vec<Entity> {
     let mut movers = Vec::with_capacity(units.len());
     for &e in units {
-        if w.entities.is_alive(e) && w.speeds.get(e).is_some() && !movers.contains(&e) {
+        if w.entities.is_alive(e) && w.can_move(e) && !movers.contains(&e) {
             movers.push(e);
         }
     }
@@ -262,7 +266,7 @@ fn order_attack_unit(w: &mut World, units: &[Entity], target: Entity) {
     };
 
     for &e in units {
-        if !w.entities.is_alive(e) || w.weapons.get(e).is_none() {
+        if !w.entities.is_alive(e) || !w.can_fire(e) {
             continue;
         }
         if w.owners.get(e).map(|o| o.0) == Some(target_owner) {
@@ -279,7 +283,7 @@ fn order_attack_unit(w: &mut World, units: &[Entity], target: Entity) {
 fn order_attack_ground(w: &mut World, units: &[Entity], target: Position) {
     let dest = w.map.clamp(target, 0.0);
     for &e in units {
-        if !w.entities.is_alive(e) || w.weapons.get(e).is_none() {
+        if !w.entities.is_alive(e) || !w.can_fire(e) {
             continue;
         }
         w.detach_from_formation(e);
@@ -287,6 +291,67 @@ fn order_attack_ground(w: &mut World, units: &[Entity], target: Position) {
         w.move_targets.remove(e);
         w.paths.remove(e);
         w.attack_targets.insert(e, AttackTarget::Ground(dest));
+    }
+}
+
+fn order_anchor(w: &mut World, units: &[Entity]) {
+    for &e in units {
+        if !w.entities.is_alive(e) {
+            continue;
+        }
+        let next_phase = match w.anchors.get(e).map(|a| (a.phase, a.deploy_ticks)) {
+            Some((AnchorPhase::Mobile, total)) => {
+                Some(AnchorPhase::Anchoring { ticks_remaining: total, total_ticks: total })
+            }
+            Some((AnchorPhase::Detaching { ticks_remaining, total_ticks }, _)) => {
+                let remaining = total_ticks.saturating_sub(ticks_remaining);
+                if remaining == 0 {
+                    Some(AnchorPhase::Anchored)
+                } else {
+                    Some(AnchorPhase::Anchoring { ticks_remaining: remaining, total_ticks })
+                }
+            }
+            _ => None,
+        };
+        let Some(phase) = next_phase else {
+            continue;
+        };
+        w.detach_from_formation(e);
+        w.move_targets.remove(e);
+        w.move_queues.remove(e);
+        w.paths.remove(e);
+        if let Some(anchor) = w.anchors.get_mut(e) {
+            anchor.phase = phase;
+        }
+    }
+}
+
+fn order_detach(w: &mut World, units: &[Entity]) {
+    for &e in units {
+        if !w.entities.is_alive(e) {
+            continue;
+        }
+        let next_phase = match w.anchors.get(e).map(|a| (a.phase, a.deploy_ticks)) {
+            Some((AnchorPhase::Anchored, total)) => {
+                Some(AnchorPhase::Detaching { ticks_remaining: total, total_ticks: total })
+            }
+            Some((AnchorPhase::Anchoring { ticks_remaining, total_ticks }, _)) => {
+                let elapsed = total_ticks.saturating_sub(ticks_remaining);
+                if elapsed == 0 {
+                    Some(AnchorPhase::Mobile)
+                } else {
+                    Some(AnchorPhase::Detaching { ticks_remaining: elapsed, total_ticks })
+                }
+            }
+            _ => None,
+        };
+        let Some(phase) = next_phase else {
+            continue;
+        };
+        if let Some(anchor) = w.anchors.get_mut(e) {
+            anchor.phase = phase;
+        }
+        w.attack_targets.remove(e);
     }
 }
 
@@ -327,11 +392,6 @@ fn order_move_normal(w: &mut World, movers: &[Entity], target: Position, append:
 
 fn apply_debug_damage(w: &mut World, units: &[Entity], amount: i32) {
     for &e in units {
-        if !w.entities.is_alive(e) {
-            continue;
-        }
-        if let Some(health) = w.healths.get_mut(e) {
-            health.current -= amount;
-        }
+        w.apply_damage(e, amount);
     }
 }

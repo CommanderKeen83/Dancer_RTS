@@ -42,6 +42,13 @@ fn style(kind: ProjectileKind) -> ShellStyle {
             trail_length: 3.0,
             trail_width: 0.21,
         },
+        ProjectileKind::ArtilleryShell => ShellStyle {
+            core: (0.26, 0.26, 0.34),    // heavy artillery shell
+            trail_hot: (245, 36, 36),    // intense red high-arc trail
+            trail_tail: (165, 16, 16),
+            trail_length: 3.6,
+            trail_width: 0.23,
+        },
     }
 }
 

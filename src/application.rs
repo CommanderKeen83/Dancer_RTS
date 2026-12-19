@@ -85,6 +85,22 @@ impl Application {
             UiAction::Patrol => {
                 // Patrol targeting mode will be wired up separately.
             }
+            UiAction::Anchor => {
+                let units = self.selection.sorted();
+                if !units.is_empty() {
+                    self.sim.push_command(Command::Anchor { units });
+                    self.pending_order = None;
+                    self.order_queued_any = false;
+                }
+            }
+            UiAction::Detach => {
+                let units = self.selection.sorted();
+                if !units.is_empty() {
+                    self.sim.push_command(Command::Detach { units });
+                    self.pending_order = None;
+                    self.order_queued_any = false;
+                }
+            }
             UiAction::ToggleFormation(kind) => {
                 let units = self.selection.sorted();
                 if units.len() > 1 {
@@ -202,6 +218,10 @@ impl Application {
             action_attack_down: self.rl.is_key_down(KeyboardKey::KEY_A),
             action_patrol_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_P),
             action_patrol_down: self.rl.is_key_down(KeyboardKey::KEY_P),
+            action_anchor_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_E),
+            action_anchor_down: self.rl.is_key_down(KeyboardKey::KEY_E),
+            action_detach_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_R),
+            action_detach_down: self.rl.is_key_down(KeyboardKey::KEY_R),
         }
     }
 

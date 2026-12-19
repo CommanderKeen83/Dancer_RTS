@@ -1,8 +1,10 @@
 use sola_raylib::prelude::*;
 
+use crate::config::TICK_DURATION;
 use crate::input::FrameInput;
 use crate::render::units::owner_color_by_id;
 use crate::sim::{
+    components::AnchorPhase,
     defs::UnitKind,
     ecs::Entity,
     formation::{selection_formation, FormationKind},
@@ -55,6 +57,8 @@ pub enum UiAction {
     Move,
     Attack,
     Patrol,
+    Anchor,
+    Detach,
     ToggleFormation(FormationKind),
 }
 
@@ -74,7 +78,7 @@ struct ActionSlot {
 }
 
 /// 3 columns x 2 rows command card (row-major): top row holds Move, Attack, Patrol;
-/// bottom row displays Formations when more than one unit is selected.
+/// bottom row displays Anchor/Detach for Artillery or Formations when >1 non-artillery unit is selected.
 const BASE_ACTION_SLOTS: [Option<ActionSlot>; 6] = [
     Some(ActionSlot {
         action: UiAction::Move,
@@ -99,6 +103,21 @@ const BASE_ACTION_SLOTS: [Option<ActionSlot>; 6] = [
     None,
 ];
 
+const ANCHOR_SLOTS: [ActionSlot; 2] = [
+    ActionSlot {
+        action: UiAction::Anchor,
+        label: "ANC",
+        hotkey: "E",
+        accent: Color::new(235, 160, 55, 255),
+    },
+    ActionSlot {
+        action: UiAction::Detach,
+        label: "DET",
+        hotkey: "R",
+        accent: Color::new(95, 200, 210, 255),
+    },
+];
+
 const FORMATION_SLOTS: [ActionSlot; 3] = [
     ActionSlot {
         action: UiAction::ToggleFormation(FormationKind::Line),
@@ -120,9 +139,24 @@ const FORMATION_SLOTS: [ActionSlot; 3] = [
     },
 ];
 
-fn action_slots(show_formations: bool) -> [Option<ActionSlot>; 6] {
+fn action_slots(
+    show_formations: bool,
+    show_anchor: bool,
+    can_move: bool,
+    can_attack: bool,
+) -> [Option<ActionSlot>; 6] {
     let mut slots = BASE_ACTION_SLOTS;
-    if show_formations {
+    if !can_move {
+        slots[0] = None;
+        slots[2] = None;
+    }
+    if !can_attack {
+        slots[1] = None;
+    }
+    if show_anchor {
+        slots[3] = Some(ANCHOR_SLOTS[0]);
+        slots[4] = Some(ANCHOR_SLOTS[1]);
+    } else if show_formations {
         slots[3] = Some(FORMATION_SLOTS[0]);
         slots[4] = Some(FORMATION_SLOTS[1]);
         slots[5] = Some(FORMATION_SLOTS[2]);
@@ -283,6 +317,19 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
         rows.push(("Damage", wpn.def.damage.to_string()));
         rows.push(("Reload", format!("{:.0}s", wpn.def.cooldown)));
     }
+    if let Some(anchor) = world.anchors.get(e) {
+        let mode = match anchor.phase {
+            AnchorPhase::Mobile => "Mobile".to_string(),
+            AnchorPhase::Anchoring { ticks_remaining, .. } => {
+                format!("Anchor {:.1}s", ticks_remaining as f32 * TICK_DURATION)
+            }
+            AnchorPhase::Anchored => "Anchored".to_string(),
+            AnchorPhase::Detaching { ticks_remaining, .. } => {
+                format!("Detach {:.1}s", ticks_remaining as f32 * TICK_DURATION)
+            }
+        };
+        rows.push(("Mode", mode));
+    }
     rows
 }
 
@@ -404,6 +451,12 @@ pub fn contains(r: Rectangle, p: Vector2) -> bool {
     p.x >= r.x && p.x < r.x + r.width && p.y >= r.y && p.y < r.y + r.height
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AnchorActive {
+    Anchored, // anchored or anchoring (highlights ANC slot)
+    Mobile,   // detached / mobile (highlights DET slot)
+}
+
 pub struct Ui {
     slide: f32,                 // 0..1 linear progress
     hide_timer: f32,
@@ -411,6 +464,10 @@ pub struct Ui {
     stats: StatsView,           // last non-empty stats snapshot, kept while sliding out
     show_formations: bool,      // true when >1 unit is selected (cached while sliding out)
     active_formation: Option<FormationKind>, // active formation shared by selected units
+    show_anchor: bool,          // true when all selected units have Anchor capability (Artillery)
+    anchor_active: Option<AnchorActive>,
+    can_move: bool,             // false when all selected units are anchored/anchoring
+    can_attack: bool,           // false when all selected units are unanchored Artillery
     has_selection: bool,        // true when 1+ units are currently selected
     interactive: bool,          // false while sliding out so stale cached groups aren't clickable
     pending_order: Option<PendingOrder>,
@@ -429,6 +486,10 @@ impl Ui {
             stats: StatsView::empty(),
             show_formations: false,
             active_formation: None,
+            show_anchor: false,
+            anchor_active: None,
+            can_move: true,
+            can_attack: true,
             has_selection: false,
             interactive: false,
             pending_order: None,
@@ -476,7 +537,35 @@ impl Ui {
             let groups = group_selection(selected, world);
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
             self.stats = build_stats(selected, world, &groups, hovered);
-            self.show_formations = selected.len() > 1;
+            self.can_move = selected
+                .iter()
+                .any(|&e| world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Mobile));
+            self.can_attack = selected
+                .iter()
+                .any(|&e| world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored));
+            self.show_anchor = selected.iter().all(|&e| world.anchors.get(e).is_some());
+            self.anchor_active = if self.show_anchor {
+                let all_detached = selected.iter().all(|&e| {
+                    world.anchors.get(e).is_some_and(|a| {
+                        matches!(a.phase, AnchorPhase::Mobile | AnchorPhase::Detaching { .. })
+                    })
+                });
+                let all_anchored = selected.iter().all(|&e| {
+                    world.anchors.get(e).is_some_and(|a| {
+                        matches!(a.phase, AnchorPhase::Anchored | AnchorPhase::Anchoring { .. })
+                    })
+                });
+                if all_detached {
+                    Some(AnchorActive::Mobile)
+                } else if all_anchored {
+                    Some(AnchorActive::Anchored)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.show_formations = selected.len() > 1 && !self.show_anchor;
             self.active_formation = selection_formation(selected, world);
             if !groups.is_empty() {
                 self.groups = groups;
@@ -497,6 +586,10 @@ impl Ui {
 
     pub fn is_visible(&self) -> bool {
         self.slide > 0.0
+    }
+
+    pub fn pending_order(&self) -> Option<PendingOrder> {
+        self.pending_order
     }
 
     /// The `(kind, owner)` of the portrait tile currently under the cursor, if interactive.
@@ -539,8 +632,8 @@ impl Ui {
     }
 
     /// Call once per frame, first. Returns a UI action if a widget was clicked or an action
-    /// hotkey (M / A / P) was pressed while units are selected, and swallows mouse presses
-    /// that land on the panel. Releases pass through (see rule 2).
+    /// hotkey (M / A / P, plus E / R for Artillery) was pressed while units are selected,
+    /// and swallows mouse presses that land on the panel. Releases pass through (see rule 2).
     pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
         let win = input.window_size;
         self.shift_queuing = input.shift_down;
@@ -550,20 +643,28 @@ impl Ui {
 
         let mut action = None;
         if self.has_selection {
-            if input.action_move_down {
+            if self.can_move && input.action_move_down {
                 self.pressed_action = Some(0);
-            } else if input.action_attack_down {
+            } else if self.can_attack && input.action_attack_down {
                 self.pressed_action = Some(1);
-            } else if input.action_patrol_down {
+            } else if self.can_move && input.action_patrol_down {
                 self.pressed_action = Some(2);
+            } else if self.show_anchor && input.action_anchor_down {
+                self.pressed_action = Some(3);
+            } else if self.show_anchor && input.action_detach_down {
+                self.pressed_action = Some(4);
             }
 
-            if input.action_move_pressed {
+            if self.can_move && input.action_move_pressed {
                 action = Some(UiAction::Move);
-            } else if input.action_attack_pressed {
+            } else if self.can_attack && input.action_attack_pressed {
                 action = Some(UiAction::Attack);
-            } else if input.action_patrol_pressed {
+            } else if self.can_move && input.action_patrol_pressed {
                 action = Some(UiAction::Patrol);
+            } else if self.show_anchor && input.action_anchor_pressed {
+                action = Some(UiAction::Anchor);
+            } else if self.show_anchor && input.action_detach_pressed {
+                action = Some(UiAction::Detach);
             }
         }
 
@@ -588,7 +689,7 @@ impl Ui {
             // 2. Action buttons (3x2 command card)
             let l = self.layout(win);
             let buttons = action_button_rects(l.actions, l.scale);
-            let slots = action_slots(self.show_formations);
+            let slots = action_slots(self.show_formations, self.show_anchor, self.can_move, self.can_attack);
             if let Some(i) = tile_hit(&buttons, input.mouse_pos) {
                 if let Some(slot) = slots[i] {
                     self.hover_action = Some(i);
@@ -648,6 +749,10 @@ impl Ui {
             self.pressed_action,
             self.show_formations,
             self.active_formation,
+            self.show_anchor,
+            self.anchor_active,
+            self.can_move,
+            self.can_attack,
         );
     }
 
@@ -807,9 +912,13 @@ fn draw_actions(
     pressed: Option<usize>,
     show_formations: bool,
     active_formation: Option<FormationKind>,
+    show_anchor: bool,
+    anchor_active: Option<AnchorActive>,
+    can_move: bool,
+    can_attack: bool,
 ) {
     let buttons = action_button_rects(zone, scale);
-    let slots = action_slots(show_formations);
+    let slots = action_slots(show_formations, show_anchor, can_move, can_attack);
     let label_fs = 4 * scale;
     let key_fs = 4 * scale;
     let pad = 2 * scale;
@@ -825,10 +934,12 @@ fn draw_actions(
 
         let is_pressed = pressed == Some(i);
         let is_hovered = hover == Some(i);
-        let is_active = matches!(
-            slot.action,
-            UiAction::ToggleFormation(k) if active_formation == Some(k)
-        );
+        let is_active = match slot.action {
+            UiAction::ToggleFormation(k) => active_formation == Some(k),
+            UiAction::Anchor => anchor_active == Some(AnchorActive::Anchored),
+            UiAction::Detach => anchor_active == Some(AnchorActive::Mobile),
+            _ => false,
+        };
         let bg = if is_pressed {
             if is_active { Color::new(48, 42, 22, 255) } else { Color::new(22, 28, 38, 255) }
         } else if is_active && is_hovered {
@@ -913,6 +1024,20 @@ fn draw_action_icon(
             d.draw_line(cx + r, cy - dy, cx + r / 2, cy - dy - 2 * scale, color);
             d.draw_rectangle(cx - r, cy + dy, r * 2, t, color);
             d.draw_line(cx - r, cy + dy, cx - r / 2, cy + dy + 2 * scale, color);
+        }
+        UiAction::Anchor => {
+            // Downward anchor: vertical shaft, crossbar, and planted bottom flukes
+            d.draw_rectangle(cx - t / 2, cy - r, t, r * 2, color);
+            d.draw_rectangle(cx - r / 2, cy - r / 2, r, t, color);
+            d.draw_line(cx, cy + r, cx - r, cy + r / 3, color);
+            d.draw_line(cx, cy + r, cx + r, cy + r / 3, color);
+        }
+        UiAction::Detach => {
+            // Upward release arrow lifting off a ground bar
+            d.draw_rectangle(cx - r, cy + r - t, r * 2, t, color);
+            d.draw_rectangle(cx - t / 2, cy - r, t, (r * 3) / 2, color);
+            d.draw_line(cx, cy - r, cx - r / 2, cy - r / 3, color);
+            d.draw_line(cx, cy - r, cx + r / 2, cy - r / 3, color);
         }
         UiAction::ToggleFormation(kind) => {
             let dot = (2 * scale).max(2);
@@ -1591,5 +1716,103 @@ mod tests {
         sim.tick();
         ui.update(1.0 / 60.0, &[a, b], &sim.world, false, None);
         assert_eq!(ui.active_formation, None);
+    }
+
+    #[test]
+    fn artillery_shows_anchor_and_detach_action_slots_and_hotkeys() {
+        use crate::sim::{commands::Command, Sim};
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut sim = Sim::new();
+        let art = sim.world.spawn_unit(UnitKind::Artillery, Position { x: -12.5, z: -7.5 }, 0);
+        let tank = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -8.5, z: -7.5 }, 0);
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[art], &sim.world, false, None);
+        }
+        assert!(ui.show_anchor);
+        assert_eq!(ui.anchor_active, Some(AnchorActive::Mobile));
+        assert!(ui.stats.rows.contains(&("Mode", "Mobile".to_string())));
+
+        let l = ui.layout(win);
+        let btns = action_button_rects(l.actions, l.scale);
+        let center = |r: Rectangle| Vector2::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+        let make_click = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+
+        // Detached (Mobile): Movement Mode -> Move/Patrol available, Attack unavailable
+        assert!(ui.can_move && !ui.can_attack);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[0]))), Some(UiAction::Move));
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[1]))), None);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[2]))), Some(UiAction::Patrol));
+        // Slot 3 = Anchor, Slot 4 = Detach, Slot 5 = Empty
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[3]))), Some(UiAction::Anchor));
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[4]))), Some(UiAction::Detach));
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[5]))), None);
+
+        // Hotkeys while detached: M works, A is ignored, E/R work
+        let mut m_press = FrameInput { window_size: win, action_move_pressed: true, ..FrameInput::default() };
+        let mut a_press = FrameInput { window_size: win, action_attack_pressed: true, ..FrameInput::default() };
+        let mut e_press = FrameInput { window_size: win, action_anchor_pressed: true, ..FrameInput::default() };
+        let mut r_press = FrameInput { window_size: win, action_detach_pressed: true, ..FrameInput::default() };
+        assert_eq!(ui.handle_input(&mut m_press), Some(UiAction::Move));
+        assert_eq!(ui.handle_input(&mut a_press), None);
+        assert_eq!(ui.handle_input(&mut e_press), Some(UiAction::Anchor));
+        assert_eq!(ui.handle_input(&mut r_press), Some(UiAction::Detach));
+
+        // Anchoring (during 5s deploy): neither Move nor Attack is available; Detach still cancels
+        sim.push_command(Command::Anchor { units: vec![art] });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[art], &sim.world, false, None);
+        assert_eq!(ui.anchor_active, Some(AnchorActive::Anchored));
+        assert!(!ui.can_move && !ui.can_attack);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[0]))), None);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[1]))), None);
+        assert_eq!(ui.handle_input(&mut m_press), None);
+        assert_eq!(ui.handle_input(&mut a_press), None);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[4]))), Some(UiAction::Detach));
+
+        // Complete 5s anchor deploy -> Attacking Mode: Attack available, Move/Patrol unavailable
+        for _ in 0..99 {
+            sim.tick();
+        }
+        ui.update(1.0 / 60.0, &[art], &sim.world, false, None);
+        assert!(!ui.can_move && ui.can_attack);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[0]))), None);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[1]))), Some(UiAction::Attack));
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[2]))), None);
+        assert_eq!(ui.handle_input(&mut m_press), None);
+        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::Attack));
+
+        // Detaching (during 5s retract): neither Move nor Attack is available; DET is highlighted, ANC still works
+        sim.push_command(Command::Detach { units: vec![art] });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[art], &sim.world, false, None);
+        assert_eq!(ui.anchor_active, Some(AnchorActive::Mobile));
+        assert!(!ui.can_move && !ui.can_attack);
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Mode" && v.starts_with("Detach ")));
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[0]))), None);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[1]))), None);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[3]))), Some(UiAction::Anchor));
+
+        // Complete 5s detach -> back to Movement Mode
+        for _ in 0..99 {
+            sim.tick();
+        }
+        ui.update(1.0 / 60.0, &[art], &sim.world, false, None);
+        assert!(ui.can_move && !ui.can_attack);
+        assert!(ui.stats.rows.contains(&("Mode", "Mobile".to_string())));
+
+        // Selecting a HeavyTank restores both Move & Attack and hides Anchor/Detach slots
+        ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        assert!(!ui.show_anchor && ui.can_move && ui.can_attack);
+        assert_eq!(ui.handle_input(&mut e_press), None);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[3]))), None);
     }
 }

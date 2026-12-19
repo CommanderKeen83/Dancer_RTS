@@ -1,5 +1,5 @@
 use crate::config::TICK_DURATION;
-use crate::sim::components::{AttackTarget, Facing, MoveTarget, Position};
+use crate::sim::components::{AnchorPhase, AttackTarget, Facing, MoveTarget, Position};
 use crate::sim::defs::{UnitKind, MAX_UNIT_RADIUS};
 use crate::sim::ecs::Entity;
 use crate::sim::map::{terrain::TerrainKind, Map};
@@ -53,9 +53,41 @@ pub fn weapon_line_of_sight(map: &Map, from: Position, to: Position) -> bool {
     true
 }
 
-/// Ticks weapon cooldowns, acquires targets (explicit Attack orders + idle auto-fire),
-/// rotates tanks to aim, chases out-of-range Attack targets, and launches projectiles.
+fn has_fire_los(map: &Map, from: Position, to: Position, indirect_fire: bool) -> bool {
+    indirect_fire || weapon_line_of_sight(map, from, to)
+}
+
+/// Advances ground-anchor deployment timers, ticks weapon cooldowns, acquires targets
+/// (explicit Attack orders + idle auto-fire), rotates to aim, chases out-of-range targets,
+/// and launches projectiles.
 pub fn update_combat(w: &mut World) {
+    // 0. Advance ground-anchor deployment and retraction timers (e.g. Artillery 5s anchor/detach)
+    for (_, anchor) in w.anchors.iter_mut() {
+        match anchor.phase {
+            AnchorPhase::Anchoring { ticks_remaining, total_ticks } => {
+                if ticks_remaining <= 1 {
+                    anchor.phase = AnchorPhase::Anchored;
+                } else {
+                    anchor.phase = AnchorPhase::Anchoring {
+                        ticks_remaining: ticks_remaining - 1,
+                        total_ticks,
+                    };
+                }
+            }
+            AnchorPhase::Detaching { ticks_remaining, total_ticks } => {
+                if ticks_remaining <= 1 {
+                    anchor.phase = AnchorPhase::Mobile;
+                } else {
+                    anchor.phase = AnchorPhase::Detaching {
+                        ticks_remaining: ticks_remaining - 1,
+                        total_ticks,
+                    };
+                }
+            }
+            AnchorPhase::Mobile | AnchorPhase::Anchored => {}
+        }
+    }
+
     let armed: Vec<Entity> = w.weapons.iter().map(|(e, _)| e).collect();
 
     for e in armed {
@@ -69,19 +101,27 @@ pub fn update_combat(w: &mut World) {
             continue;
         };
 
-        // 1. Tick down reload cooldown and clear previous tick's engaged flag
-        let (weapon_def, ready) = {
+        // 1. Tick down reload cooldown and retaliatory auto-fire timer; clear previous tick's engaged flag
+        let (weapon_def, cooldown_ready, retaliating) = {
             let Some(wpn) = w.weapons.get_mut(e) else {
                 continue;
             };
             if wpn.cooldown_ticks > 0 {
                 wpn.cooldown_ticks -= 1;
             }
+            let was_retaliating = wpn.retaliate_ticks > 0;
+            if wpn.retaliate_ticks > 0 {
+                wpn.retaliate_ticks -= 1;
+            }
             wpn.engaged = false;
-            (wpn.def, wpn.cooldown_ticks == 0)
+            (wpn.def, wpn.cooldown_ticks == 0, was_retaliating)
         };
 
-        // 2. Resolve explicit AttackTarget (if any) or fall back to auto-fire
+        let can_fire = w.can_fire(e);
+        let can_move = w.can_move(e);
+        let ready = cooldown_ready && can_fire;
+
+        // 2. Resolve explicit AttackTarget (if any) or fall back to retaliatory auto-fire when under attack
         let order = w.attack_targets.get(e).copied();
         match order {
             Some(AttackTarget::Unit(target)) => {
@@ -89,8 +129,9 @@ pub fn update_combat(w: &mut World) {
                     w.attack_targets.remove(e);
                     w.move_targets.remove(e);
                     w.paths.remove(e);
-                    // Fall through to idle auto-acquire this tick
-                    try_idle_engage(w, e, pos, owner, weapon_def, ready);
+                    if can_fire && retaliating {
+                        try_idle_engage(w, e, pos, owner, weapon_def, ready);
+                    }
                     continue;
                 }
                 let tpos = *w.positions.get(target).unwrap();
@@ -100,12 +141,14 @@ pub fn update_combat(w: &mut World) {
                 } else {
                     weapon_def.range
                 };
-                if d <= stop_range && weapon_line_of_sight(&w.map, pos, tpos) {
+                if d <= stop_range && has_fire_los(&w.map, pos, tpos, weapon_def.indirect_fire) {
                     w.move_targets.remove(e);
                     w.paths.remove(e);
-                    let aim_y = w.kinds.get(target).copied().map_or(0.35, target_aim_height);
-                    aim_and_fire(w, e, pos, owner, tpos, aim_y, weapon_def, ready);
-                } else {
+                    if can_fire {
+                        let aim_y = w.kinds.get(target).copied().map_or(0.35, target_aim_height);
+                        aim_and_fire(w, e, pos, owner, tpos, aim_y, weapon_def, ready);
+                    }
+                } else if can_move {
                     chase_position(w, e, tpos);
                 }
             }
@@ -116,23 +159,33 @@ pub fn update_combat(w: &mut World) {
                 } else {
                     weapon_def.range
                 };
-                if d <= stop_range && weapon_line_of_sight(&w.map, pos, gpos) {
+                if d <= stop_range && has_fire_los(&w.map, pos, gpos, weapon_def.indirect_fire) {
                     w.move_targets.remove(e);
                     w.paths.remove(e);
-                    aim_and_fire(w, e, pos, owner, gpos, 0.0, weapon_def, ready);
-                } else {
+                    if can_fire {
+                        aim_and_fire(w, e, pos, owner, gpos, 0.0, weapon_def, ready);
+                    }
+                } else if can_move {
                     chase_position(w, e, gpos);
                 }
             }
             None => {
+                if !can_fire || !retaliating {
+                    continue;
+                }
                 if !w.is_unit_moving(e) {
                     try_idle_engage(w, e, pos, owner, weapon_def, ready);
                 } else if ready {
-                    // Moving on an explicit Move order: take opportunistic shots only if already aimed
+                    // Moving on an explicit Move order while under fire: take opportunistic shots only if already aimed
                     let facing_arc = w.facings.get(e).copied().map(|f| (f, MOVE_FIRE_ARC));
-                    if let Some((enemy, tpos)) =
-                        find_nearest_enemy(w, pos, owner, weapon_def.range, facing_arc)
-                    {
+                    if let Some((enemy, tpos)) = find_nearest_enemy(
+                        w,
+                        pos,
+                        owner,
+                        weapon_def.range,
+                        weapon_def.indirect_fire,
+                        facing_arc,
+                    ) {
                         let aim_y = w.kinds.get(enemy).copied().map_or(0.35, target_aim_height);
                         fire_projectile(w, e, pos, owner, tpos, aim_y, weapon_def);
                     }
@@ -150,7 +203,9 @@ fn try_idle_engage(
     weapon_def: crate::sim::defs::WeaponDef,
     ready: bool,
 ) {
-    if let Some((enemy, tpos)) = find_nearest_enemy(w, pos, owner, weapon_def.range, None) {
+    if let Some((enemy, tpos)) =
+        find_nearest_enemy(w, pos, owner, weapon_def.range, weapon_def.indirect_fire, None)
+    {
         let aim_y = w.kinds.get(enemy).copied().map_or(0.35, target_aim_height);
         aim_and_fire(w, e, pos, owner, tpos, aim_y, weapon_def, ready);
     }
@@ -388,9 +443,7 @@ fn apply_splash_damage(
     }
 
     for (e, dmg) in hits {
-        if let Some(health) = w.healths.get_mut(e) {
-            health.current -= dmg;
-        }
+        w.apply_damage(e, dmg);
     }
 }
 
@@ -406,6 +459,7 @@ fn find_nearest_enemy(
     from: Position,
     shooter_owner: u8,
     range: f32,
+    indirect_fire: bool,
     facing_constraint: Option<(Facing, f32)>,
 ) -> Option<(Entity, Position)> {
     let range_sq = range * range;
@@ -429,7 +483,7 @@ fn find_nearest_enemy(
                 }
             }
         }
-        if !weapon_line_of_sight(&w.map, from, epos) {
+        if !has_fire_los(&w.map, from, epos, indirect_fire) {
             continue;
         }
 
@@ -453,6 +507,7 @@ fn target_aim_height(kind: UnitKind) -> f32 {
         UnitKind::Scout => 0.30,
         UnitKind::Soldier => 0.40,
         UnitKind::LightTank => 0.28,
+        UnitKind::Artillery => 0.42,
         UnitKind::MediumTank => 0.36,
         UnitKind::HeavyTank => 0.48,
     }
@@ -463,6 +518,7 @@ fn unit_hit_height(kind: UnitKind) -> f32 {
         UnitKind::Scout => 0.60,
         UnitKind::Soldier => 0.80,
         UnitKind::LightTank => 0.55,
+        UnitKind::Artillery => 0.95,
         UnitKind::MediumTank => 0.70,
         UnitKind::HeavyTank => 0.95,
     }
@@ -506,7 +562,8 @@ mod tests {
             sim.world.healths.get_mut(dummy).unwrap().current = 10_000;
             sim.world.healths.get_mut(dummy).unwrap().max = 10_000;
 
-            // Tick 1: tank should fire immediately
+            // Tick 1: with explicit Attack command, tank should fire immediately
+            sim.push_command(Command::AttackUnit { units: vec![tank], target: dummy });
             sim.tick();
             assert_eq!(sim.world.projectiles.len(), 1, "{kind:?} should fire on tick 1");
             assert_eq!(sim.world.projectiles[0].kind, expected_proj);
@@ -697,6 +754,295 @@ mod tests {
             dist(pos, start) < 1e-4,
             "in-range tank should not move when attacking ground (moved {})",
             dist(pos, start)
+        );
+    }
+
+    #[test]
+    fn artillery_requires_5s_anchor_fires_over_ridge_and_detaches_to_move() {
+        let mut sim = empty_sim();
+        // Artillery west of the rock ridge; enemy east of the rock ridge (14 units away, within 20.0 range!)
+        let start = Position { x: -8.5, z: -8.5 };
+        let enemy_pos = Position { x: 5.5, z: -8.5 };
+        let art = sim.world.spawn_unit(UnitKind::Artillery, start, 0);
+        let enemy = sim.world.spawn_unit(UnitKind::Soldier, enemy_pos, 1);
+
+        // 1. Mobile artillery cannot fire even with an enemy in range
+        for _ in 0..20 {
+            sim.tick();
+        }
+        assert!(sim.world.projectiles.is_empty(), "unanchored artillery must not fire");
+        assert_eq!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Mobile);
+
+        // 2. Anchor takes exactly 5.0s (100 ticks at 20 Hz); cannot move or fire during anchoring
+        sim.push_command(Command::Anchor { units: vec![art] });
+        sim.push_command(Command::Move {
+            units: vec![art],
+            target: Position { x: -12.5, z: -8.5 },
+            append: false,
+        });
+        for tick in 1..100 {
+            sim.tick();
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "artillery fired early on anchoring tick {tick} before 5.0s"
+            );
+            assert!(
+                dist(*sim.world.positions.get(art).unwrap(), start) < 1e-4,
+                "artillery must not move while anchoring"
+            );
+        }
+
+        // 3. On tick 100 (exactly 5.0s), anchoring completes; holds fire until commanded, then fires an ArtilleryShell!
+        sim.tick();
+        assert_eq!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Anchored);
+        assert!(sim.world.projectiles.is_empty(), "anchored artillery should hold fire until commanded");
+
+        sim.push_command(Command::AttackUnit { units: vec![art], target: enemy });
+        sim.tick();
+        assert_eq!(sim.world.projectiles.len(), 1, "anchored artillery should fire over ridge on Attack command");
+        assert_eq!(sim.world.projectiles[0].kind, ProjectileKind::ArtilleryShell);
+
+        // Cannot move while anchored
+        sim.push_command(Command::Move {
+            units: vec![art],
+            target: Position { x: -12.5, z: -8.5 },
+            append: false,
+        });
+        for _ in 0..60 {
+            sim.tick();
+        }
+        assert!(
+            dist(*sim.world.positions.get(art).unwrap(), start) < 1e-4,
+            "anchored artillery must ignore Move commands"
+        );
+        assert!(
+            !sim.world.entities.is_alive(enemy),
+            "high-arc artillery shell should clear the rock ridge and destroy the enemy"
+        );
+
+        // 4. Detach takes the same 5.0s (100 ticks at 20 Hz) reversing deploy_progress from 1.0 -> 0.0;
+        //    cannot move or fire while detaching
+        let enemy2 = sim.world.spawn_unit(UnitKind::Soldier, enemy_pos, 1);
+        sim.push_command(Command::Detach { units: vec![art] });
+        sim.push_command(Command::Move {
+            units: vec![art],
+            target: Position { x: -11.5, z: -8.5 },
+            append: false,
+        });
+        let mut prev_progress = 1.0_f32;
+        for tick in 1..100 {
+            sim.tick();
+            let anchor = sim.world.anchors.get(art).unwrap();
+            let progress = anchor.deploy_progress();
+            assert!(
+                matches!(anchor.phase, AnchorPhase::Detaching { .. }),
+                "artillery finished detaching early on tick {tick}"
+            );
+            assert!(
+                progress < prev_progress && progress > 0.0,
+                "detach progress should decrease smoothly on tick {tick}: prev={prev_progress}, now={progress}"
+            );
+            prev_progress = progress;
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "artillery must not fire while detaching on tick {tick}"
+            );
+            assert!(
+                dist(*sim.world.positions.get(art).unwrap(), start) < 1e-4,
+                "artillery must not move while detaching on tick {tick}"
+            );
+        }
+
+        // On tick 100 (exactly 5.0s), detach finishes and mobility is restored
+        sim.tick();
+        assert_eq!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Mobile);
+        assert_eq!(sim.world.anchors.get(art).unwrap().deploy_progress(), 0.0);
+        assert!(sim.world.entities.is_alive(enemy2), "detaching/mobile artillery must not shoot enemy2");
+
+        sim.push_command(Command::Move {
+            units: vec![art],
+            target: Position { x: -11.5, z: -8.5 },
+            append: false,
+        });
+        for _ in 0..100 {
+            sim.tick();
+        }
+        let moved_pos = *sim.world.positions.get(art).unwrap();
+        assert!(
+            dist(moved_pos, Position { x: -11.5, z: -8.5 }) < 0.05,
+            "detached artillery should be able to move again"
+        );
+    }
+
+    #[test]
+    fn artillery_reverses_mid_anchor_and_mid_detach_seamlessly() {
+        let mut sim = empty_sim();
+        let art = sim.world.spawn_unit(UnitKind::Artillery, Position { x: -8.5, z: -8.5 }, 0);
+
+        // Anchor for 40 ticks (progress = 0.40), then Detach: should keep progress 0.40 and finish in 40 ticks
+        sim.push_command(Command::Anchor { units: vec![art] });
+        for _ in 0..40 {
+            sim.tick();
+        }
+        let mid_progress = sim.world.anchors.get(art).unwrap().deploy_progress();
+        assert!((mid_progress - 0.40).abs() < 1e-5);
+
+        sim.push_command(Command::Detach { units: vec![art] });
+        sim.tick(); // 1 tick into retracting -> 39 ticks left
+        let after_one = sim.world.anchors.get(art).unwrap();
+        assert_eq!(
+            after_one.phase,
+            AnchorPhase::Detaching { ticks_remaining: 39, total_ticks: 100 }
+        );
+        assert!((after_one.deploy_progress() - 0.39).abs() < 1e-5);
+
+        for _ in 0..38 {
+            sim.tick();
+        }
+        assert!(matches!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Detaching { .. }));
+        sim.tick();
+        assert_eq!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Mobile);
+
+        // Fully anchor (100 ticks), then Detach for 30 ticks (progress = 0.70), then re-Anchor:
+        // should reverse seamlessly from 0.70 and complete in 30 ticks
+        sim.push_command(Command::Anchor { units: vec![art] });
+        for _ in 0..100 {
+            sim.tick();
+        }
+        assert_eq!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Anchored);
+
+        sim.push_command(Command::Detach { units: vec![art] });
+        for _ in 0..30 {
+            sim.tick();
+        }
+        assert!((sim.world.anchors.get(art).unwrap().deploy_progress() - 0.70).abs() < 1e-5);
+
+        sim.push_command(Command::Anchor { units: vec![art] });
+        for _ in 0..29 {
+            sim.tick();
+            assert!(matches!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Anchoring { .. }));
+        }
+        sim.tick();
+        assert_eq!(sim.world.anchors.get(art).unwrap().phase, AnchorPhase::Anchored);
+    }
+
+    #[test]
+    fn units_hold_fire_by_default_and_retaliate_when_hit_by_enemy() {
+        let mut sim = empty_sim();
+        let player_tank = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
+        let enemy_tank = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -4.5, z: -8.5 }, 1);
+        let p_hp0 = sim.world.healths.get(player_tank).unwrap().current;
+        let e_hp0 = sim.world.healths.get(enemy_tank).unwrap().current;
+
+        // 1. Both tanks are within range and facing each other, yet hold fire with no commands
+        for _ in 0..40 {
+            sim.tick();
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "units must not auto-fire when neither commanded nor damaged"
+            );
+        }
+        assert_eq!(sim.world.healths.get(player_tank).unwrap().current, p_hp0);
+        assert_eq!(sim.world.healths.get(enemy_tank).unwrap().current, e_hp0);
+
+        // 2. Player attacks enemy tank -> once hit, enemy tank automatically retaliates without any command!
+        sim.push_command(Command::AttackUnit { units: vec![player_tank], target: enemy_tank });
+        let mut enemy_returned_fire = false;
+        for _ in 0..45 {
+            sim.tick();
+            if sim.world.projectiles.iter().any(|p| p.owner == 1) {
+                enemy_returned_fire = true;
+                break;
+            }
+        }
+        assert!(
+            enemy_returned_fire,
+            "enemy tank should enter retaliatory auto-fire after taking damage from player shell"
+        );
+        assert!(
+            sim.world.weapons.get(enemy_tank).unwrap().retaliate_ticks > 0,
+            "taking damage should activate retaliate_ticks"
+        );
+    }
+
+    #[test]
+    fn any_damage_triggers_retaliatory_auto_fire_and_expires_after_quiet_period() {
+        let mut sim = empty_sim();
+        let tank = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -10.5, z: -8.5 }, 0);
+        let enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -8.5 }, 1);
+        sim.world.healths.get_mut(enemy).unwrap().current = 10_000;
+        sim.world.healths.get_mut(enemy).unwrap().max = 10_000;
+
+        // 1. Idle LightTank holds fire by default
+        for _ in 0..20 {
+            sim.tick();
+        }
+        assert!(sim.world.projectiles.is_empty(), "idle tank must hold fire before taking damage");
+
+        // 2. Taking damage in any form (here DebugDamage) triggers auto-fire for RETALIATE_DURATION_SECS (10s = 200 ticks)
+        let retaliate_ticks = crate::sim::components::Weapon::retaliation_ticks();
+        sim.push_command(Command::DebugDamage { units: vec![tank], amount: 1 });
+        let mut shots_during_window = 0usize;
+        for _ in 0..retaliate_ticks {
+            sim.world.projectiles.clear();
+            sim.tick();
+            shots_during_window += sim.world.projectiles.len();
+        }
+        // LightTank has 4s (80 tick) reload -> fires on ticks 1, 81, 161 = 3 shots during the 200-tick window
+        assert_eq!(shots_during_window, 3, "tank should auto-fire throughout the retaliation window");
+        assert_eq!(
+            sim.world.weapons.get(tank).unwrap().retaliate_ticks,
+            0,
+            "retaliation timer should expire after quiet period"
+        );
+
+        // 3. After the quiet period expires (even once reload finishes), tank returns to command-only hold-fire
+        for _ in 0..100 {
+            sim.world.projectiles.clear();
+            sim.tick();
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "tank must stop auto-firing after retaliation window expires"
+            );
+        }
+
+        // 4. Taking damage again refreshes retaliation timer
+        sim.push_command(Command::DebugDamage { units: vec![tank], amount: 1 });
+        sim.tick();
+        assert_eq!(sim.world.projectiles.len(), 1, "new damage should re-trigger auto-fire");
+        let after_first = sim.world.weapons.get(tank).unwrap().retaliate_ticks;
+        for _ in 0..50 {
+            sim.tick();
+        }
+        assert!(sim.world.weapons.get(tank).unwrap().retaliate_ticks < after_first);
+        sim.push_command(Command::DebugDamage { units: vec![tank], amount: 1 });
+        sim.tick();
+        assert_eq!(
+            sim.world.weapons.get(tank).unwrap().retaliate_ticks,
+            retaliate_ticks - 1,
+            "subsequent damage should refresh retaliation duration back to full"
+        );
+    }
+
+    #[test]
+    fn unit_holds_fire_after_killing_ordered_target_if_not_damaged() {
+        let mut sim = empty_sim();
+        let tank = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -10.5, z: -8.5 }, 0);
+        let target1 = sim.world.spawn_unit(UnitKind::Scout, Position { x: -5.5, z: -8.5 }, 1);
+        let bystander = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -4.5 }, 1);
+
+        sim.push_command(Command::AttackUnit { units: vec![tank], target: target1 });
+        // Run enough ticks for HeavyTank to kill target1 and finish its 6s (120-tick) reload + extra margin
+        for _ in 0..200 {
+            sim.tick();
+        }
+
+        assert!(!sim.world.entities.is_alive(target1), "ordered target should be destroyed");
+        assert!(
+            sim.world.entities.is_alive(bystander)
+                && sim.world.healths.get(bystander).unwrap().current
+                    == sim.world.healths.get(bystander).unwrap().max,
+            "undamaged tank must not auto-fire at other enemies after killing its ordered target"
         );
     }
 }

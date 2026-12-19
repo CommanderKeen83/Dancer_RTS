@@ -69,6 +69,10 @@ pub struct PrevFacing(pub Facing);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TurnSpeed(pub f32);
 
+/// How long (in seconds) a unit remains in retaliatory auto-fire mode after taking damage
+/// before returning to normal command-only attack behavior.
+pub const RETALIATE_DURATION_SECS: f32 = 10.0;
+
 /// Mounted weapon state on an armed unit.
 #[derive(Clone, Copy, Debug)]
 pub struct Weapon {
@@ -77,16 +81,69 @@ pub struct Weapon {
     pub cooldown_ticks: u32,
     /// True while this unit is actively aiming at a target (prevents idle formations from overriding facing).
     pub engaged: bool,
+    /// Ticks remaining in retaliatory auto-fire mode (triggered by taking damage; `0` = command-only).
+    pub retaliate_ticks: u32,
 }
 
 impl Weapon {
     pub fn new(def: WeaponDef) -> Self {
-        Self { def, cooldown_ticks: 0, engaged: false }
+        Self { def, cooldown_ticks: 0, engaged: false, retaliate_ticks: 0 }
     }
 
     /// Cooldown duration in whole simulation ticks (exact, drift-free).
     pub fn reload_ticks(&self) -> u32 {
         (self.def.cooldown * TICK_RATE).round().max(1.0) as u32
+    }
+
+    /// Duration of retaliatory auto-fire mode in whole simulation ticks.
+    pub fn retaliation_ticks() -> u32 {
+        (RETALIATE_DURATION_SECS * TICK_RATE).round().max(1.0) as u32
+    }
+
+    /// Activates or refreshes retaliatory auto-fire mode after taking damage.
+    pub fn trigger_retaliation(&mut self) {
+        self.retaliate_ticks = Self::retaliation_ticks();
+    }
+}
+
+/// Deployment phase for units that must anchor to the ground before firing (e.g. Artillery).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorPhase {
+    /// Free to move; cannot fire.
+    Mobile,
+    /// Deploying ground anchors (`ticks_remaining` counts down to 0, then becomes `Anchored`).
+    Anchoring { ticks_remaining: u32, total_ticks: u32 },
+    /// Anchored to the ground; cannot move, can rotate in place and fire.
+    Anchored,
+    /// Retracting ground anchors (`ticks_remaining` counts down to 0, then becomes `Mobile`).
+    Detaching { ticks_remaining: u32, total_ticks: u32 },
+}
+
+/// Anchor / Detach state component on deployable units.
+#[derive(Clone, Copy, Debug)]
+pub struct Anchor {
+    pub phase: AnchorPhase,
+    pub deploy_ticks: u32,
+}
+
+impl Anchor {
+    pub fn new(deploy_secs: f32) -> Self {
+        let deploy_ticks = (deploy_secs * TICK_RATE).round().max(1.0) as u32;
+        Self { phase: AnchorPhase::Mobile, deploy_ticks }
+    }
+
+    /// Progress of ground anchor deployment in `[0.0, 1.0]` (0 = Mobile, 1 = Anchored).
+    pub fn deploy_progress(&self) -> f32 {
+        match self.phase {
+            AnchorPhase::Mobile => 0.0,
+            AnchorPhase::Anchoring { ticks_remaining, total_ticks } => {
+                1.0 - (ticks_remaining as f32 / total_ticks.max(1) as f32)
+            }
+            AnchorPhase::Anchored => 1.0,
+            AnchorPhase::Detaching { ticks_remaining, total_ticks } => {
+                ticks_remaining as f32 / total_ticks.max(1) as f32
+            }
+        }
     }
 }
 

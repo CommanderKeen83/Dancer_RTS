@@ -30,6 +30,7 @@ pub struct World {
     pub prev_facings: SparseSet<PrevFacing>,
     pub turn_speeds: SparseSet<TurnSpeed>,
     pub weapons: SparseSet<Weapon>,
+    pub anchors: SparseSet<Anchor>,
     pub attack_targets: SparseSet<AttackTarget>,
     pub move_targets: SparseSet<MoveTarget>,
     pub move_queues: SparseSet<MoveQueue>,
@@ -57,6 +58,7 @@ impl World {
             prev_facings: SparseSet::new(),
             turn_speeds: SparseSet::new(),
             weapons: SparseSet::new(),
+            anchors: SparseSet::new(),
             attack_targets: SparseSet::new(),
             move_targets: SparseSet::new(),
             move_queues: SparseSet::new(),
@@ -88,6 +90,9 @@ impl World {
         if let Some(weapon_def) = def.weapon {
             self.weapons.insert(e, Weapon::new(weapon_def));
         }
+        if let Some(deploy_secs) = def.anchor_time {
+            self.anchors.insert(e, Anchor::new(deploy_secs));
+        }
         self.speeds.insert(e, Speed(def.speed));
         self.owners.insert(e, Owner(owner));
         self.kinds.insert(e, kind);
@@ -105,6 +110,7 @@ impl World {
             self.prev_facings.remove(e);
             self.turn_speeds.remove(e);
             self.weapons.remove(e);
+            self.anchors.remove(e);
             self.attack_targets.remove(e);
             self.move_targets.remove(e);
             self.move_queues.remove(e);
@@ -114,6 +120,32 @@ impl World {
             self.kinds.remove(e);
             self.healths.remove(e);
             self.radii.remove(e);
+        }
+    }
+
+    /// True if `e` has movement speed and is not currently anchoring or anchored to the ground.
+    pub fn can_move(&self, e: Entity) -> bool {
+        self.speeds.get(e).is_some()
+            && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Mobile)
+    }
+
+    /// True if `e` has a weapon and (if deployable) is currently anchored to the ground.
+    pub fn can_fire(&self, e: Entity) -> bool {
+        self.weapons.get(e).is_some()
+            && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
+    }
+
+    /// Applies damage to `e` and triggers retaliatory auto-fire mode on any armed unit hit.
+    pub fn apply_damage(&mut self, e: Entity, amount: i32) {
+        if amount <= 0 || !self.entities.is_alive(e) {
+            return;
+        }
+        let Some(health) = self.healths.get_mut(e) else {
+            return;
+        };
+        health.current -= amount;
+        if let Some(wpn) = self.weapons.get_mut(e) {
+            wpn.trigger_retaliation();
         }
     }
 
@@ -233,7 +265,7 @@ impl Sim {
     pub fn new() -> Self {
         let mut world = World::new();
 
-        // Player (owner 0): all 5 kinds (3 Scouts, 2 Soldiers, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank)
+        // Player (owner 0): all 6 kinds (3 Scouts, 2 Soldiers, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery)
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -4.5 }, 0);
@@ -243,14 +275,16 @@ impl Sim {
         world.spawn_unit(UnitKind::Soldier, Position { x: -6.5, z: -7.5 }, 0);
         world.spawn_unit(UnitKind::LightTank, Position { x: -6.5, z: -5.5 }, 0);
         world.spawn_unit(UnitKind::HeavyTank, Position { x: -4.5, z: -8.5 }, 0);
+        world.spawn_unit(UnitKind::Artillery, Position { x: -12.5, z: -7.5 }, 0);
 
-        // Enemy (owner 1): 2 Scouts, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank
+        // Enemy (owner 1): 2 Scouts, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery
         world.spawn_unit(UnitKind::Scout, Position { x: 9.5, z: 6.5 }, 1);
         world.spawn_unit(UnitKind::Scout, Position { x: 11.5, z: 6.5 }, 1);
         world.spawn_unit(UnitKind::MediumTank, Position { x: 9.5, z: 8.5 }, 1);
         world.spawn_unit(UnitKind::MediumTank, Position { x: 11.5, z: 8.5 }, 1);
         world.spawn_unit(UnitKind::LightTank, Position { x: 10.5, z: 7.5 }, 1);
         world.spawn_unit(UnitKind::HeavyTank, Position { x: 10.5, z: 9.5 }, 1);
+        world.spawn_unit(UnitKind::Artillery, Position { x: 12.5, z: 8.5 }, 1);
 
         Sim { world, tick_count: 0, pending_commands: Vec::new() }
     }
