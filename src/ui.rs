@@ -56,6 +56,7 @@ pub enum UiAction {
     SelectGroup { kind: UnitKind, owner: u8, remove: bool },
     Move,
     Attack,
+    CancelAttack,
     Patrol,
     Anchor,
     Detach,
@@ -468,6 +469,7 @@ pub struct Ui {
     anchor_active: Option<AnchorActive>,
     can_move: bool,             // false when all selected units are anchored/anchoring
     can_attack: bool,           // false when all selected units are unanchored Artillery
+    attack_active: bool,        // true when any selected unit has an active AttackTarget
     has_selection: bool,        // true when 1+ units are currently selected
     interactive: bool,          // false while sliding out so stale cached groups aren't clickable
     pending_order: Option<PendingOrder>,
@@ -490,6 +492,7 @@ impl Ui {
             anchor_active: None,
             can_move: true,
             can_attack: true,
+            attack_active: false,
             has_selection: false,
             interactive: false,
             pending_order: None,
@@ -543,6 +546,9 @@ impl Ui {
             self.can_attack = selected
                 .iter()
                 .any(|&e| world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored));
+            self.attack_active = selected
+                .iter()
+                .any(|&e| world.attack_targets.get(e).is_some());
             self.show_anchor = selected.iter().all(|&e| world.anchors.get(e).is_some());
             self.anchor_active = if self.show_anchor {
                 let all_detached = selected.iter().all(|&e| {
@@ -658,7 +664,11 @@ impl Ui {
             if self.can_move && input.action_move_pressed {
                 action = Some(UiAction::Move);
             } else if self.can_attack && input.action_attack_pressed {
-                action = Some(UiAction::Attack);
+                action = Some(if self.attack_active {
+                    UiAction::CancelAttack
+                } else {
+                    UiAction::Attack
+                });
             } else if self.can_move && input.action_patrol_pressed {
                 action = Some(UiAction::Patrol);
             } else if self.show_anchor && input.action_anchor_pressed {
@@ -697,7 +707,10 @@ impl Ui {
                         self.pressed_action = Some(i);
                     }
                     if input.left_pressed {
-                        action = Some(slot.action);
+                        action = Some(match slot.action {
+                            UiAction::Attack if self.attack_active => UiAction::CancelAttack,
+                            other => other,
+                        });
                     }
                 }
             }
@@ -753,6 +766,7 @@ impl Ui {
             self.anchor_active,
             self.can_move,
             self.can_attack,
+            self.attack_active,
         );
     }
 
@@ -904,6 +918,13 @@ fn draw_stats(d: &mut RaylibDrawHandle, zone: Rectangle, scale: i32, stats: &Sta
     }
 }
 
+fn tint_active_bg(accent: Color, strength: f32) -> Color {
+    let blend = |base: u8, a: u8| -> u8 {
+        ((base as f32) * (1.0 - strength) + (a as f32) * strength).round().clamp(0.0, 255.0) as u8
+    };
+    Color::new(blend(24, accent.r), blend(28, accent.g), blend(36, accent.b), 255)
+}
+
 fn draw_actions(
     d: &mut RaylibDrawHandle,
     zone: Rectangle,
@@ -916,6 +937,7 @@ fn draw_actions(
     anchor_active: Option<AnchorActive>,
     can_move: bool,
     can_attack: bool,
+    attack_active: bool,
 ) {
     let buttons = action_button_rects(zone, scale);
     let slots = action_slots(show_formations, show_anchor, can_move, can_attack);
@@ -935,17 +957,18 @@ fn draw_actions(
         let is_pressed = pressed == Some(i);
         let is_hovered = hover == Some(i);
         let is_active = match slot.action {
+            UiAction::Attack => attack_active,
             UiAction::ToggleFormation(k) => active_formation == Some(k),
             UiAction::Anchor => anchor_active == Some(AnchorActive::Anchored),
             UiAction::Detach => anchor_active == Some(AnchorActive::Mobile),
             _ => false,
         };
         let bg = if is_pressed {
-            if is_active { Color::new(48, 42, 22, 255) } else { Color::new(22, 28, 38, 255) }
+            if is_active { tint_active_bg(slot.accent, 0.16) } else { Color::new(22, 28, 38, 255) }
         } else if is_active && is_hovered {
-            Color::new(82, 70, 34, 255)
+            tint_active_bg(slot.accent, 0.34)
         } else if is_active {
-            Color::new(66, 56, 26, 255)
+            tint_active_bg(slot.accent, 0.24)
         } else if is_hovered {
             Color::new(46, 56, 74, 255)
         } else {
@@ -1009,7 +1032,7 @@ fn draw_action_icon(
             d.draw_line(cx + r, cy, cx + r / 2, cy - r / 2 - t, color);
             d.draw_line(cx + r, cy, cx + r / 2, cy + r / 2 + t, color);
         }
-        UiAction::Attack => {
+        UiAction::Attack | UiAction::CancelAttack => {
             // Crosshair reticle
             d.draw_circle_lines(cx, cy, r as f32, color);
             d.draw_line(cx - r - t, cy, cx - r / 2, cy, color);
@@ -1814,5 +1837,59 @@ mod tests {
         assert!(!ui.show_anchor && ui.can_move && ui.can_attack);
         assert_eq!(ui.handle_input(&mut e_press), None);
         assert_eq!(ui.handle_input(&mut make_click(center(btns[3]))), None);
+    }
+
+    #[test]
+    fn attack_button_shows_active_while_attacking_and_toggles_off_to_cancel() {
+        use crate::sim::commands::Command;
+        let win = Vector2::new(1280.0, 720.0);
+        let mut sim = crate::sim::Sim::new();
+        let tank = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -10.5, z: -8.5 }, 0);
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        }
+
+        let l = ui.layout(win);
+        let btns = action_button_rects(l.actions, l.scale);
+        let atk_center = Vector2::new(btns[1].x + btns[1].width * 0.5, btns[1].y + btns[1].height * 0.5);
+        let make_click = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        let mut a_press = FrameInput {
+            window_size: win,
+            action_attack_pressed: true,
+            ..FrameInput::default()
+        };
+
+        // Idle: Attack button is inactive; clicking or pressing A arms Attack targeting
+        assert!(!ui.attack_active);
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::Attack));
+        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::Attack));
+
+        // After issuing AttackGround and returning to the panel: Attack button is active ("enabled")
+        sim.push_command(Command::AttackGround {
+            units: vec![tank],
+            target: Position { x: -5.5, z: -8.5 },
+        });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        assert!(ui.attack_active);
+
+        // Clicking the already-enabled Attack button (or pressing A) disables it via CancelAttack
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::CancelAttack));
+        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::CancelAttack));
+
+        // Applying CancelAttack clears the attack state and returns the button to inactive
+        sim.push_command(Command::CancelAttack { units: vec![tank] });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        assert!(!ui.attack_active);
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::Attack));
     }
 }

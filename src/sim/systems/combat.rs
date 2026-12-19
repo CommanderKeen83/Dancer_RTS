@@ -1045,4 +1045,65 @@ mod tests {
             "undamaged tank must not auto-fire at other enemies after killing its ordered target"
         );
     }
+
+    #[test]
+    fn cancel_attack_stops_bombarding_and_approaching_attack_position() {
+        let mut sim = empty_sim();
+        // Tank 1: in range of ground target (fires repeatedly until cancelled)
+        let bombardier = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -10.5, z: -8.5 }, 0);
+        // Tank 2: out of range of ground target (drives toward it until cancelled)
+        let approacher = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -14.5, z: -12.5 }, 0);
+        // Tank 3: on a regular Move order (must not be interrupted by CancelAttack)
+        let mover = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -14.5, z: -5.5 }, 0);
+        let move_dest = Position { x: -11.5, z: -5.5 };
+
+        sim.push_command(Command::AttackGround {
+            units: vec![bombardier],
+            target: Position { x: -6.5, z: -8.5 },
+        });
+        sim.push_command(Command::AttackGround {
+            units: vec![approacher],
+            target: Position { x: -2.5, z: -12.5 },
+        });
+        sim.push_command(Command::Move {
+            units: vec![mover],
+            target: move_dest,
+            append: false,
+        });
+
+        // Let bombardier fire its first shot and approacher start moving
+        for _ in 0..10 {
+            sim.tick();
+        }
+        assert!(sim.world.attack_targets.get(bombardier).is_some());
+        assert!(sim.world.attack_targets.get(approacher).is_some());
+        assert!(sim.world.move_targets.get(approacher).is_some());
+
+        // CancelAttack stops both attacking units and leaves the unrelated mover untouched
+        sim.push_command(Command::CancelAttack { units: vec![bombardier, approacher, mover] });
+        sim.tick();
+        let pos_after_cancel = *sim.world.positions.get(approacher).unwrap();
+        assert!(sim.world.attack_targets.get(bombardier).is_none());
+        assert!(sim.world.attack_targets.get(approacher).is_none());
+        assert!(sim.world.move_targets.get(approacher).is_none());
+        assert!(sim.world.move_targets.get(mover).is_some());
+
+        // Advance well past LightTank's 4s (80-tick) reload: no new shots, approacher stays put, mover arrives
+        sim.world.projectiles.clear();
+        for _ in 0..120 {
+            sim.tick();
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "cancelled unit must stop firing at the attack position"
+            );
+        }
+        assert!(
+            dist(*sim.world.positions.get(approacher).unwrap(), pos_after_cancel) < 1e-4,
+            "cancelled approaching unit must stop moving"
+        );
+        assert!(
+            dist(*sim.world.positions.get(mover).unwrap(), move_dest) < 0.05,
+            "CancelAttack must not disturb a unit on a normal Move order"
+        );
+    }
 }

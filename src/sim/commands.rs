@@ -13,6 +13,7 @@ pub enum Command {
     Move { units: Vec<Entity>, target: Position, append: bool },
     AttackUnit { units: Vec<Entity>, target: Entity },
     AttackGround { units: Vec<Entity>, target: Position },
+    CancelAttack { units: Vec<Entity> },
     Anchor { units: Vec<Entity> },
     Detach { units: Vec<Entity> },
     SetFormation { units: Vec<Entity>, kind: FormationKind },
@@ -26,6 +27,7 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
             Command::Move { units, target, append } => order_move(w, &units, target, append),
             Command::AttackUnit { units, target } => order_attack_unit(w, &units, target),
             Command::AttackGround { units, target } => order_attack_ground(w, &units, target),
+            Command::CancelAttack { units } => order_cancel_attack(w, &units),
             Command::Anchor { units } => order_anchor(w, &units),
             Command::Detach { units } => order_detach(w, &units),
             Command::SetFormation { units, kind } => set_formation(w, &units, kind),
@@ -291,6 +293,19 @@ fn order_attack_ground(w: &mut World, units: &[Entity], target: Position) {
         w.move_targets.remove(e);
         w.paths.remove(e);
         w.attack_targets.insert(e, AttackTarget::Ground(dest));
+    }
+}
+
+fn order_cancel_attack(w: &mut World, units: &[Entity]) {
+    for &e in units {
+        if !w.entities.is_alive(e) {
+            continue;
+        }
+        if w.attack_targets.remove(e).is_some() {
+            w.move_targets.remove(e);
+            w.move_queues.remove(e);
+            w.paths.remove(e);
+        }
     }
 }
 

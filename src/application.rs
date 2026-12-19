@@ -82,6 +82,14 @@ impl Application {
                     self.order_queued_any = false;
                 }
             }
+            UiAction::CancelAttack => {
+                let units = self.selection.sorted();
+                if !units.is_empty() {
+                    self.sim.push_command(Command::CancelAttack { units });
+                    self.pending_order = None;
+                    self.order_queued_any = false;
+                }
+            }
             UiAction::Patrol => {
                 // Patrol targeting mode will be wired up separately.
             }
