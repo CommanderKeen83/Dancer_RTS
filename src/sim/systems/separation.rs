@@ -15,12 +15,15 @@ pub fn separation(w: &mut World) {
 
     let mut pushes: Vec<(Entity, f32, f32)> = Vec::new();
     let mut settled: Vec<Entity> = Vec::new();
+    let mut formation_settled: Vec<Entity> = Vec::new();
 
     for (e, pos) in w.positions.iter() {
-        let moving = w.move_targets.get(e).is_some();
+        let moving = w.is_unit_moving(e);
+        let idle_slot = w.formation_idle_slot(e);
         let ra = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);
         let (mut px, mut pz) = (0.0f32, 0.0f32);
         let mut bumped_idle = false;
+        let mut slot_blocked = false;
 
         hash.query(*pos, ra + MAX_UNIT_RADIUS, |other, opos| {
             if other == e {
@@ -49,8 +52,15 @@ pub fn separation(w: &mut World) {
             px += nx * overlap;
             pz += nz * overlap;
 
-            if moving && w.move_targets.get(other).is_none() {
+            if moving && !w.is_unit_moving(other) {
                 bumped_idle = true;
+                if let Some(slot) = idle_slot {
+                    let sdx = opos.x - slot.x;
+                    let sdz = opos.z - slot.z;
+                    if sdx * sdx + sdz * sdz < min_dist * min_dist {
+                        slot_blocked = true;
+                    }
+                }
             }
         });
 
@@ -62,6 +72,15 @@ pub fn separation(w: &mut World) {
                 if tx * tx + tz * tz <= ARRIVAL_RADIUS * ARRIVAL_RADIUS {
                     settled.push(e);
                     continue;
+                }
+            } else if slot_blocked {
+                if let Some(slot) = idle_slot {
+                    let tx = slot.x - pos.x;
+                    let tz = slot.z - pos.z;
+                    if tx * tx + tz * tz <= ARRIVAL_RADIUS * ARRIVAL_RADIUS {
+                        formation_settled.push(e);
+                        continue;
+                    }
                 }
             }
         }
@@ -92,6 +111,9 @@ pub fn separation(w: &mut World) {
     for e in settled {
         w.paths.remove(e);
         w.move_targets.remove(e);
+    }
+    for e in formation_settled {
+        w.settle_formation_member(e);
     }
 }
 

@@ -2,7 +2,12 @@ use sola_raylib::prelude::*;
 
 use crate::input::FrameInput;
 use crate::render::units::owner_color_by_id;
-use crate::sim::{defs::UnitKind, ecs::Entity, World};
+use crate::sim::{
+    defs::UnitKind,
+    ecs::Entity,
+    formation::{selection_formation, FormationKind},
+    World,
+};
 
 const PANEL_FRACTION: f32 = 0.18; // share of window height
 const REF_HEIGHT: i32 = 360;      // one UI scale step per 360 px of window height
@@ -50,6 +55,7 @@ pub enum UiAction {
     Move,
     Attack,
     Patrol,
+    ToggleFormation(FormationKind),
 }
 
 /// Active map-targeting mode armed from the command card (local client state).
@@ -58,6 +64,7 @@ pub enum PendingOrder {
     Move,
 }
 
+#[derive(Clone, Copy)]
 struct ActionSlot {
     action: UiAction,
     label: &'static str,
@@ -66,8 +73,8 @@ struct ActionSlot {
 }
 
 /// 3 columns x 2 rows command card (row-major): top row holds Move, Attack, Patrol;
-/// bottom row stays open for future orders (Stop, Hold, abilities).
-const ACTION_SLOTS: [Option<ActionSlot>; 6] = [
+/// bottom row displays Formations when more than one unit is selected.
+const BASE_ACTION_SLOTS: [Option<ActionSlot>; 6] = [
     Some(ActionSlot {
         action: UiAction::Move,
         label: "MOV",
@@ -90,6 +97,37 @@ const ACTION_SLOTS: [Option<ActionSlot>; 6] = [
     None,
     None,
 ];
+
+const FORMATION_SLOTS: [ActionSlot; 3] = [
+    ActionSlot {
+        action: UiAction::ToggleFormation(FormationKind::Line),
+        label: "LIN",
+        hotkey: "Z",
+        accent: Color::new(235, 190, 75, 255),
+    },
+    ActionSlot {
+        action: UiAction::ToggleFormation(FormationKind::Wedge),
+        label: "WDG",
+        hotkey: "X",
+        accent: Color::new(235, 190, 75, 255),
+    },
+    ActionSlot {
+        action: UiAction::ToggleFormation(FormationKind::Column),
+        label: "COL",
+        hotkey: "C",
+        accent: Color::new(235, 190, 75, 255),
+    },
+];
+
+fn action_slots(show_formations: bool) -> [Option<ActionSlot>; 6] {
+    let mut slots = BASE_ACTION_SLOTS;
+    if show_formations {
+        slots[3] = Some(FORMATION_SLOTS[0]);
+        slots[4] = Some(FORMATION_SLOTS[1]);
+        slots[5] = Some(FORMATION_SLOTS[2]);
+    }
+    slots
+}
 
 /// Pure 3x2 command card button rects inside `zone`, shared by hit-testing and drawing.
 pub fn action_button_rects(zone: Rectangle, scale: i32) -> [Rectangle; 6] {
@@ -181,12 +219,16 @@ pub fn build_stats(
         } else {
             format!("{} x{}", g.kind.def().name, entities.len())
         };
+        let mut rows = unit_component_rows(entities[0], world);
+        if let Some(kind) = selection_formation(entities, world) {
+            rows.push(("Formation", kind.name().to_string()));
+        }
         return StatsView {
             title,
             accent: Some(g.owner),
             hovered: false,
             health: sum_health(entities, world),
-            rows: unit_component_rows(entities[0], world),
+            rows,
             hint: None,
         };
     }
@@ -199,6 +241,9 @@ pub fn build_stats(
     let mut rows = Vec::new();
     if !groups.is_empty() {
         rows.push(("Types", groups.len().to_string()));
+    }
+    if let Some(kind) = selection_formation(entities, world) {
+        rows.push(("Formation", kind.name().to_string()));
     }
     let hint = (groups.len() > 1).then_some("Hover portrait to inspect");
 
@@ -359,6 +404,8 @@ pub struct Ui {
     hide_timer: f32,
     groups: Vec<PortraitGroup>, // last non-empty portrait groups, kept while sliding out
     stats: StatsView,           // last non-empty stats snapshot, kept while sliding out
+    show_formations: bool,      // true when >1 unit is selected (cached while sliding out)
+    active_formation: Option<FormationKind>, // active formation shared by selected units
     interactive: bool,          // false while sliding out so stale cached groups aren't clickable
     pending_order: Option<PendingOrder>,
     shift_queuing: bool,
@@ -374,6 +421,8 @@ impl Ui {
             hide_timer: HIDE_DELAY,
             groups: Vec::new(),
             stats: StatsView::empty(),
+            show_formations: false,
+            active_formation: None,
             interactive: false,
             pending_order: None,
             shift_queuing: false,
@@ -419,6 +468,8 @@ impl Ui {
             let groups = group_selection(selected, world);
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
             self.stats = build_stats(selected, world, &groups, hovered);
+            self.show_formations = selected.len() > 1;
+            self.active_formation = selection_formation(selected, world);
             if !groups.is_empty() {
                 self.groups = groups;
             }
@@ -510,8 +561,9 @@ impl Ui {
             // 2. Action buttons (3x2 command card)
             let l = self.layout(win);
             let buttons = action_button_rects(l.actions, l.scale);
+            let slots = action_slots(self.show_formations);
             if let Some(i) = tile_hit(&buttons, input.mouse_pos) {
-                if let Some(slot) = &ACTION_SLOTS[i] {
+                if let Some(slot) = slots[i] {
                     self.hover_action = Some(i);
                     if input.left_down {
                         self.pressed_action = Some(i);
@@ -561,7 +613,15 @@ impl Ui {
         }
 
         draw_stats(d, l.stats, l.scale, &self.stats);
-        draw_actions(d, l.actions, l.scale, self.hover_action, self.pressed_action);
+        draw_actions(
+            d,
+            l.actions,
+            l.scale,
+            self.hover_action,
+            self.pressed_action,
+            self.show_formations,
+            self.active_formation,
+        );
     }
 
     /// Drawn after the portrait textures are blitted: per-tile frames, hover highlight,
@@ -718,13 +778,16 @@ fn draw_actions(
     scale: i32,
     hover: Option<usize>,
     pressed: Option<usize>,
+    show_formations: bool,
+    active_formation: Option<FormationKind>,
 ) {
     let buttons = action_button_rects(zone, scale);
+    let slots = action_slots(show_formations);
     let label_fs = 4 * scale;
     let key_fs = 4 * scale;
     let pad = 2 * scale;
 
-    for (i, (&rect, slot)) in buttons.iter().zip(ACTION_SLOTS.iter()).enumerate() {
+    for (i, (&rect, slot)) in buttons.iter().zip(slots.iter()).enumerate() {
         let (x, y, w, h) = (rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
         let Some(slot) = slot else {
             // Recessed empty command slot
@@ -735,8 +798,16 @@ fn draw_actions(
 
         let is_pressed = pressed == Some(i);
         let is_hovered = hover == Some(i);
+        let is_active = matches!(
+            slot.action,
+            UiAction::ToggleFormation(k) if active_formation == Some(k)
+        );
         let bg = if is_pressed {
-            Color::new(22, 28, 38, 255)
+            if is_active { Color::new(48, 42, 22, 255) } else { Color::new(22, 28, 38, 255) }
+        } else if is_active && is_hovered {
+            Color::new(82, 70, 34, 255)
+        } else if is_active {
+            Color::new(66, 56, 26, 255)
         } else if is_hovered {
             Color::new(46, 56, 74, 255)
         } else {
@@ -744,16 +815,27 @@ fn draw_actions(
         };
         let border = if is_hovered || is_pressed {
             Color::YELLOW
+        } else if is_active {
+            slot.accent
         } else {
             Color::new(66, 78, 98, 255)
         };
 
         d.draw_rectangle(x, y, w, h, bg);
         d.draw_rectangle_lines(x, y, w, h, border);
+        if is_active {
+            // Top accent bar makes active toggle state unmistakable at a glance
+            d.draw_rectangle(x + scale, y + scale, (w - 2 * scale).max(1), scale, slot.accent);
+        }
 
         let off = if is_pressed { scale } else { 0 };
         // Corner hotkey badge
-        d.draw_text(slot.hotkey, x + pad, y + pad + off, key_fs, Color::new(140, 152, 172, 255));
+        let key_color = if is_active {
+            slot.accent
+        } else {
+            Color::new(140, 152, 172, 255)
+        };
+        d.draw_text(slot.hotkey, x + pad, y + pad + off, key_fs, key_color);
 
         // Centered geometric icon
         let cx = x + w / 2;
@@ -767,7 +849,7 @@ fn draw_actions(
             x + (w - tw) / 2,
             y + h - label_fs - pad + off,
             label_fs,
-            Color::RAYWHITE,
+            if is_active { Color::YELLOW } else { Color::RAYWHITE },
         );
     }
 }
@@ -804,6 +886,36 @@ fn draw_action_icon(
             d.draw_line(cx + r, cy - dy, cx + r / 2, cy - dy - 2 * scale, color);
             d.draw_rectangle(cx - r, cy + dy, r * 2, t, color);
             d.draw_line(cx - r, cy + dy, cx - r / 2, cy + dy + 2 * scale, color);
+        }
+        UiAction::ToggleFormation(kind) => {
+            let dot = (2 * scale).max(2);
+            let half = dot / 2;
+            let draw_dot = |d: &mut RaylibDrawHandle, x: i32, y: i32| {
+                d.draw_rectangle(x - half, y - half, dot, dot, color);
+            };
+            match kind {
+                FormationKind::Line => {
+                    // Horizontal row of 3 unit markers
+                    draw_dot(d, cx - r, cy);
+                    draw_dot(d, cx, cy);
+                    draw_dot(d, cx + r, cy);
+                }
+                FormationKind::Wedge => {
+                    // Forward-pointing V / chevron of 3 unit markers
+                    let dy = (r * 3) / 4;
+                    d.draw_line(cx, cy - dy, cx - r, cy + dy, color);
+                    d.draw_line(cx, cy - dy, cx + r, cy + dy, color);
+                    draw_dot(d, cx, cy - dy);
+                    draw_dot(d, cx - r, cy + dy);
+                    draw_dot(d, cx + r, cy + dy);
+                }
+                FormationKind::Column => {
+                    // Vertical column of 3 unit markers
+                    draw_dot(d, cx, cy - r);
+                    draw_dot(d, cx, cy);
+                    draw_dot(d, cx, cy + r);
+                }
+            }
         }
         UiAction::SelectGroup { .. } => {}
     }
@@ -1323,5 +1435,89 @@ mod tests {
         }
         assert!(ui.is_visible());
         assert!(ui.wants_mouse(low, win));
+    }
+
+    #[test]
+    fn formation_slots_appear_only_for_multi_unit_selection_and_track_active_state() {
+        use crate::sim::{commands::Command, Sim};
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut sim = Sim::new();
+        let units: Vec<Entity> = sim
+            .world
+            .owners
+            .iter()
+            .filter(|(_, o)| o.0 == 0)
+            .map(|(e, _)| e)
+            .take(4)
+            .collect();
+        let (a, b, c, d) = (units[0], units[1], units[2], units[3]);
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[a], &sim.world, false, None);
+        }
+        assert!(!ui.show_formations);
+        assert_eq!(ui.active_formation, None);
+
+        let l = ui.layout(win);
+        let btns = action_button_rects(l.actions, l.scale);
+        let center = |r: Rectangle| Vector2::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+        let make_click = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            pan: Vector2::zero(),
+            scroll: 0.0,
+            left_pressed: true,
+            left_down: true,
+            left_released: false,
+            right_pressed: false,
+            shift_down: false,
+            debug_damage_pressed: false,
+        };
+
+        // Single unit: bottom 3 slots stay empty and unclickable
+        for idx in 3..6 {
+            let mut click = make_click(center(btns[idx]));
+            assert_eq!(ui.handle_input(&mut click), None);
+        }
+
+        // Multiple units: bottom 3 slots show Line, Wedge, Column
+        ui.update(1.0 / 60.0, &[a, b, c], &sim.world, false, None);
+        assert!(ui.show_formations);
+        assert_eq!(ui.active_formation, None);
+        for (idx, expected) in [
+            (3, Some(UiAction::ToggleFormation(FormationKind::Line))),
+            (4, Some(UiAction::ToggleFormation(FormationKind::Wedge))),
+            (5, Some(UiAction::ToggleFormation(FormationKind::Column))),
+        ] {
+            let mut click = make_click(center(btns[idx]));
+            assert_eq!(ui.handle_input(&mut click), expected, "formation slot {idx}");
+        }
+
+        // Activating Wedge updates active_formation for full group AND any multi-unit subset
+        sim.push_command(Command::SetFormation {
+            units: vec![a, b, c],
+            kind: FormationKind::Wedge,
+        });
+        sim.tick();
+
+        ui.update(1.0 / 60.0, &[a, b, c], &sim.world, false, None);
+        assert_eq!(ui.active_formation, Some(FormationKind::Wedge));
+        assert!(ui.stats.rows.contains(&("Formation", "Wedge".to_string())));
+
+        // Subset [a, b] still shows Wedge active
+        ui.update(1.0 / 60.0, &[a, b], &sim.world, false, None);
+        assert_eq!(ui.active_formation, Some(FormationKind::Wedge));
+
+        // Mixed selection [a, d] where d has no formation shows no active formation
+        ui.update(1.0 / 60.0, &[a, d], &sim.world, false, None);
+        assert_eq!(ui.active_formation, None);
+
+        // Deactivating Wedge on [a, b] clears active_formation for [a, b]
+        sim.push_command(Command::ClearFormation { units: vec![a, b] });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[a, b], &sim.world, false, None);
+        assert_eq!(ui.active_formation, None);
     }
 }

@@ -2,17 +2,21 @@ pub mod commands;
 pub mod components;
 pub mod defs;
 pub mod ecs;
+pub mod formation;
 pub mod map;
 pub mod pathfinding;
 pub mod spatial;
 pub mod systems;
 
+use std::collections::BTreeMap;
+
 use commands::Command;
 use components::*;
-use defs::UnitKind;
+use defs::{UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
+use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
 use map::Map;
-use systems::{cleanup, movement, routing, separation};
+use systems::{cleanup, formation as formation_sys, movement, routing, separation};
 
 pub struct World {
     pub map: Map,
@@ -27,6 +31,9 @@ pub struct World {
     pub kinds: SparseSet<UnitKind>,
     pub healths: SparseSet<Health>,
     pub radii: SparseSet<Radius>,
+    pub formation_members: SparseSet<FormationId>,
+    pub formations: BTreeMap<FormationId, FormationGroup>,
+    next_formation_id: u64,
 }
 
 impl World {
@@ -44,6 +51,9 @@ impl World {
             kinds: SparseSet::new(),
             healths: SparseSet::new(),
             radii: SparseSet::new(),
+            formation_members: SparseSet::new(),
+            formations: BTreeMap::new(),
+            next_formation_id: 1,
         }
     }
 
@@ -62,6 +72,7 @@ impl World {
 
     pub fn despawn(&mut self, e: Entity) {
         if self.entities.destroy(e) {
+            self.detach_from_formation(e);
             self.positions.remove(e);
             self.prev_positions.remove(e);
             self.move_targets.remove(e);
@@ -72,6 +83,111 @@ impl World {
             self.kinds.remove(e);
             self.healths.remove(e);
             self.radii.remove(e);
+        }
+    }
+
+    pub fn alloc_formation_id(&mut self) -> FormationId {
+        let id = FormationId(self.next_formation_id);
+        self.next_formation_id += 1;
+        id
+    }
+
+    pub fn unit_formation_kind(&self, e: Entity) -> Option<FormationKind> {
+        let &fid = self.formation_members.get(e)?;
+        self.formations.get(&fid).map(|g| g.kind)
+    }
+
+    /// Detaches `e` from its formation group, dissolving the group if fewer than 2 members remain.
+    pub fn detach_from_formation(&mut self, e: Entity) {
+        let Some(fid) = self.formation_members.remove(e) else {
+            return;
+        };
+        let Some(mut group) = self.formations.remove(&fid) else {
+            return;
+        };
+        group.members.retain(|m| m.entity != e);
+        if group.members.len() < 2 {
+            for m in group.members {
+                self.formation_members.remove(m.entity);
+                if self.entities.is_alive(m.entity) {
+                    if let Some(target) = group.target {
+                        self.move_targets.insert(m.entity, MoveTarget(target));
+                        self.paths.remove(m.entity);
+                        if !group.queue.is_empty() {
+                            self.move_queues.insert(m.entity, MoveQueue(group.queue.clone()));
+                        }
+                    }
+                }
+            }
+        } else {
+            if group.target.is_none() {
+                let remaining: Vec<Entity> = group.members.iter().map(|m| m.entity).collect();
+                let new_anchor = compute_centroid(self, &remaining);
+                group.anchor = new_anchor;
+                group.prev_anchor = new_anchor;
+            }
+            for m in &mut group.members {
+                m.settled = false;
+            }
+            self.formations.insert(fid, group);
+        }
+    }
+
+    /// True if `e` has an active individual MoveTarget or is actively moving within a formation.
+    pub fn is_unit_moving(&self, e: Entity) -> bool {
+        if self.move_targets.get(e).is_some() {
+            return true;
+        }
+        let Some(&fid) = self.formation_members.get(e) else {
+            return false;
+        };
+        let Some(group) = self.formations.get(&fid) else {
+            return false;
+        };
+        if group.target.is_some() {
+            return true;
+        }
+        let Some(idx) = group.member_index(e) else {
+            return false;
+        };
+        if group.members[idx].settled {
+            return false;
+        }
+        let Some(&pos) = self.positions.get(e) else {
+            return false;
+        };
+        let radius = self.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);
+        let slot = group.slot_world_pos(&self.map, idx, radius);
+        let dx = slot.x - pos.x;
+        let dz = slot.z - pos.z;
+        dx * dx + dz * dz > SLOT_ARRIVE_EPS * SLOT_ARRIVE_EPS
+    }
+
+    /// Returns the unit's desired formation slot if it belongs to a stationary (forming) group
+    /// and has not yet settled.
+    pub fn formation_idle_slot(&self, e: Entity) -> Option<Position> {
+        let &fid = self.formation_members.get(e)?;
+        let group = self.formations.get(&fid)?;
+        if group.target.is_some() {
+            return None;
+        }
+        let idx = group.member_index(e)?;
+        if group.members[idx].settled {
+            return None;
+        }
+        let radius = self.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);
+        Some(group.slot_world_pos(&self.map, idx, radius))
+    }
+
+    pub fn settle_formation_member(&mut self, e: Entity) {
+        let Some(&fid) = self.formation_members.get(e) else {
+            return;
+        };
+        if let Some(group) = self.formations.get_mut(&fid) {
+            if let Some(m) = group.members.iter_mut().find(|m| m.entity == e) {
+                m.settled = true;
+                m.detour = None;
+            }
         }
     }
 }
@@ -119,7 +235,9 @@ impl Sim {
 
         // 2. systems (this order is the schedule)
         movement::snapshot_positions(&mut self.world);
+        formation_sys::snapshot_anchors(&mut self.world);
         routing::assign_paths(&mut self.world);
+        formation_sys::update_formations(&mut self.world);
         movement::movement(&mut self.world);
         separation::separation(&mut self.world);
         cleanup::cleanup(&mut self.world);

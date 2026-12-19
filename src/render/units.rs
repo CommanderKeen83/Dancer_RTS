@@ -121,6 +121,29 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
             }
         }
     }
+
+    for group in world.formations.values() {
+        if !group.members.iter().any(|m| selection.contains(m.entity)) {
+            continue;
+        }
+        let Some(path) = &group.path else {
+            continue;
+        };
+        let ax = group.prev_anchor.x + (group.anchor.x - group.prev_anchor.x) * alpha;
+        let az = group.prev_anchor.z + (group.anchor.z - group.prev_anchor.z) * alpha;
+        let mut from = Vector3::new(ax, 0.05, az);
+        for wp in &path.waypoints[path.next.min(path.waypoints.len())..] {
+            let to = Vector3::new(wp.x, 0.05, wp.z);
+            d3.draw_line_3D(from, to, Color::YELLOW);
+            from = to;
+        }
+        for wp in &group.queue {
+            let to = Vector3::new(wp.x, 0.05, wp.z);
+            d3.draw_line_3D(from, to, queue_color);
+            d3.draw_cube(Vector3::new(wp.x, 0.08, wp.z), 0.2, 0.12, 0.2, queue_color);
+            from = to;
+        }
+    }
 }
 
 /// Where to draw an entity this frame: a blend of its previous and current sim position.

@@ -4,7 +4,7 @@ use crate::{
     input::FrameInput,
     render::Renderer,
     selection::Selection,
-    sim::{commands::Command, components::Position, Sim},
+    sim::{commands::Command, components::Position, formation::selection_formation, Sim},
     ui::{PendingOrder, Ui, UiAction},
 };
 
@@ -78,6 +78,16 @@ impl Application {
             }
             UiAction::Attack | UiAction::Patrol => {
                 // Phase 3 wires these up to combat / patrol targeting modes.
+            }
+            UiAction::ToggleFormation(kind) => {
+                let units = self.selection.sorted();
+                if units.len() > 1 {
+                    if selection_formation(&units, &self.sim.world) == Some(kind) {
+                        self.sim.push_command(Command::ClearFormation { units });
+                    } else {
+                        self.sim.push_command(Command::SetFormation { units, kind });
+                    }
+                }
             }
         }
     }
