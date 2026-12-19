@@ -11,7 +11,7 @@ use crate::selection::Selection;
 use crate::sim::{map::Map, Sim};
 use crate::ui::Ui;
 
-use camera::GameCamera;
+use camera::{GameCamera, PickRay};
 use portrait::PortraitSet;
 use target::{LowResTarget, Viewport};
 use terrain::TerrainRenderer;
@@ -29,6 +29,29 @@ pub fn world_to_window(camera: &GameCamera, p: Vector3, win: Vector2) -> Option<
     let vp = Viewport::new(win.x as i32, win.y as i32);
     let s = camera.project(p, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32)?;
     Some(vp.internal_to_window(s))
+}
+
+/// Window pixel -> world-space ray through that exact point in the low-res target.
+/// None if the cursor is on the letterbox bars.
+pub fn window_to_ray(camera: &GameCamera, p: Vector2, win: Vector2) -> Option<PickRay> {
+    let vp = Viewport::new(win.x as i32, win.y as i32);
+    let internal = vp.window_to_internal(p)?;
+    Some(camera.ray(internal, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32))
+}
+
+/// Window pixel -> world-space ray through the center of the low-res texel under `p`,
+/// matching the exact sample point rasterized into the upscaled pixel-art image.
+/// None if the cursor is on the letterbox bars.
+pub fn window_to_texel_ray(camera: &GameCamera, p: Vector2, win: Vector2) -> Option<PickRay> {
+    let vp = Viewport::new(win.x as i32, win.y as i32);
+    let internal = vp.window_to_internal(p)?;
+    let center = Vector2::new(internal.x.floor() + 0.5, internal.y.floor() + 0.5);
+    Some(camera.ray(center, INTERNAL_WIDTH as f32, INTERNAL_HEIGHT as f32))
+}
+
+/// Integer upscale factor from the internal low-res target to the window.
+pub fn viewport_scale(win: Vector2) -> f32 {
+    Viewport::new(win.x as i32, win.y as i32).scale() as f32
 }
 
 impl Renderer {

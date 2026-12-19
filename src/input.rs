@@ -12,4 +12,33 @@ pub struct FrameInput {
     pub right_pressed: bool,
     pub shift_down: bool,
     pub debug_damage_pressed: bool,
+    pub action_move_pressed: bool,
+    pub action_move_down: bool,
+    pub action_attack_pressed: bool,
+    pub action_attack_down: bool,
+    pub action_patrol_pressed: bool,
+    pub action_patrol_down: bool,
+}
+
+impl Default for FrameInput {
+    fn default() -> Self {
+        Self {
+            mouse_pos: Vector2::zero(),
+            window_size: Vector2::zero(),
+            pan: Vector2::zero(),
+            scroll: 0.0,
+            left_pressed: false,
+            left_down: false,
+            left_released: false,
+            right_pressed: false,
+            shift_down: false,
+            debug_damage_pressed: false,
+            action_move_pressed: false,
+            action_move_down: false,
+            action_attack_pressed: false,
+            action_attack_down: false,
+            action_patrol_pressed: false,
+            action_patrol_down: false,
+        }
+    }
 }

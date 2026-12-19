@@ -5,24 +5,30 @@ use sola_raylib::prelude::*;
 use crate::config::LOCAL_PLAYER;
 use crate::input::FrameInput;
 use crate::render::{
-    camera::GameCamera,
-    units::{render_position, visual_center},
-    world_to_window,
+    camera::{GameCamera, PickRay},
+    units::{render_position, unit_bounds, visual_center, Aabb},
+    viewport_scale, window_to_ray, window_to_texel_ray, world_to_window,
 };
 use crate::sim::{defs::UnitKind, ecs::Entity, World};
 
-const DRAG_THRESHOLD: f32 = 4.0;     // px; below this a drag counts as a click
-const CLICK_PICK_RADIUS: f32 = 10.0; // px around the cursor for click-select
+const DRAG_THRESHOLD: f32 = 6.0;            // px; below this a drag counts as a click
+const CLICK_PICK_MARGIN_INTERNAL: f32 = 2.0; // low-res px around a unit's rendered bounds
 
 pub struct Selection {
     selected: HashSet<Entity>,
     drag_start: Option<Vector2>,
+    press_hit: Option<Entity>,
     mouse_now: Vector2,
 }
 
 impl Selection {
     pub fn new() -> Self {
-        Self { selected: HashSet::new(), drag_start: None, mouse_now: Vector2::zero() }
+        Self {
+            selected: HashSet::new(),
+            drag_start: None,
+            press_hit: None,
+            mouse_now: Vector2::zero(),
+        }
     }
 
     pub fn contains(&self, e: Entity) -> bool {
@@ -32,6 +38,10 @@ impl Selection {
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.selected.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
     }
 
     /// Keep only units of this group.
@@ -64,31 +74,44 @@ impl Selection {
     pub fn update(&mut self, input: &FrameInput, world: &World, camera: &GameCamera, alpha: f32) {
         // forget units that died
         self.selected.retain(|e| world.entities.is_alive(*e));
+        if self.press_hit.is_some_and(|e| !world.entities.is_alive(e)) {
+            self.press_hit = None;
+        }
 
         self.mouse_now = input.mouse_pos;
         if input.left_pressed {
             self.drag_start = Some(input.mouse_pos);
+            self.press_hit = pick_unit_at(world, camera, input.window_size, alpha, input.mouse_pos);
         }
 
         if input.left_released {
             if let Some(start) = self.drag_start.take() {
-                let (mut min, mut max) = min_max(start, input.mouse_pos);
-                if max.x - min.x < DRAG_THRESHOLD && max.y - min.y < DRAG_THRESHOLD {
-                    // a click: pick whatever is near the cursor
-                    let r = CLICK_PICK_RADIUS;
-                    min = Vector2::new(input.mouse_pos.x - r, input.mouse_pos.y - r);
-                    max = Vector2::new(input.mouse_pos.x + r, input.mouse_pos.y + r);
-                }
+                let press_hit = self.press_hit.take();
+                let (min, max) = min_max(start, input.mouse_pos);
+                let is_click = max.x - min.x < DRAG_THRESHOLD && max.y - min.y < DRAG_THRESHOLD;
 
                 if !input.shift_down {
                     self.selected.clear();
                 }
-                for e in units_in_rect(world, camera, input.window_size, alpha, min, max) {
-                    self.selected.insert(e);
+
+                if is_click {
+                    let hit = pick_unit_at(world, camera, input.window_size, alpha, input.mouse_pos)
+                        .or_else(|| press_hit.filter(|&e| is_selectable(world, e)));
+                    if let Some(e) = hit {
+                        self.selected.insert(e);
+                    }
+                } else {
+                    for e in units_in_rect(world, camera, input.window_size, alpha, min, max) {
+                        self.selected.insert(e);
+                    }
                 }
             }
         }
     }
+}
+
+fn is_selectable(world: &World, e: Entity) -> bool {
+    world.entities.is_alive(e) && world.owners.get(e).map(|o| o.0) == Some(LOCAL_PLAYER)
 }
 
 fn is_group(world: &World, e: Entity, kind: UnitKind, owner: u8) -> bool {
@@ -97,6 +120,157 @@ fn is_group(world: &World, e: Entity, kind: UnitKind, owner: u8) -> bool {
 
 fn min_max(a: Vector2, b: Vector2) -> (Vector2, Vector2) {
     (Vector2::new(a.x.min(b.x), a.y.min(b.y)), Vector2::new(a.x.max(b.x), a.y.max(b.y)))
+}
+
+/// Picks the single best local-player unit under `mouse`:
+/// 1. Direct 3D ray hit against unit model boxes (body + turret), preferring the frontmost hit.
+///    Tests the rendered low-res texel center first, then the exact cursor ray.
+/// 2. If no direct hit, falls back to the nearest unit whose projected screen bounds lie within
+///    a small screen-space margin (keeps small zoomed-out units easy to click).
+fn pick_unit_at(
+    world: &World,
+    camera: &GameCamera,
+    win: Vector2,
+    alpha: f32,
+    mouse: Vector2,
+) -> Option<Entity> {
+    let texel_ray = window_to_texel_ray(camera, mouse, win)?;
+    if let Some(e) = ray_pick_unit(world, alpha, texel_ray) {
+        return Some(e);
+    }
+    if let Some(exact_ray) = window_to_ray(camera, mouse, win) {
+        if let Some(e) = ray_pick_unit(world, alpha, exact_ray) {
+            return Some(e);
+        }
+    }
+
+    let margin = CLICK_PICK_MARGIN_INTERNAL * viewport_scale(win);
+    let margin_sq = margin * margin;
+    let mut best: Option<(Entity, f32, f32)> = None;
+
+    for (e, _) in world.positions.iter() {
+        if world.owners.get(e).map(|o| o.0) != Some(LOCAL_PLAYER) {
+            continue;
+        }
+        let at = render_position(world, e, alpha);
+        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
+        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z));
+
+        let mut min_dist_sq = f32::INFINITY;
+        for b in boxes.into_iter().flatten() {
+            if let Some((bmin, bmax)) = project_aabb(camera, b, win) {
+                min_dist_sq = min_dist_sq.min(point_to_rect_dist_sq(mouse, bmin, bmax));
+            }
+        }
+        if min_dist_sq > margin_sq {
+            continue;
+        }
+
+        let center_dist_sq = world_to_window(
+            camera,
+            Vector3::new(at.x, visual_center(kind), at.z),
+            win,
+        )
+        .map_or(f32::INFINITY, |c| {
+            let dx = c.x - mouse.x;
+            let dy = c.y - mouse.y;
+            dx * dx + dy * dy
+        });
+
+        let better = match best {
+            None => true,
+            Some((_, best_d, best_c)) => {
+                min_dist_sq < best_d - 1e-3
+                    || ((min_dist_sq - best_d).abs() <= 1e-3 && center_dist_sq < best_c)
+            }
+        };
+        if better {
+            best = Some((e, min_dist_sq, center_dist_sq));
+        }
+    }
+
+    best.map(|(e, _, _)| e)
+}
+
+fn ray_pick_unit(world: &World, alpha: f32, ray: PickRay) -> Option<Entity> {
+    let mut best: Option<(Entity, f32)> = None;
+    for (e, _) in world.positions.iter() {
+        if world.owners.get(e).map(|o| o.0) != Some(LOCAL_PLAYER) {
+            continue;
+        }
+        let at = render_position(world, e, alpha);
+        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
+        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z));
+        for b in boxes.into_iter().flatten() {
+            if let Some(t) = ray_hit_aabb(ray, b) {
+                if best.is_none_or(|(_, best_t)| t < best_t) {
+                    best = Some((e, t));
+                }
+            }
+        }
+    }
+    best.map(|(e, _)| e)
+}
+
+/// Slab-method ray-AABB intersection. Returns distance `t >= 0.0` to the nearest hit, if any.
+fn ray_hit_aabb(ray: PickRay, aabb: Aabb) -> Option<f32> {
+    let mut tmin = 0.0_f32;
+    let mut tmax = f32::INFINITY;
+
+    for (orig, dir, bmin, bmax) in [
+        (ray.origin.x, ray.dir.x, aabb.min.x, aabb.max.x),
+        (ray.origin.y, ray.dir.y, aabb.min.y, aabb.max.y),
+        (ray.origin.z, ray.dir.z, aabb.min.z, aabb.max.z),
+    ] {
+        if dir.abs() < 1e-8 {
+            if orig < bmin || orig > bmax {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let mut t1 = (bmin - orig) * inv;
+            let mut t2 = (bmax - orig) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+
+    Some(tmin)
+}
+
+/// Projects all 8 corners of a 3D AABB to its tightest 2D screen-space bounding rect.
+/// Returns `None` if any corner lies behind the camera.
+fn project_aabb(camera: &GameCamera, aabb: Aabb, win: Vector2) -> Option<(Vector2, Vector2)> {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    for corner in aabb.corners() {
+        let s = world_to_window(camera, corner, win)?;
+        min_x = min_x.min(s.x);
+        min_y = min_y.min(s.y);
+        max_x = max_x.max(s.x);
+        max_y = max_y.max(s.y);
+    }
+
+    Some((Vector2::new(min_x, min_y), Vector2::new(max_x, max_y)))
+}
+
+fn point_to_rect_dist_sq(p: Vector2, min: Vector2, max: Vector2) -> f32 {
+    let dx = (min.x - p.x).max(0.0).max(p.x - max.x);
+    let dy = (min.y - p.y).max(0.0).max(p.y - max.y);
+    dx * dx + dy * dy
+}
+
+fn rects_overlap(a_min: Vector2, a_max: Vector2, b_min: Vector2, b_max: Vector2) -> bool {
+    a_min.x <= b_max.x && a_max.x >= b_min.x && a_min.y <= b_max.y && a_max.y >= b_min.y
 }
 
 fn units_in_rect(
@@ -114,11 +288,13 @@ fn units_in_rect(
         }
         let at = render_position(world, e, alpha);
         let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let y = visual_center(kind);
-        let Some(s) = world_to_window(camera, Vector3::new(at.x, y, at.z), win) else {
-            continue;
-        };
-        if s.x >= min.x && s.x <= max.x && s.y >= min.y && s.y <= max.y {
+        let boxes = unit_bounds(kind, Vector3::new(at.x, 0.0, at.z));
+        let overlaps = boxes
+            .into_iter()
+            .flatten()
+            .filter_map(|b| project_aabb(camera, b, win))
+            .any(|(bmin, bmax)| rects_overlap(min, max, bmin, bmax));
+        if overlaps {
             hits.push(e);
         }
     }
@@ -131,29 +307,40 @@ mod tests {
     use crate::config::{WINDOW_HEIGHT, WINDOW_WIDTH};
     use crate::sim::{commands::Command, components::Position, Sim};
 
+    fn win_size() -> Vector2 {
+        Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32)
+    }
+
     fn blank_input(mouse_pos: Vector2) -> FrameInput {
         FrameInput {
             mouse_pos,
-            window_size: Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32),
-            pan: Vector2::zero(),
-            scroll: 0.0,
-            left_pressed: false,
-            left_down: false,
-            left_released: false,
-            right_pressed: false,
-            shift_down: false,
-            debug_damage_pressed: false,
+            window_size: win_size(),
+            ..FrameInput::default()
         }
     }
 
-    fn drag_select_all(sel: &mut Selection, world: &World, cam: &GameCamera) {
-        let mut press = blank_input(Vector2::new(0.0, 0.0));
+    fn click_at(sel: &mut Selection, world: &World, cam: &GameCamera, pos: Vector2) {
+        let mut press = blank_input(pos);
         press.left_pressed = true;
         sel.update(&press, world, cam, 0.0);
 
-        let mut release = blank_input(Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32));
+        let mut release = blank_input(pos);
         release.left_released = true;
         sel.update(&release, world, cam, 0.0);
+    }
+
+    fn drag_select(sel: &mut Selection, world: &World, cam: &GameCamera, from: Vector2, to: Vector2) {
+        let mut press = blank_input(from);
+        press.left_pressed = true;
+        sel.update(&press, world, cam, 0.0);
+
+        let mut release = blank_input(to);
+        release.left_released = true;
+        sel.update(&release, world, cam, 0.0);
+    }
+
+    fn drag_select_all(sel: &mut Selection, world: &World, cam: &GameCamera) {
+        drag_select(sel, world, cam, Vector2::new(0.0, 0.0), win_size());
     }
 
     #[test]
@@ -211,5 +398,126 @@ mod tests {
         sel.selected.insert(s);
         sel.remove_group(&w, UnitKind::MediumTank, 0);
         assert!(sel.contains(s) && !sel.contains(t));
+    }
+
+    #[test]
+    fn zoomed_in_click_hits_body_edges_and_turret() {
+        let mut w = World::new();
+        let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0); // max zoom in
+
+        let win = win_size();
+        let center_px = world_to_window(&cam, Vector3::new(0.0, visual_center(UnitKind::HeavyTank), 0.0), win)
+            .expect("center projects");
+
+        // Points across the hull edge, front tracks, and turret top — all well beyond 10px from center
+        let sample_points = [
+            Vector3::new(-0.42, 0.15, 0.40), // front-left hull corner
+            Vector3::new(0.42, 0.50, -0.40), // back-right hull top
+            Vector3::new(0.0, 0.90, 0.0),    // top of turret
+            Vector3::new(0.0, 0.05, 0.45),   // bottom front edge
+        ];
+
+        for pt in sample_points {
+            let px = world_to_window(&cam, pt, win).expect("point projects");
+            let dx = px.x - center_px.x;
+            let dy = px.y - center_px.y;
+            assert!(
+                (dx * dx + dy * dy).sqrt() > 20.0,
+                "test point should be well outside the old 10px center radius"
+            );
+
+            let mut sel = Selection::new();
+            click_at(&mut sel, &w, &cam, px);
+            assert!(sel.contains(tank), "clicking zoomed-in tank at {:?} (screen {:?}) should select it", pt, px);
+        }
+
+        // Clicking empty ground far from the tank should deselect
+        let ground_px = world_to_window(&cam, Vector3::new(2.0, 0.0, 0.0), win).unwrap();
+        let mut sel = Selection::new();
+        sel.selected.insert(tank);
+        click_at(&mut sel, &w, &cam, ground_px);
+        assert!(!sel.contains(tank));
+    }
+
+    #[test]
+    fn zoomed_in_overlapping_units_click_picks_frontmost_only() {
+        let mut w = World::new();
+        // Camera looks north (-Z) from south (+Z), so larger Z is closer to the camera
+        let back = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: -0.6 }, LOCAL_PLAYER);
+        let front = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.2 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
+
+        let px = world_to_window(&cam, Vector3::new(0.0, 0.3, 0.2), win_size()).unwrap();
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, px);
+
+        assert_eq!(sel.sorted(), vec![front], "click should pick only the frontmost unit");
+        assert!(!sel.contains(back));
+    }
+
+    #[test]
+    fn zoomed_out_click_has_screen_space_forgiveness() {
+        let mut w = World::new();
+        let scout = w.spawn_unit(UnitKind::Scout, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 60.0); // max zoom out
+
+        let center = world_to_window(&cam, Vector3::new(0.0, visual_center(UnitKind::Scout), 0.0), win_size())
+            .unwrap();
+        // Click 6px off center (outside the tiny 6.5px scout mesh, inside forgiveness margin)
+        let near = Vector2::new(center.x + 6.0, center.y);
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, near);
+        assert!(sel.contains(scout), "clicking slightly next to a zoomed-out scout should still select it");
+    }
+
+    #[test]
+    fn click_selects_fast_moving_unit_that_leaves_cursor_before_release() {
+        let mut w = World::new();
+        let scout = w.spawn_unit(UnitKind::Scout, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
+
+        let px = world_to_window(&cam, Vector3::new(0.0, 0.3, 0.0), win_size()).unwrap();
+        let mut sel = Selection::new();
+
+        // Press directly on the scout
+        let mut press = blank_input(px);
+        press.left_pressed = true;
+        sel.update(&press, &w, &cam, 0.0);
+
+        // Scout moves away before mouse release
+        w.positions.insert(scout, Position { x: 1.5, z: 0.0 });
+        w.prev_positions.remove(scout);
+
+        let mut release = blank_input(px);
+        release.left_released = true;
+        sel.update(&release, &w, &cam, 0.0);
+
+        assert!(sel.contains(scout), "unit clicked on press should stay selected if it moved before release");
+    }
+
+    #[test]
+    fn drag_box_overlapping_zoomed_in_unit_edge_selects_it() {
+        let mut w = World::new();
+        let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
+
+        // Drag a small box over just the left edge of the zoomed-in tank (not enclosing its center)
+        let edge_px = world_to_window(&cam, Vector3::new(-0.45, 0.25, 0.0), win_size()).unwrap();
+        let mut sel = Selection::new();
+        drag_select(
+            &mut sel,
+            &w,
+            &cam,
+            Vector2::new(edge_px.x - 15.0, edge_px.y - 10.0),
+            Vector2::new(edge_px.x + 5.0, edge_px.y + 10.0),
+        );
+
+        assert!(sel.contains(tank), "dragging a box over part of a zoomed-in tank should select it");
     }
 }

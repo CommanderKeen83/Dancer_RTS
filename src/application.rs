@@ -145,11 +145,14 @@ impl Application {
     }
 
     fn handle_input(&self) -> FrameInput {
-        let mut pan = Vector2::zero();
-        if self.rl.is_key_down(KeyboardKey::KEY_W) { pan.y -= 1.0; }
-        if self.rl.is_key_down(KeyboardKey::KEY_S) { pan.y += 1.0; }
-        if self.rl.is_key_down(KeyboardKey::KEY_A) { pan.x -= 1.0; }
-        if self.rl.is_key_down(KeyboardKey::KEY_D) { pan.x += 1.0; }
+        let has_selection = !self.selection.is_empty();
+        let pan = pan_direction(
+            self.rl.is_key_down(KeyboardKey::KEY_W),
+            self.rl.is_key_down(KeyboardKey::KEY_S),
+            self.rl.is_key_down(KeyboardKey::KEY_A),
+            self.rl.is_key_down(KeyboardKey::KEY_D),
+            has_selection,
+        );
 
         FrameInput {
             mouse_pos: self.rl.get_mouse_position(),
@@ -166,6 +169,12 @@ impl Application {
             shift_down: self.rl.is_key_down(KeyboardKey::KEY_LEFT_SHIFT)
                 || self.rl.is_key_down(KeyboardKey::KEY_RIGHT_SHIFT),
             debug_damage_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_K),
+            action_move_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_M),
+            action_move_down: self.rl.is_key_down(KeyboardKey::KEY_M),
+            action_attack_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_A),
+            action_attack_down: self.rl.is_key_down(KeyboardKey::KEY_A),
+            action_patrol_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_P),
+            action_patrol_down: self.rl.is_key_down(KeyboardKey::KEY_P),
         }
     }
 
@@ -209,5 +218,30 @@ impl Application {
     fn render(&mut self) {
         let alpha = self.accumulator / TICK_DURATION;
         self.renderer.draw(&mut self.rl, &self.thread, &self.sim, alpha, &self.selection, &self.ui);
+    }
+}
+
+/// Computes camera pan direction from WASD. When a unit or group is selected, `A` is
+/// reserved for the Attack action hotkey instead of panning the camera left.
+fn pan_direction(w: bool, s: bool, a: bool, d: bool, has_selection: bool) -> Vector2 {
+    let mut pan = Vector2::zero();
+    if w { pan.y -= 1.0; }
+    if s { pan.y += 1.0; }
+    if !has_selection && a { pan.x -= 1.0; }
+    if d { pan.x += 1.0; }
+    pan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_a_pans_left_only_when_nothing_is_selected() {
+        assert_eq!(pan_direction(false, false, true, false, false), Vector2::new(-1.0, 0.0));
+        assert_eq!(pan_direction(false, false, true, false, true), Vector2::zero());
+        // Other pan directions still work while units are selected
+        assert_eq!(pan_direction(true, false, true, true, true), Vector2::new(1.0, -1.0));
+        assert_eq!(pan_direction(false, true, false, false, true), Vector2::new(0.0, 1.0));
     }
 }

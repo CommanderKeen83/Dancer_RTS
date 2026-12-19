@@ -406,6 +406,7 @@ pub struct Ui {
     stats: StatsView,           // last non-empty stats snapshot, kept while sliding out
     show_formations: bool,      // true when >1 unit is selected (cached while sliding out)
     active_formation: Option<FormationKind>, // active formation shared by selected units
+    has_selection: bool,        // true when 1+ units are currently selected
     interactive: bool,          // false while sliding out so stale cached groups aren't clickable
     pending_order: Option<PendingOrder>,
     shift_queuing: bool,
@@ -423,6 +424,7 @@ impl Ui {
             stats: StatsView::empty(),
             show_formations: false,
             active_formation: None,
+            has_selection: false,
             interactive: false,
             pending_order: None,
             shift_queuing: false,
@@ -463,7 +465,8 @@ impl Ui {
     ) {
         let suppressed = pending_order.is_some();
         self.pending_order = pending_order;
-        self.interactive = !selected.is_empty() && !suppressed;
+        self.has_selection = !selected.is_empty();
+        self.interactive = self.has_selection && !suppressed;
         if !selected.is_empty() {
             let groups = group_selection(selected, world);
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
@@ -530,8 +533,9 @@ impl Ui {
             && contains(self.layout(win).panel, mouse)
     }
 
-    /// Call once per frame, first. Returns a UI action if a widget was clicked,
-    /// and swallows presses that land on the panel. Releases pass through (see rule 2).
+    /// Call once per frame, first. Returns a UI action if a widget was clicked or an action
+    /// hotkey (M / A / P) was pressed while units are selected, and swallows mouse presses
+    /// that land on the panel. Releases pass through (see rule 2).
     pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
         let win = input.window_size;
         self.shift_queuing = input.shift_down;
@@ -539,11 +543,29 @@ impl Ui {
         self.hover_action = None;
         self.pressed_action = None;
 
-        if !self.wants_mouse(input.mouse_pos, win) {
-            return None;
+        let mut action = None;
+        if self.has_selection {
+            if input.action_move_down {
+                self.pressed_action = Some(0);
+            } else if input.action_attack_down {
+                self.pressed_action = Some(1);
+            } else if input.action_patrol_down {
+                self.pressed_action = Some(2);
+            }
+
+            if input.action_move_pressed {
+                action = Some(UiAction::Move);
+            } else if input.action_attack_pressed {
+                action = Some(UiAction::Attack);
+            } else if input.action_patrol_pressed {
+                action = Some(UiAction::Patrol);
+            }
         }
 
-        let mut action = None;
+        if !self.wants_mouse(input.mouse_pos, win) {
+            return action;
+        }
+
         if self.interactive {
             // 1. Portrait tiles (excludes any +N overflow tile)
             let tiles = self.rendered_portrait_tiles(win);
@@ -1084,14 +1106,9 @@ mod tests {
                 overflow_tile.y + overflow_tile.height * 0.5,
             ),
             window_size: win,
-            pan: Vector2::zero(),
-            scroll: 0.0,
             left_pressed: true,
             left_down: true,
-            left_released: false,
-            right_pressed: false,
-            shift_down: false,
-            debug_damage_pressed: false,
+            ..FrameInput::default()
         };
         assert_eq!(ui.handle_input(&mut click), None);
         assert!(!click.left_pressed);
@@ -1140,14 +1157,9 @@ mod tests {
         let make_click = |pos: Vector2| FrameInput {
             mouse_pos: pos,
             window_size: win,
-            pan: Vector2::zero(),
-            scroll: 0.0,
             left_pressed: true,
             left_down: true,
-            left_released: false,
-            right_pressed: false,
-            shift_down: false,
-            debug_damage_pressed: false,
+            ..FrameInput::default()
         };
 
         for (slot_idx, expected) in [
@@ -1169,6 +1181,62 @@ mod tests {
         assert_eq!(ui.handle_input(&mut input), None);
         assert_eq!(ui.hover_action, None);
         assert!(!input.left_pressed);
+    }
+
+    #[test]
+    fn action_hotkeys_trigger_only_when_units_are_selected() {
+        let win = Vector2::new(1280.0, 720.0);
+        let map_pos = Vector2::new(640.0, 200.0); // over the map, outside the panel
+        let mut w = World::new();
+        let u1 = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        let u2 = w.spawn_unit(UnitKind::MediumTank, Position { x: -9.5, z: -8.5 }, 0);
+
+        let key_input = |m: bool, a: bool, p: bool| FrameInput {
+            mouse_pos: map_pos,
+            window_size: win,
+            action_move_pressed: m,
+            action_move_down: m,
+            action_attack_pressed: a,
+            action_attack_down: a,
+            action_patrol_pressed: p,
+            action_patrol_down: p,
+            ..FrameInput::default()
+        };
+
+        let mut ui = Ui::new();
+
+        // Nothing selected: M, A, P do nothing
+        for (m, a, p) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let mut input = key_input(m, a, p);
+            assert_eq!(ui.handle_input(&mut input), None);
+            assert_eq!(ui.pressed_action, None);
+        }
+
+        // Single unit selected: M -> Move, A -> Attack, P -> Patrol (even with cursor on map)
+        ui.update(1.0 / 60.0, &[u1], &w, false, None);
+        for (m, a, p, expected, slot) in [
+            (true, false, false, UiAction::Move, 0),
+            (false, true, false, UiAction::Attack, 1),
+            (false, false, true, UiAction::Patrol, 2),
+        ] {
+            let mut input = key_input(m, a, p);
+            assert_eq!(ui.handle_input(&mut input), Some(expected));
+            assert_eq!(ui.pressed_action, Some(slot));
+        }
+
+        // Group of units selected: M, A, P all still work
+        ui.update(1.0 / 60.0, &[u1, u2], &w, false, None);
+        let mut input = key_input(false, true, false);
+        assert_eq!(ui.handle_input(&mut input), Some(UiAction::Attack));
+        assert_eq!(ui.pressed_action, Some(1));
+
+        // Selection emptied (panel sliding out): M, A, P immediately stop firing
+        ui.update(1.0 / 60.0, &[], &w, false, None);
+        for (m, a, p) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let mut input = key_input(m, a, p);
+            assert_eq!(ui.handle_input(&mut input), None);
+            assert_eq!(ui.pressed_action, None);
+        }
     }
 
     #[test]
@@ -1206,14 +1274,10 @@ mod tests {
         let mut click = FrameInput {
             mouse_pos: tank_center,
             window_size: win,
-            pan: Vector2::zero(),
             scroll: 1.0,
             left_pressed: true,
             left_down: true,
-            left_released: false,
-            right_pressed: false,
-            shift_down: false,
-            debug_damage_pressed: false,
+            ..FrameInput::default()
         };
         assert_eq!(
             ui.handle_input(&mut click),
@@ -1466,14 +1530,9 @@ mod tests {
         let make_click = |pos: Vector2| FrameInput {
             mouse_pos: pos,
             window_size: win,
-            pan: Vector2::zero(),
-            scroll: 0.0,
             left_pressed: true,
             left_down: true,
-            left_released: false,
-            right_pressed: false,
-            shift_down: false,
-            debug_damage_pressed: false,
+            ..FrameInput::default()
         };
 
         // Single unit: bottom 3 slots stay empty and unclickable

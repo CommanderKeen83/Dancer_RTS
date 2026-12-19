@@ -22,13 +22,52 @@ fn look(kind: UnitKind) -> Look {
     }
 }
 
+/// World-space axis-aligned bounding box.
+#[derive(Clone, Copy, Debug)]
+pub struct Aabb {
+    pub min: Vector3,
+    pub max: Vector3,
+}
+
+impl Aabb {
+    pub fn corners(self) -> [Vector3; 8] {
+        let (mn, mx) = (self.min, self.max);
+        [
+            Vector3::new(mn.x, mn.y, mn.z),
+            Vector3::new(mx.x, mn.y, mn.z),
+            Vector3::new(mn.x, mx.y, mn.z),
+            Vector3::new(mx.x, mx.y, mn.z),
+            Vector3::new(mn.x, mn.y, mx.z),
+            Vector3::new(mx.x, mn.y, mx.z),
+            Vector3::new(mn.x, mx.y, mx.z),
+            Vector3::new(mx.x, mx.y, mx.z),
+        ]
+    }
+}
+
+/// World-space bounding boxes matching the cubes drawn by `draw_unit_model`
+/// (body, plus optional turret).
+pub fn unit_bounds(kind: UnitKind, ground: Vector3) -> [Option<Aabb>; 2] {
+    let l = look(kind);
+    let (bw, bh, bd) = l.body;
+    let body = Aabb {
+        min: Vector3::new(ground.x - bw / 2.0, ground.y, ground.z - bd / 2.0),
+        max: Vector3::new(ground.x + bw / 2.0, ground.y + bh, ground.z + bd / 2.0),
+    };
+    let turret = l.turret.map(|(tw, th, td)| Aabb {
+        min: Vector3::new(ground.x - tw / 2.0, ground.y + bh, ground.z - td / 2.0),
+        max: Vector3::new(ground.x + tw / 2.0, ground.y + bh + th, ground.z + td / 2.0),
+    });
+    [Some(body), turret]
+}
+
 /// Visual height of a unit, used to frame the portrait camera.
 pub fn model_height(kind: UnitKind) -> f32 {
     let l = look(kind);
     l.body.1 + l.turret.map_or(0.0, |t| t.1)
 }
 
-/// Height at which selection projects a unit's screen position.
+/// Height at which selection projects a unit's center for tie-breaking.
 pub fn visual_center(kind: UnitKind) -> f32 {
     model_height(kind) / 2.0
 }

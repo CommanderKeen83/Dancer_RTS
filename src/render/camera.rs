@@ -106,9 +106,9 @@ impl GameCamera {
         Some(Vector2::new((ndc_x + 1.0) * 0.5 * w, (1.0 - ndc_y) * 0.5 * h))
     }
 
-    /// Pixel in a `w` x `h` render target -> point on the ground plane (y = 0).
-    /// None if the ray doesn't hit the ground (pointing at or above the horizon).
-    pub fn ground_point(&self, px: Vector2, w: f32, h: f32) -> Option<Vector3> {
+    /// Pixel in a `w` x `h` render target -> world-space ray from the camera through that pixel.
+    /// Exact inverse of `project()`.
+    pub fn ray(&self, px: Vector2, w: f32, h: f32) -> PickRay {
         let cam = self.to_raylib();
         let fwd = normalize(sub(cam.target, cam.position));
         let right = normalize(cross(fwd, cam.up));
@@ -118,26 +118,45 @@ impl GameCamera {
         let ndc_x = px.x / w * 2.0 - 1.0;
         let ndc_y = 1.0 - px.y / h * 2.0;
 
-        // Exact inverse of project(): direction of the ray through this pixel
-        let dir = Vector3::new(
+        let dir = normalize(Vector3::new(
             fwd.x + right.x * ndc_x * (w / h) / f + up.x * ndc_y / f,
             fwd.y + right.y * ndc_x * (w / h) / f + up.y * ndc_y / f,
             fwd.z + right.z * ndc_x * (w / h) / f + up.z * ndc_y / f,
-        );
+        ));
+        PickRay { origin: cam.position, dir }
+    }
 
-        if dir.y >= -1e-6 {
+    /// Pixel in a `w` x `h` render target -> point on the ground plane (y = 0).
+    /// None if the ray doesn't hit the ground (pointing at or above the horizon).
+    pub fn ground_point(&self, px: Vector2, w: f32, h: f32) -> Option<Vector3> {
+        let ray = self.ray(px, w, h);
+        if ray.dir.y >= -1e-6 {
             return None;
         }
-        let t = -cam.position.y / dir.y;
+        let t = -ray.origin.y / ray.dir.y;
         if t <= 0.0 {
             return None;
         }
         Some(Vector3::new(
-            cam.position.x + dir.x * t,
+            ray.origin.x + ray.dir.x * t,
             0.0,
-            cam.position.z + dir.z * t,
+            ray.origin.z + ray.dir.z * t,
         ))
     }
+
+    #[cfg(test)]
+    pub fn set_view(&mut self, focus: Vector3, distance: f32) {
+        self.focus = focus;
+        self.distance = distance;
+        self.target_distance = distance;
+    }
+}
+
+/// Normalized ray in world space cast from the camera through a screen pixel.
+#[derive(Clone, Copy, Debug)]
+pub struct PickRay {
+    pub origin: Vector3,
+    pub dir: Vector3,
 }
 
 fn sub(a: Vector3, b: Vector3) -> Vector3 {
@@ -162,6 +181,39 @@ fn normalize(a: Vector3) -> Vector3 {
 mod tests {
     use super::*;
     use crate::sim::map::generate::test_map;
+
+    #[test]
+    fn ray_and_project_are_inverses() {
+        let w = INTERNAL_WIDTH as f32;
+        let h = INTERNAL_HEIGHT as f32;
+        for dist in [MIN_DIST, 30.0, MAX_DIST] {
+            let mut cam = GameCamera::new();
+            cam.set_view(Vector3::new(3.0, 0.0, -4.0), dist);
+            for px in [
+                Vector2::new(160.0, 90.0),
+                Vector2::new(40.5, 25.5),
+                Vector2::new(295.25, 155.75),
+            ] {
+                let ray = cam.ray(px, w, h);
+                let len = dot(ray.dir, ray.dir).sqrt();
+                assert!((len - 1.0).abs() < 1e-5, "ray dir should be normalized");
+                let p = Vector3::new(
+                    ray.origin.x + ray.dir.x * 12.0,
+                    ray.origin.y + ray.dir.y * 12.0,
+                    ray.origin.z + ray.dir.z * 12.0,
+                );
+                let back = cam.project(p, w, h).expect("point along ray should project");
+                assert!(
+                    (back.x - px.x).abs() < 1e-3 && (back.y - px.y).abs() < 1e-3,
+                    "dist={dist}: projected ({}, {}) != ({}, {})",
+                    back.x,
+                    back.y,
+                    px.x,
+                    px.y
+                );
+            }
+        }
+    }
 
     #[test]
     fn top_and_bottom_bounds_have_equal_screen_margin() {

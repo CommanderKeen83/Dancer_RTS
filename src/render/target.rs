@@ -36,6 +36,10 @@ impl Viewport {
         Self { scale, offset }
     }
 
+    pub fn scale(&self) -> i32 {
+        self.scale
+    }
+
     /// Where the upscaled image lands in the window.
     pub fn dest_rect(&self) -> Rectangle {
         Rectangle::new(
