@@ -481,7 +481,7 @@ fn find_nearest_enemy(
     let mut best: Option<(Entity, Position, f32)> = None;
 
     for (e, &epos) in w.positions.iter() {
-        if !is_valid_enemy(w, e, shooter_owner) {
+        if !is_valid_enemy(w, e, shooter_owner) || !w.is_unit_visible_to(shooter_owner, e) {
             continue;
         }
         let dx = epos.x - from.x;

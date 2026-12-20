@@ -32,7 +32,7 @@ impl Application {
         rl.set_target_fps(144);
 
         let sim = Sim::new();
-        let renderer = Renderer::new(&mut rl, &thread, &sim.world.map);
+        let renderer = Renderer::new(&mut rl, &thread, &sim.world.map, sim.world.fog.local());
 
         Application {
             rl,

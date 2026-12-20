@@ -2,6 +2,7 @@ pub mod commands;
 pub mod components;
 pub mod defs;
 pub mod ecs;
+pub mod fog;
 pub mod formation;
 pub mod map;
 pub mod pathfinding;
@@ -12,17 +13,20 @@ pub mod systems;
 use std::collections::BTreeMap;
 use std::f32::consts::FRAC_PI_2;
 
+use crate::config::LOCAL_PLAYER;
 use commands::Command;
 use components::*;
 use defs::{UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
+use fog::FogOfWar;
 use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
 use map::Map;
 use projectile::{ImpactEffect, Projectile};
-use systems::{cleanup, combat, formation as formation_sys, movement, routing, separation};
+use systems::{cleanup, combat, fog as fog_sys, formation as formation_sys, movement, routing, separation};
 
 pub struct World {
     pub map: Map,
+    pub fog: FogOfWar,
     pub entities: Entities,
     pub positions: SparseSet<Position>,
     pub prev_positions: SparseSet<PrevPosition>,
@@ -49,9 +53,12 @@ pub struct World {
 
 impl World {
     pub fn new() -> Self {
+        let map = Map::from_rtsm(include_bytes!("../assets/map.rtsmap"))
+            .expect("bundled map failed to load");
+        let fog = FogOfWar::new(&map);
         Self {
-            map: Map::from_rtsm(include_bytes!("../assets/map.rtsmap"))
-                .expect("bundled map failed to load"),
+            map,
+            fog,
             entities: Entities::new(),
             positions: SparseSet::new(),
             prev_positions: SparseSet::new(),
@@ -99,6 +106,7 @@ impl World {
         self.kinds.insert(e, kind);
         self.healths.insert(e, Health { current: def.max_hp, max: def.max_hp });
         self.radii.insert(e, Radius(def.radius));
+        self.fog.reveal_for(owner, &self.map, pos, def.vision_range);
         e
     }
 
@@ -254,6 +262,29 @@ impl World {
             }
         }
     }
+
+    /// True if world position `pos` is currently within visible range of at least one unit owned by `viewer`.
+    pub fn is_pos_visible_to(&self, viewer: u8, pos: Position) -> bool {
+        self.fog.is_visible(viewer, &self.map, pos)
+    }
+
+    /// True if `e` is alive and visible to `viewer` (own units are always visible; others require active vision).
+    pub fn is_unit_visible_to(&self, viewer: u8, e: Entity) -> bool {
+        if !self.entities.is_alive(e) {
+            return false;
+        }
+        if self.owners.get(e).map(|o| o.0) == Some(viewer) {
+            return true;
+        }
+        self.positions
+            .get(e)
+            .is_some_and(|&p| self.fog.is_visible(viewer, &self.map, p))
+    }
+
+    /// Convenience helper for local-player rendering, selection, and targeting checks.
+    pub fn is_unit_visible_to_local(&self, e: Entity) -> bool {
+        self.is_unit_visible_to(LOCAL_PLAYER, e)
+    }
 }
 
 pub struct Sim {
@@ -311,6 +342,7 @@ impl Sim {
         separation::separation(&mut self.world);
         combat::update_projectiles(&mut self.world);
         cleanup::cleanup(&mut self.world);
+        fog_sys::update_fog(&mut self.world);
 
         self.tick_count += 1;
     }

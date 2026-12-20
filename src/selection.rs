@@ -189,7 +189,9 @@ fn pick_unit_matching(
     let mut best: Option<(Entity, f32, f32)> = None;
 
     for (e, _) in world.positions.iter() {
-        if !world.owners.get(e).is_some_and(|o| owner_matches(o.0)) {
+        if !world.is_unit_visible_to_local(e)
+            || !world.owners.get(e).is_some_and(|o| owner_matches(o.0))
+        {
             continue;
         }
         let at = render_position(world, e, alpha);
@@ -242,7 +244,9 @@ fn ray_pick_unit(
 ) -> Option<Entity> {
     let mut best: Option<(Entity, f32)> = None;
     for (e, _) in world.positions.iter() {
-        if !world.owners.get(e).is_some_and(|o| owner_matches(o.0)) {
+        if !world.is_unit_visible_to_local(e)
+            || !world.owners.get(e).is_some_and(|o| owner_matches(o.0))
+        {
             continue;
         }
         let at = render_position(world, e, alpha);
@@ -648,5 +652,30 @@ mod tests {
 
         assert!(sel.contains(tank), "cancelled drag release must not clear existing selection");
         assert!(sel.drag_rect().is_none());
+    }
+
+    #[test]
+    fn pick_enemy_ignores_enemies_hidden_in_fog_of_war() {
+        let mut w = flat_world();
+        let enemy = w.spawn_unit(UnitKind::HeavyTank, Position { x: 2.0, z: 0.0 }, 1);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(2.0, 0.0, 0.0), 14.0);
+        let win = win_size();
+        let enemy_px = world_to_window(&cam, Vector3::new(2.0, 0.4, 0.0), win).unwrap();
+
+        // Phase 1 (black fog): no local unit nearby -> enemy cannot be picked
+        assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, enemy_px), None);
+        assert_eq!(pick_any_unit_at(&w, &cam, win, 0.0, enemy_px), None);
+
+        // Visible: local unit enters range -> enemy CAN be picked
+        let scout = w.spawn_unit(UnitKind::Scout, Position { x: -2.0, z: 0.0 }, LOCAL_PLAYER);
+        assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, enemy_px), Some(enemy));
+        assert_eq!(pick_any_unit_at(&w, &cam, win, 0.0, enemy_px), Some(enemy));
+
+        // Phase 2 (grey explored fog): scout leaves -> enemy cannot be picked again
+        w.despawn(scout);
+        crate::sim::systems::fog::update_fog(&mut w);
+        assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, enemy_px), None);
+        assert_eq!(pick_any_unit_at(&w, &cam, win, 0.0, enemy_px), None);
     }
 }

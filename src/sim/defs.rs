@@ -38,6 +38,7 @@ pub struct UnitDef {
     pub max_hp: i32,
     pub speed: f32,              // world units per second
     pub radius: f32,             // gameplay radius, must be <= 0.5 (pathfinder walks tile centers)
+    pub vision_range: f32,       // fog-of-war sight radius in world units
     pub turn_speed: Option<f32>, // radians per second; None for agile units that don't rotate
     pub anchor_time: Option<f32>,// seconds to deploy ground anchors before firing; None if mobile-firing
     pub weapon: Option<WeaponDef>,
@@ -72,6 +73,7 @@ impl UnitKind {
                 max_hp: 60,
                 speed: 5.0,
                 radius: 0.35,
+                vision_range: 15.0,
                 turn_speed: None,
                 anchor_time: None,
                 weapon: None,
@@ -81,6 +83,7 @@ impl UnitKind {
                 max_hp: 100,
                 speed: 3.2,
                 radius: 0.35,
+                vision_range: 10.0,
                 turn_speed: None,
                 anchor_time: None,
                 weapon: None,
@@ -90,6 +93,7 @@ impl UnitKind {
                 max_hp: 120,
                 speed: 4.0,
                 radius: 0.45,
+                vision_range: 11.0,
                 turn_speed: Some(8.0),
                 anchor_time: None,
                 weapon: Some(WeaponDef {
@@ -113,6 +117,7 @@ impl UnitKind {
                 max_hp: 150,
                 speed: 1.0,
                 radius: 0.5,
+                vision_range: 10.0,
                 turn_speed: Some(2.5),
                 anchor_time: Some(5.0),
                 weapon: Some(WeaponDef {
@@ -136,6 +141,7 @@ impl UnitKind {
                 max_hp: 200,
                 speed: 2.5,
                 radius: 0.5,
+                vision_range: 11.5,
                 turn_speed: Some(5.5),
                 anchor_time: None,
                 weapon: Some(WeaponDef {
@@ -159,6 +165,7 @@ impl UnitKind {
                 max_hp: 360,
                 speed: 1.6,
                 radius: 0.5,
+                vision_range: 12.0,
                 turn_speed: Some(4.0),
                 anchor_time: None,
                 weapon: Some(WeaponDef {
@@ -195,7 +202,7 @@ mod tests {
                 "{}",
                 d.name
             );
-            assert!(d.max_hp > 0 && d.speed > 0.0, "{}", d.name);
+            assert!(d.max_hp > 0 && d.speed > 0.0 && d.vision_range > 0.0, "{}", d.name);
             assert!(d.turn_speed.is_none_or(|ts| ts > 0.0), "{}", d.name);
             assert!(d.anchor_time.is_none_or(|t| t > 0.0), "{}", d.name);
             if let Some(w) = d.weapon {
@@ -206,6 +213,21 @@ mod tests {
             }
         }
         assert!(SEPARATION_CELL >= 2.0 * MAX_UNIT_RADIUS);
+    }
+
+    #[test]
+    fn scout_has_the_largest_vision_range() {
+        let scout_vision = UnitKind::Scout.def().vision_range;
+        for kind in UnitKind::ALL {
+            if kind != UnitKind::Scout {
+                assert!(
+                    scout_vision > kind.def().vision_range,
+                    "Scout ({scout_vision}) should see farther than {:?} ({})",
+                    kind,
+                    kind.def().vision_range
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,0 +1,132 @@
+use crate::sim::World;
+
+/// Recomputes current-tick Fog of War visibility for all players.
+/// Previously visible cells transition to `Explored` ("grey blanket"),
+/// and every alive unit reveals a circle of `Visible` cells around its position.
+pub fn update_fog(w: &mut World) {
+    w.fog.sync_map(&w.map);
+    w.fog.demote_all_visible_to_explored();
+
+    for (e, &pos) in w.positions.iter() {
+        if !w.entities.is_alive(e) {
+            continue;
+        }
+        let Some(owner) = w.owners.get(e).map(|o| o.0) else {
+            continue;
+        };
+        let Some(&kind) = w.kinds.get(e) else {
+            continue;
+        };
+        w.fog.reveal_for(owner, &w.map, pos, kind.def().vision_range);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LOCAL_PLAYER;
+    use crate::sim::commands::Command;
+    use crate::sim::components::Position;
+    use crate::sim::defs::UnitKind;
+    use crate::sim::fog::FogState;
+    use crate::sim::{Sim, World};
+
+    fn empty_sim() -> Sim {
+        let mut sim = Sim::new();
+        let all: Vec<_> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+        sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
+        sim
+    }
+
+    #[test]
+    fn moving_unit_reveals_new_areas_and_leaves_grey_explored_trail() {
+        let mut sim = empty_sim();
+        let start = Position { x: -20.5, z: -20.5 };
+        let dest = Position { x: 10.5, z: -20.5 };
+        let scout = sim.world.spawn_unit(UnitKind::Scout, start, LOCAL_PLAYER);
+
+        // Start is visible; distant destination is undiscovered (black blanket)
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, start), FogState::Visible);
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, dest), FogState::Unexplored);
+
+        sim.push_command(Command::Move { units: vec![scout], target: dest, append: false });
+        for _ in 0..200 {
+            sim.tick();
+        }
+
+        // Now at destination: destination is Visible, old start is Explored (grey blanket), far south is still Unexplored
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, dest), FogState::Visible);
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, start), FogState::Explored);
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, Position { x: 20.5, z: 20.5 }),
+            FogState::Unexplored
+        );
+    }
+
+    #[test]
+    fn dead_unit_no_longer_provides_vision_but_keeps_area_explored() {
+        let mut sim = empty_sim();
+        let pos = Position { x: -10.5, z: -8.5 };
+        let unit = sim.world.spawn_unit(UnitKind::Soldier, pos, LOCAL_PLAYER);
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, pos), FogState::Visible);
+
+        sim.push_command(Command::DebugDamage { units: vec![unit], amount: 500 });
+        sim.tick();
+
+        assert!(!sim.world.entities.is_alive(unit));
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, pos),
+            FogState::Explored,
+            "destroyed unit's area should turn to grey explored fog, not stay visible or revert to black"
+        );
+    }
+
+    #[test]
+    fn enemies_are_hidden_in_black_and_grey_fog_and_visible_in_sight_range() {
+        let mut sim = empty_sim();
+        let enemy_pos = Position { x: 10.5, z: -20.5 };
+        let enemy = sim.world.spawn_unit(UnitKind::MediumTank, enemy_pos, 1);
+
+        // 1. Enemy alone in unexplored black fog -> NOT visible to local player
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Unexplored);
+        assert!(!sim.world.is_unit_visible_to_local(enemy));
+
+        // 2. Spawn a friendly scout within vision range -> enemy becomes visible
+        let scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: 0.5, z: -20.5 }, LOCAL_PLAYER);
+        sim.tick();
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Visible);
+        assert!(sim.world.is_unit_visible_to_local(enemy));
+
+        // 3. Scout retreats out of vision range -> enemy's tile becomes grey Explored, enemy is hidden again
+        sim.world.positions.insert(scout, Position { x: -20.5, z: -20.5 });
+        update_fog(&mut sim.world);
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Explored);
+        assert!(!sim.world.is_unit_visible_to_local(enemy));
+    }
+
+    #[test]
+    fn starting_sim_hides_enemies_until_scouted_and_reveals_own_units() {
+        let sim = Sim::new();
+        for (e, _) in sim.world.positions.iter() {
+            let owner = sim.world.owners.get(e).unwrap().0;
+            if owner == LOCAL_PLAYER {
+                assert!(sim.world.is_unit_visible_to_local(e), "own units must be visible at start");
+            } else {
+                assert!(
+                    !sim.world.is_unit_visible_to_local(e),
+                    "starting enemies should be concealed in fog of war until discovered"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn world_unit_visibility_always_returns_true_for_own_units() {
+        let mut w = World::new();
+        let own = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, LOCAL_PLAYER);
+        assert!(w.is_unit_visible_to_local(own));
+    }
+}

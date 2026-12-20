@@ -1,4 +1,5 @@
 pub mod camera;
+pub mod fog;
 pub mod portrait;
 pub mod projectiles;
 pub mod target;
@@ -9,7 +10,7 @@ use sola_raylib::prelude::*;
 
 use crate::config::*;
 use crate::selection::Selection;
-use crate::sim::{map::Map, Sim};
+use crate::sim::{fog::FogGrid, map::Map, Sim};
 use crate::ui::{PendingOrder, Ui};
 
 use camera::{GameCamera, PickRay};
@@ -57,11 +58,16 @@ pub fn viewport_scale(win: Vector2) -> f32 {
 }
 
 impl Renderer {
-    pub fn new(rl: &mut RaylibHandle, thread: &RaylibThread, map: &Map) -> Renderer {
+    pub fn new(
+        rl: &mut RaylibHandle,
+        thread: &RaylibThread,
+        map: &Map,
+        initial_fog: &FogGrid,
+    ) -> Renderer {
         Renderer {
             camera: GameCamera::new(),
             target: LowResTarget::new(rl, thread),
-            terrain: TerrainRenderer::new(rl, thread, map),
+            terrain: TerrainRenderer::new(rl, thread, map, initial_fog),
             portraits: PortraitSet::new(rl, thread),
         }
     }
@@ -94,10 +100,12 @@ impl Renderer {
         let win = Vector2::new(rl_w as f32, rl_h as f32);
         let mouse = rl.get_mouse_position();
         let time = rl.get_time() as f32;
+        let dt = rl.get_frame_time().min(0.25);
         let viewport = Viewport::new(rl_w, rl_h);
         let cam = self.camera.to_raylib();
         let rendered_groups = ui.rendered_portrait_groups(win);
         self.portraits.ensure_small(rl, thread, rendered_groups.len());
+        self.terrain.update_fog(sim.world.fog.local(), dt);
 
         let mut d = rl.begin_drawing(thread);
 

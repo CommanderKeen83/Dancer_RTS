@@ -335,6 +335,9 @@ pub fn draw_units(
     hovered: Option<(UnitKind, u8)>,
 ) {
     for (e, _) in world.positions.iter() {
+        if !world.is_unit_visible_to_local(e) {
+            continue;
+        }
         let at = render_position(world, e, alpha);
         let yaw = render_facing(world, e, alpha);
         let is_selected = selection.contains(e);
@@ -493,7 +496,7 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
                 d3.draw_cube(Vector3::new(gpos.x, y, gpos.z), 0.24, 0.12, 0.24, attack_color);
             }
             crate::sim::components::AttackTarget::Unit(enemy) => {
-                if world.entities.is_alive(enemy) {
+                if world.is_unit_visible_to_local(enemy) {
                     let epos = render_position(world, enemy, alpha);
                     let to = (epos.x, epos.z);
                     let dx = to.0 - from.0;

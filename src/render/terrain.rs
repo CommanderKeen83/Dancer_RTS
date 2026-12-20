@@ -1,6 +1,9 @@
+use sola_raylib::ffi;
 use sola_raylib::prelude::*;
 
 use crate::config::TILE_SIZE;
+use crate::render::fog::FogGpu;
+use crate::sim::fog::FogGrid;
 use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
 
 const CHUNK_TILES: i32 = 16; // 16*16*4 = 1024 vertices per chunk, far below the u16 limit
@@ -10,6 +13,7 @@ const _: () = assert!((CHUNK_TILES * CHUNK_TILES * 4) as usize <= u16::MAX as us
 pub struct ChunkGeometry {
     pub vertices: Vec<Vector3>,
     pub normals: Vec<Vector3>,
+    pub texcoords: Vec<Vector2>,
     pub colors: Vec<Color>,
     pub indices: Vec<u16>,
 }
@@ -32,6 +36,7 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
     let mut g = ChunkGeometry {
         vertices: vec![],
         normals: vec![],
+        texcoords: vec![],
         colors: vec![],
         indices: vec![],
     };
@@ -42,6 +47,8 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
     let (sun_x, sun_y, sun_z) = sun_dir();
     let min_h = map.min_height();
     let height_span = map.max_height() - min_h;
+    let inv_w = 1.0 / map.width().max(1) as f32;
+    let inv_d = 1.0 / map.depth().max(1) as f32;
 
     for tz in z0..(z0 + CHUNK_TILES).min(map.depth() as i32) {
         for tx in x0..(x0 + CHUNK_TILES).min(map.width() as i32) {
@@ -73,6 +80,11 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
             };
             let color = shade_color(tile_color(kind, t), diffuse * elev_boost);
 
+            let u0 = tx as f32 * inv_w;
+            let u1 = (tx + 1) as f32 * inv_w;
+            let v0 = tz as f32 * inv_d;
+            let v1 = (tz + 1) as f32 * inv_d;
+
             let base = g.vertices.len() as u16;
             g.vertices.extend([
                 Vector3::new(c.x - h, h00, c.z - h),
@@ -81,6 +93,12 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
                 Vector3::new(c.x + h, h10, c.z - h),
             ]);
             g.normals.extend([normal; 4]);
+            g.texcoords.extend([
+                Vector2::new(u0, v0),
+                Vector2::new(u0, v1),
+                Vector2::new(u1, v1),
+                Vector2::new(u1, v0),
+            ]);
             g.colors.extend([color; 4]);
             g.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -90,23 +108,57 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
 
 pub struct TerrainRenderer {
     chunks: Vec<Model>,
+    default_shader: Option<ffi::Shader>,
+    default_texture: Option<ffi::Texture2D>,
+    fog: FogGpu,
 }
 
 impl TerrainRenderer {
-    pub fn new(rl: &mut RaylibHandle, thread: &RaylibThread, map: &Map) -> Self {
+    pub fn new(
+        rl: &mut RaylibHandle,
+        thread: &RaylibThread,
+        map: &Map,
+        initial_fog: &FogGrid,
+    ) -> Self {
+        let fog = FogGpu::new(rl, thread, initial_fog);
         let chunks_x = (map.width() as i32 + CHUNK_TILES - 1) / CHUNK_TILES;
         let chunks_z = (map.depth() as i32 + CHUNK_TILES - 1) / CHUNK_TILES;
 
         let mut chunks = Vec::new();
+        let mut default_shader = None;
+        let mut default_texture = None;
+
         for cz in 0..chunks_z {
             for cx in 0..chunks_x {
                 let g = build_chunk(map, cx, cz);
                 if !g.vertices.is_empty() {
-                    chunks.push(upload(rl, thread, &g));
+                    let mut model = upload(rl, thread, &g);
+                    if let Some(mat) = model.materials_mut().first_mut() {
+                        if default_shader.is_none() {
+                            let raw_mat = mat.as_mut();
+                            default_shader = Some(raw_mat.shader);
+                            default_texture = Some(unsafe {
+                                (*raw_mat.maps.add(MaterialMapIndex::MATERIAL_MAP_ALBEDO as usize))
+                                    .texture
+                            });
+                        }
+                        mat.set_material_texture(
+                            MaterialMapIndex::MATERIAL_MAP_ALBEDO,
+                            fog.texture(),
+                        );
+                        if let Some(shader) = fog.shader() {
+                            mat.as_mut().shader = *shader.as_ref();
+                        }
+                    }
+                    chunks.push(model);
                 }
             }
         }
-        Self { chunks }
+        Self { chunks, default_shader, default_texture, fog }
+    }
+
+    pub fn update_fog(&mut self, fog_grid: &FogGrid, dt: f32) {
+        self.fog.sync(fog_grid, dt);
     }
 
     pub fn draw(&self, d3: &mut impl RaylibDraw3D) {
@@ -116,19 +168,47 @@ impl TerrainRenderer {
     }
 }
 
+impl Drop for TerrainRenderer {
+    fn drop(&mut self) {
+        // Restore default shader and texture before chunk `Model`s drop so Raylib's
+        // `UnloadModel` never double-unloads the shared FogGpu texture or shader.
+        for model in &mut self.chunks {
+            if let Some(mat) = model.materials_mut().first_mut() {
+                if let Some(tex) = self.default_texture {
+                    unsafe {
+                        ffi::SetMaterialTexture(
+                            mat.as_mut(),
+                            MaterialMapIndex::MATERIAL_MAP_ALBEDO as i32,
+                            tex,
+                        );
+                    }
+                }
+                if let Some(shader) = self.default_shader {
+                    mat.as_mut().shader = shader;
+                }
+            }
+        }
+    }
+}
+
 /// The only function that touches the mesh API. If Sola-Raylib differs, only this changes.
 fn upload(rl: &mut RaylibHandle, thread: &RaylibThread, g: &ChunkGeometry) -> Model {
-    use sola_raylib::ffi;
-
     let mut vertices = Vec::with_capacity(g.vertices.len() * 3);
     let mut normals = Vec::with_capacity(g.normals.len() * 3);
+    let mut texcoords = Vec::with_capacity(g.texcoords.len() * 2);
     let mut colors = Vec::with_capacity(g.colors.len() * 4);
-    for ((v, n), c) in g.vertices.iter().zip(g.normals.iter()).zip(g.colors.iter()) {
+    for (((v, n), uv), c) in g
+        .vertices
+        .iter()
+        .zip(g.normals.iter())
+        .zip(g.texcoords.iter())
+        .zip(g.colors.iter())
+    {
         vertices.extend([v.x, v.y, v.z]);
         normals.extend([n.x, n.y, n.z]);
+        texcoords.extend([uv.x, uv.y]);
         colors.extend([c.r, c.g, c.b, c.a]);
     }
-    let texcoords = vec![0.0f32; g.vertices.len() * 2];
 
     unsafe {
         let mut raw: ffi::Mesh = std::mem::zeroed();
@@ -200,11 +280,18 @@ mod tests {
 
     #[test]
     fn full_chunk_has_four_vertices_and_six_indices_per_tile() {
-        let g = build_chunk(&test_map(), 0, 0);
+        let map = test_map();
+        let g = build_chunk(&map, 0, 0);
         assert_eq!(g.vertices.len(), 16 * 16 * 4);
         assert_eq!(g.normals.len(), g.vertices.len());
+        assert_eq!(g.texcoords.len(), g.vertices.len());
         assert_eq!(g.colors.len(), g.vertices.len());
         assert_eq!(g.indices.len(), 16 * 16 * 6);
+        // Chunk (0, 0) covers the northwest quarter of the 32x32 map: UVs in [0.0, 0.5]
+        for uv in &g.texcoords {
+            assert!(uv.x >= 0.0 && uv.x <= 0.5 + 1e-6);
+            assert!(uv.y >= 0.0 && uv.y <= 0.5 + 1e-6);
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use sola_raylib::prelude::*;
 
+use crate::config::LOCAL_PLAYER;
+use crate::sim::components::Position;
 use crate::sim::defs::ProjectileKind;
 use crate::sim::projectile::{ImpactEffect, Projectile, Vec3};
 use crate::sim::World;
@@ -52,32 +54,38 @@ fn style(kind: ProjectileKind) -> ShellStyle {
     }
 }
 
-/// Draws all active projectiles, their colored trails, and splash impact bursts.
+/// Draws all active projectiles, their colored trails, and splash impact bursts
+/// that occur inside the local player's visible Fog of War range.
 pub fn draw_projectiles(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32) {
     for p in &world.projectiles {
-        draw_projectile(d3, p, alpha);
+        draw_projectile(d3, world, p, alpha);
     }
     for imp in &world.impacts {
+        if !world.is_pos_visible_to(LOCAL_PLAYER, Position { x: imp.pos.x, z: imp.pos.z }) {
+            continue;
+        }
         let ground_y = world.map.height_at(imp.pos.x, imp.pos.z);
         draw_impact(d3, imp, ground_y, alpha);
     }
 }
 
-fn draw_projectile(d3: &mut impl RaylibDraw3D, p: &Projectile, alpha: f32) {
+fn draw_projectile(d3: &mut impl RaylibDraw3D, world: &World, p: &Projectile, alpha: f32) {
     let s = style(p.kind);
     let head = p.prev_pos.lerp(p.pos, alpha);
 
-    // 1. Continuous arc-length-sampled trail behind `head`
-    draw_trail(d3, p, head, &s);
+    // 1. Continuous arc-length-sampled trail behind `head` (only puffs in visible range)
+    draw_trail(d3, world, p, head, &s);
 
-    // 2. Black projectile core oriented along its flight vector
-    let (yaw, pitch) = velocity_angles(p.vel);
-    with_projectile_transform(head, yaw, pitch, || {
-        d3.draw_cube(Vector3::zero(), s.core.0, s.core.1, s.core.2, SHELL_BLACK);
-    });
+    // 2. Black projectile core oriented along its flight vector (only if in visible range)
+    if world.is_pos_visible_to(LOCAL_PLAYER, Position { x: head.x, z: head.z }) {
+        let (yaw, pitch) = velocity_angles(p.vel);
+        with_projectile_transform(head, yaw, pitch, || {
+            d3.draw_cube(Vector3::zero(), s.core.0, s.core.1, s.core.2, SHELL_BLACK);
+        });
+    }
 }
 
-fn draw_trail(d3: &mut impl RaylibDraw3D, p: &Projectile, head: Vec3, s: &ShellStyle) {
+fn draw_trail(d3: &mut impl RaylibDraw3D, world: &World, p: &Projectile, head: Vec3, s: &ShellStyle) {
     // Build polyline from `head` back through historical trail points (newest -> oldest).
     // `p.trail.back()` equals `p.pos`, so skip it when `p.trail` has older points and start from `p.prev_pos`.
     let mut points = Vec::with_capacity(p.trail.len() + 2);
@@ -108,10 +116,12 @@ fn draw_trail(d3: &mut impl RaylibDraw3D, p: &Projectile, head: Vec3, s: &ShellS
         while next_sample_dist <= accum + seg_len && next_sample_dist <= s.trail_length {
             let local_t = ((next_sample_dist - accum) / seg_len).clamp(0.0, 1.0);
             let pos = a.lerp(b, local_t);
-            let frac = (next_sample_dist / s.trail_length).clamp(0.0, 1.0);
-            let size = s.trail_width * (1.0 - 0.68 * frac);
-            let color = blend_trail_color(s.trail_hot, s.trail_tail, frac);
-            d3.draw_cube(Vector3::new(pos.x, pos.y, pos.z), size, size, size, color);
+            if world.is_pos_visible_to(LOCAL_PLAYER, Position { x: pos.x, z: pos.z }) {
+                let frac = (next_sample_dist / s.trail_length).clamp(0.0, 1.0);
+                let size = s.trail_width * (1.0 - 0.68 * frac);
+                let color = blend_trail_color(s.trail_hot, s.trail_tail, frac);
+                d3.draw_cube(Vector3::new(pos.x, pos.y, pos.z), size, size, size, color);
+            }
             next_sample_dist += step;
         }
         accum += seg_len;
