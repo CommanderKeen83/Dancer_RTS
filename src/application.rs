@@ -2,14 +2,20 @@ use sola_raylib::prelude::*;
 use crate::{
     config::*,
     input::FrameInput,
-    render::{buildings::BuildPreview, Renderer},
+    render::{
+        buildings::BuildPreview,
+        camera::{FollowTarget, GameCamera},
+        units::render_position,
+        Renderer,
+    },
     selection::{pick_any_unit_at, pick_enemy_at, Selection},
     sim::{
         commands::Command,
         components::Position,
         defs::{BuildingKind, MAX_UNIT_RADIUS},
+        ecs::Entity,
         formation::selection_formation,
-        Sim,
+        Sim, World,
     },
     ui::{PendingOrder, Ui, UiAction},
 };
@@ -367,8 +373,6 @@ impl Application {
     }
 
     fn update(&mut self, dt: f32, input: &FrameInput) {
-        self.renderer.camera.update(dt, input, &self.sim.world.map);
-
         self.accumulator += dt;
         while self.accumulator >= TICK_DURATION {
             self.sim.tick();
@@ -377,6 +381,14 @@ impl Application {
 
         // after the ticks, so alpha matches what is about to be drawn
         let alpha = self.accumulator / TICK_DURATION;
+        let follow_target = if input.left_down || self.pending_order.is_some() {
+            None
+        } else {
+            selected_units_follow_target(&self.selection, &self.sim.world, &self.renderer.camera, alpha)
+        };
+        self.renderer
+            .camera
+            .update(dt, input, &self.sim.world.map, follow_target);
         let ground_at_cursor = if input.left_pressed && self.pending_order.is_none() {
             self.renderer.window_to_ground(
                 input.mouse_pos,
@@ -472,6 +484,176 @@ impl Application {
     }
 }
 
+/// Walks along `start -> waypoints` up to the directional look-ahead distance allowed by `camera`.
+/// Returns `(lead_offset, advance_dir)` where `lead_offset` is the world XZ offset ahead of
+/// `start` (clamped at the final destination so the camera never looks past where the unit stops),
+/// and `advance_dir` is the unit XZ direction of advancement (zero once the look-ahead reaches
+/// the destination).
+fn walk_route_ahead(
+    start: Position,
+    waypoints: impl Iterator<Item = Position>,
+    camera: &GameCamera,
+) -> (Vector2, Vector2) {
+    let max_budget = camera.max_look_ahead_distance();
+    if max_budget <= 1e-4 {
+        return (Vector2::zero(), Vector2::zero());
+    }
+
+    let mut cur = start;
+    let mut remaining = max_budget;
+    let mut seg_dir = Vector2::zero();
+    let mut reached_end = true;
+
+    for wp in waypoints {
+        let dx = wp.x - cur.x;
+        let dz = wp.z - cur.z;
+        let seg_len = dx.hypot(dz);
+        if seg_len <= 1e-5 {
+            continue;
+        }
+        seg_dir = Vector2::new(dx / seg_len, dz / seg_len);
+        if seg_len >= remaining {
+            cur = Position {
+                x: cur.x + seg_dir.x * remaining,
+                z: cur.z + seg_dir.y * remaining,
+            };
+            reached_end = false;
+            break;
+        }
+        cur = wp;
+        remaining -= seg_len;
+    }
+
+    let mut ox = cur.x - start.x;
+    let mut oz = cur.z - start.z;
+    let offset_len = ox.hypot(oz);
+    if offset_len <= 1e-5 {
+        return (Vector2::zero(), Vector2::zero());
+    }
+
+    let dir_limit = camera.look_ahead_distance(ox, oz);
+    if offset_len > dir_limit {
+        let scale = dir_limit / offset_len;
+        ox *= scale;
+        oz *= scale;
+        reached_end = false;
+    }
+
+    let advance_dir = if reached_end { Vector2::zero() } else { seg_dir };
+    (Vector2::new(ox, oz), advance_dir)
+}
+
+/// Computes the anticipatory camera target for a single alive mobile unit `e`:
+/// looks ahead along its planned route (path / move target / formation route) toward its
+/// destination so the player sees the area the unit is heading into.
+fn unit_follow_target(
+    world: &World,
+    e: Entity,
+    camera: &GameCamera,
+    alpha: f32,
+) -> FollowTarget {
+    let pos = render_position(world, e, alpha);
+    let max_speed = world.speeds.get(e).map_or(0.0, |s| s.0);
+    let actual_speed = match (world.positions.get(e), world.prev_positions.get(e)) {
+        (Some(cur), Some(prev)) => {
+            ((cur.x - prev.0.x).hypot(cur.z - prev.0.z) / TICK_DURATION).min(max_speed)
+        }
+        _ => 0.0,
+    };
+
+    // 1. Individual route (Move / Attack-chase / queued waypoints)
+    if world.paths.get(e).is_some() || world.move_targets.get(e).is_some() {
+        let queued = world
+            .move_queues
+            .get(e)
+            .into_iter()
+            .flat_map(|q| q.0.iter().copied());
+        let (lead, dir) = if let Some(path) = world.paths.get(e) {
+            let route = path.waypoints[path.next..].iter().copied().chain(queued);
+            walk_route_ahead(pos, route, camera)
+        } else {
+            let mt = world.move_targets.get(e).unwrap().0;
+            let route = std::iter::once(mt).chain(queued);
+            walk_route_ahead(pos, route, camera)
+        };
+        return FollowTarget {
+            pos: Vector2::new(pos.x + lead.x, pos.z + lead.y),
+            vel: Vector2::new(dir.x * actual_speed, dir.y * actual_speed),
+        };
+    }
+
+    // 2. Formation march route
+    if let Some(group) = world
+        .formation_members
+        .get(e)
+        .and_then(|fid| world.formations.get(fid))
+    {
+        if group.path.is_some() || group.target.is_some() {
+            let anchor = Position {
+                x: group.prev_anchor.x + (group.anchor.x - group.prev_anchor.x) * alpha,
+                z: group.prev_anchor.z + (group.anchor.z - group.prev_anchor.z) * alpha,
+            };
+            let queued = group.queue.iter().copied();
+            let (lead, dir) = if let Some(path) = &group.path {
+                let route = path.waypoints[path.next..].iter().copied().chain(queued);
+                walk_route_ahead(anchor, route, camera)
+            } else {
+                let mt = group.target.unwrap();
+                let route = std::iter::once(mt).chain(queued);
+                walk_route_ahead(anchor, route, camera)
+            };
+            let form_speed = ((group.anchor.x - group.prev_anchor.x)
+                .hypot(group.anchor.z - group.prev_anchor.z)
+                / TICK_DURATION)
+                .min(max_speed);
+            return FollowTarget {
+                pos: Vector2::new(pos.x + lead.x, pos.z + lead.y),
+                vel: Vector2::new(dir.x * form_speed, dir.y * form_speed),
+            };
+        }
+    }
+
+    // 3. Stationary unit -> exact unit center
+    FollowTarget {
+        pos: Vector2::new(pos.x, pos.z),
+        vel: Vector2::zero(),
+    }
+}
+
+/// World-space XZ anticipatory target averaged across all currently selected alive mobile units.
+/// Buildings alone return `None` so selecting a structure does not pull the camera.
+fn selected_units_follow_target(
+    selection: &Selection,
+    world: &World,
+    camera: &GameCamera,
+    alpha: f32,
+) -> Option<FollowTarget> {
+    let mut sum_px = 0.0_f32;
+    let mut sum_pz = 0.0_f32;
+    let mut sum_vx = 0.0_f32;
+    let mut sum_vz = 0.0_f32;
+    let mut count = 0u32;
+    for e in selection.sorted() {
+        if world.entities.is_alive(e) && world.kinds.get(e).is_some() {
+            let t = unit_follow_target(world, e, camera, alpha);
+            sum_px += t.pos.x;
+            sum_pz += t.pos.y;
+            sum_vx += t.vel.x;
+            sum_vz += t.vel.y;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        let inv = 1.0 / count as f32;
+        Some(FollowTarget {
+            pos: Vector2::new(sum_px * inv, sum_pz * inv),
+            vel: Vector2::new(sum_vx * inv, sum_vz * inv),
+        })
+    }
+}
+
 /// Computes camera pan direction from WASD. When a unit or group is selected, `A` is
 /// reserved for the Attack action hotkey instead of panning the camera left.
 fn pan_direction(w: bool, s: bool, a: bool, d: bool, has_selection: bool) -> Vector2 {
@@ -486,6 +668,10 @@ fn pan_direction(w: bool, s: bool, a: bool, d: bool, has_selection: bool) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::world_to_window;
+    use crate::sim::components::{MoveTarget, Path, PrevPosition};
+    use crate::sim::defs::UnitKind;
+    use crate::sim::map::TileCoord;
 
     #[test]
     fn key_a_pans_left_only_when_nothing_is_selected() {
@@ -494,5 +680,91 @@ mod tests {
         // Other pan directions still work while units are selected
         assert_eq!(pan_direction(true, false, true, true, true), Vector2::new(1.0, -1.0));
         assert_eq!(pan_direction(false, true, false, false, true), Vector2::new(0.0, 1.0));
+    }
+
+    #[test]
+    fn selected_units_follow_target_averages_spread_units_and_ignores_buildings() {
+        let mut world = World::new();
+        world.map = crate::sim::map::generate::test_map();
+        let u1 = world.spawn_unit(UnitKind::LightTank, Position { x: -8.0, z: -4.0 }, LOCAL_PLAYER);
+        let u2 = world.spawn_unit(UnitKind::HeavyTank, Position { x: 4.0, z: 8.0 }, LOCAL_PLAYER);
+        let bld = world
+            .spawn_building(
+                BuildingKind::Barracks,
+                TileCoord { x: 4, z: 6 },
+                LOCAL_PLAYER,
+            )
+            .expect("barracks should spawn on clear grass");
+
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::zero(), 60.0);
+        let win = Vector2::new(1280.0, 720.0);
+
+        let click_entity = |sel: &mut Selection, pos: Position, shift: bool| {
+            let p = world_to_window(&cam, Vector3::new(pos.x, 0.4, pos.z), win).unwrap();
+            let mut down = FrameInput::default();
+            down.window_size = win;
+            down.mouse_pos = p;
+            down.left_pressed = true;
+            down.shift_down = shift;
+            sel.update(&down, &world, &cam, 0.0);
+            let mut up = FrameInput::default();
+            up.window_size = win;
+            up.mouse_pos = p;
+            up.left_released = true;
+            up.shift_down = shift;
+            sel.update(&up, &world, &cam, 0.0);
+        };
+
+        // Building alone -> None
+        let mut sel = Selection::new();
+        let bpos = *world.positions.get(bld).unwrap();
+        click_entity(&mut sel, bpos, false);
+        assert!(sel.contains(bld));
+        assert!(selected_units_follow_target(&sel, &world, &cam, 0.0).is_none());
+
+        // Select two spread-out stationary units -> exact midpoint (-2, +2), zero velocity
+        click_entity(&mut sel, Position { x: -8.0, z: -4.0 }, false);
+        click_entity(&mut sel, Position { x: 4.0, z: 8.0 }, true);
+        assert!(sel.contains(u1) && sel.contains(u2));
+        let target = selected_units_follow_target(&sel, &world, &cam, 0.0)
+            .expect("units should produce follow target");
+        assert!((target.pos.x - (-2.0)).abs() < 1e-4 && (target.pos.y - 2.0).abs() < 1e-4);
+        assert!(target.vel.x.abs() < 1e-4 && target.vel.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn unit_follow_target_looks_ahead_along_route_and_clamps_at_destination() {
+        let mut world = World::new();
+        world.map = crate::sim::map::generate::test_map();
+        let scout = world.spawn_unit(UnitKind::Scout, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        world.prev_positions.insert(scout, PrevPosition(Position { x: -0.25, z: 0.0 }));
+
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::zero(), 12.0);
+        let east_limit = cam.look_ahead_distance(1.0, 0.0);
+
+        // 1. Long straight route east -> target is `east_limit` ahead of scout with forward velocity
+        world.move_targets.insert(scout, MoveTarget(Position { x: 20.0, z: 0.0 }));
+        let far = unit_follow_target(&world, scout, &cam, 1.0);
+        assert!((far.pos.x - east_limit).abs() < 1e-3 && far.pos.y.abs() < 1e-3);
+        assert!(far.vel.x > 4.0, "expected forward velocity feed-forward, got {}", far.vel.x);
+
+        // 2. Short remaining distance -> target stops right at destination with zero velocity
+        world.move_targets.insert(scout, MoveTarget(Position { x: 1.5, z: 0.0 }));
+        let near = unit_follow_target(&world, scout, &cam, 1.0);
+        assert!((near.pos.x - 1.5).abs() < 1e-3 && near.pos.y.abs() < 1e-3);
+        assert!(near.vel.x.abs() < 1e-4 && near.vel.y.abs() < 1e-4);
+
+        // 3. Curved path turning north around a corner -> target peeks around the bend
+        world.paths.insert(
+            scout,
+            Path {
+                waypoints: vec![Position { x: 2.0, z: 0.0 }, Position { x: 2.0, z: -12.0 }],
+                next: 0,
+            },
+        );
+        let corner = unit_follow_target(&world, scout, &cam, 1.0);
+        assert!(corner.pos.x > 0.5 && corner.pos.y < -0.5, "should peek around corner, got {:?}", corner.pos);
     }
 }

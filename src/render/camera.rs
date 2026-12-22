@@ -17,12 +17,37 @@ const MIN_TERRAIN_CLEARANCE: f32 = 1.5; // keep camera above hills behind focus 
 // 0.65 leaves 17.5% of the viewport showing the map on both top and bottom edges.
 const MAX_EDGE_NDC: f32 = 0.65;
 
+// Rubber-band follow: anticipates where selected units are heading when zoomed in on a fraction
+// of the map, fading out smoothly to completely off when zoomed out to view most/all of the map.
+const FOLLOW_FULL_SCALE: f32 = 0.40; // full follow when visible map scale <= 40% (~16% area)
+const FOLLOW_OFF_SCALE: f32 = 0.75;  // no follow when visible map scale >= 75% (~56% area)
+const FOLLOW_SPRING: f32 = 2.0;      // pull stiffness (1/s)
+const FOLLOW_ACCEL: f32 = 8.0;       // velocity smoothing (1/s); >= 4 * spring => no overshoot
+const FOLLOW_MAX_SPEED: f32 = 8.0;   // max chase speed (world units/s)
+const FOLLOW_VEL_LEAD: f32 = 0.6;    // feed-forward share of target velocity while moving
+const FOLLOW_PAN_PAUSE: f32 = 0.7;   // brief grace pause (s) after manual WASD panning
+// Maximum look-ahead distance ahead of a moving unit, as fractions of camera distance.
+// Asymmetric N/S accounts for camera pitch and keeps north-bound units clear of the bottom HUD.
+const LOOK_AHEAD_X_RATIO: f32 = 0.34;
+const LOOK_AHEAD_NORTH_RATIO: f32 = 0.22;
+const LOOK_AHEAD_SOUTH_RATIO: f32 = 0.28;
+
+/// Target for rubber-band camera follow: the desired world XZ focus point (including any
+/// directional look-ahead along the unit's route) and its current world XZ velocity.
+#[derive(Clone, Copy, Debug)]
+pub struct FollowTarget {
+    pub pos: Vector2,
+    pub vel: Vector2,
+}
+
 pub struct GameCamera {
     focus: Vector3,               // ground point the camera looks at
     distance: f32,                // current distance from focus
     target_distance: f32,         // where zoom is heading (smoothed)
     yaw: f32,                     // radians, 0 = north up. Fixed for now, but ready for rotation.
     zoom_anchor: Option<Vector3>, // world point pinned under cursor while easing a zoom-in
+    follow_vel: Vector2,          // current rubber-band chase velocity on XZ plane
+    follow_pause: f32,            // remaining seconds before rubber-band resumes after manual pan
 }
 
 impl GameCamera {
@@ -33,6 +58,8 @@ impl GameCamera {
             target_distance: 30.0,
             yaw: 0.0,
             zoom_anchor: None,
+            follow_vel: Vector2::zero(),
+            follow_pause: 0.0,
         }
     }
 
@@ -51,6 +78,60 @@ impl GameCamera {
         let near = (self.distance * 0.05).clamp(0.1, 20.0) as f64;
         let far = (self.distance * 3.0).max(1000.0) as f64;
         (near, far)
+    }
+
+    /// Maximum world-space look-ahead distance along XZ direction `(dx, dz)` at the current zoom.
+    /// Keeps the moving unit comfortably inside the trailing ~25-30% of the viewport (and above
+    /// the bottom HUD when heading north) while dedicating ~70% of the view to what lies ahead.
+    pub fn look_ahead_distance(&self, dx: f32, dz: f32) -> f32 {
+        let len = dx.hypot(dz);
+        if len <= 1e-5 {
+            return 0.0;
+        }
+        let (ux, uz) = (dx / len, dz / len);
+        let (sin_y, cos_y) = self.yaw.sin_cos();
+        let local_x = ux * cos_y + uz * sin_y;
+        let local_z = -ux * sin_y + uz * cos_y;
+        let rx = self.distance * LOOK_AHEAD_X_RATIO;
+        let rz = self.distance
+            * if local_z < 0.0 {
+                LOOK_AHEAD_NORTH_RATIO
+            } else {
+                LOOK_AHEAD_SOUTH_RATIO
+            };
+        1.0 / ((local_x / rx).powi(2) + (local_z / rz).powi(2)).sqrt()
+    }
+
+    /// Upper bound on look-ahead distance across all directions at the current zoom.
+    pub fn max_look_ahead_distance(&self) -> f32 {
+        self.distance
+            * LOOK_AHEAD_X_RATIO
+                .max(LOOK_AHEAD_NORTH_RATIO)
+                .max(LOOK_AHEAD_SOUTH_RATIO)
+    }
+
+    /// Smooth blend factor in `[0, 1]` controlling rubber-band follow strength for the current
+    /// zoom level relative to `map`: `0.0` when zoomed out enough to see most/all of the map,
+    /// smoothly ramping up to `1.0` when zoomed in to only a small fraction of the map.
+    fn follow_zoom_weight(&self, map: &Map) -> f32 {
+        let (sin_p, cos_p) = PITCH_DEG.to_radians().sin_cos();
+        let s = (FOV_Y.to_radians() * 0.5).tan();
+        let aspect = INTERNAL_WIDTH as f32 / INTERNAL_HEIGHT as f32;
+
+        let visible_depth = self.distance * (s / (sin_p - cos_p * s) + s / (sin_p + cos_p * s));
+        let visible_width = 2.0 * self.distance * s * aspect;
+        let frac_x = visible_width / map.world_width().max(1.0);
+        let frac_z = visible_depth / map.world_depth().max(1.0);
+        let visible_scale = (frac_x * frac_z).sqrt();
+
+        if visible_scale >= FOLLOW_OFF_SCALE {
+            0.0
+        } else if visible_scale <= FOLLOW_FULL_SCALE {
+            1.0
+        } else {
+            let u = (FOLLOW_OFF_SCALE - visible_scale) / (FOLLOW_OFF_SCALE - FOLLOW_FULL_SCALE);
+            u * u * (3.0 - 2.0 * u)
+        }
     }
 
     /// World point currently under `mouse_pos` (in window pixels), intersecting the terrain
@@ -87,7 +168,13 @@ impl GameCamera {
         ))
     }
 
-    pub fn update(&mut self, dt: f32, input: &FrameInput, map: &Map) {
+    pub fn update(
+        &mut self,
+        dt: f32,
+        input: &FrameInput,
+        map: &Map,
+        follow_target: Option<FollowTarget>,
+    ) {
         let (sin_y, cos_y) = self.yaw.sin_cos();
         let pitch = PITCH_DEG.to_radians();
         let (sin_p, cos_p) = pitch.sin_cos();
@@ -133,6 +220,7 @@ impl GameCamera {
         }
 
         // Pan on the ground plane, scaled by distance so it feels the same at any zoom
+        let panning = input.pan.x != 0.0 || input.pan.y != 0.0;
         let speed = PAN_SPEED * self.distance * dt;
         let dx = input.pan.x * cos_y - input.pan.y * sin_y;
         let dz = input.pan.x * sin_y + input.pan.y * cos_y;
@@ -145,7 +233,64 @@ impl GameCamera {
             anchor.z += pan_z;
         }
 
+        // Soft rubber-band follow toward selected units when zoomed in on a fraction of the map.
+        // Yields immediately to manual pan and zoom-to-cursor so it never fights player control.
+        if panning {
+            self.follow_pause = FOLLOW_PAN_PAUSE;
+            self.follow_vel = Vector2::zero();
+        } else if self.zoom_anchor.is_some() {
+            self.follow_vel = Vector2::zero();
+        } else {
+            self.follow_pause = (self.follow_pause - dt).max(0.0);
+            let weight = if self.follow_pause > 0.0 {
+                0.0
+            } else {
+                self.follow_zoom_weight(map)
+            };
+            let desired_vel = if weight > 0.0 {
+                if let Some(target) = follow_target {
+                    let tx = target.pos.x - self.focus.x;
+                    let tz = target.pos.y - self.focus.z;
+                    let vx = (tx * FOLLOW_SPRING + target.vel.x * FOLLOW_VEL_LEAD) * weight;
+                    let vz = (tz * FOLLOW_SPRING + target.vel.y * FOLLOW_VEL_LEAD) * weight;
+                    let spd = vx.hypot(vz);
+                    let max_spd = FOLLOW_MAX_SPEED * weight;
+                    if spd > max_spd && spd > 1e-5 {
+                        Vector2::new(vx / spd * max_spd, vz / spd * max_spd)
+                    } else if spd > 1e-4 {
+                        Vector2::new(vx, vz)
+                    } else {
+                        Vector2::zero()
+                    }
+                } else {
+                    Vector2::zero()
+                }
+            } else {
+                Vector2::zero()
+            };
+
+            let vel_t = 1.0 - (-FOLLOW_ACCEL * dt).exp();
+            self.follow_vel.x += (desired_vel.x - self.follow_vel.x) * vel_t;
+            self.follow_vel.y += (desired_vel.y - self.follow_vel.y) * vel_t;
+            if self.follow_vel.x.hypot(self.follow_vel.y) < 1e-4
+                && desired_vel.x == 0.0
+                && desired_vel.y == 0.0
+            {
+                self.follow_vel = Vector2::zero();
+            }
+            self.focus.x += self.follow_vel.x * dt;
+            self.focus.z += self.follow_vel.y * dt;
+        }
+
+        let unclamped_x = self.focus.x;
+        let unclamped_z = self.focus.z;
         self.clamp_to_map(map);
+        if (self.focus.x - unclamped_x).abs() > 1e-5 {
+            self.follow_vel.x = 0.0;
+        }
+        if (self.focus.z - unclamped_z).abs() > 1e-5 {
+            self.follow_vel.y = 0.0;
+        }
 
         let cam_horizontal = self.distance * cos_p;
         let cam_height = self.distance * sin_p;
@@ -258,6 +403,8 @@ impl GameCamera {
         self.distance = distance;
         self.target_distance = distance;
         self.zoom_anchor = None;
+        self.follow_vel = Vector2::zero();
+        self.follow_pause = 0.0;
     }
 }
 
@@ -407,7 +554,7 @@ mod tests {
         let mut scroll_in = FrameInput::default();
         scroll_in.scroll = 1.0;
         for _ in 0..40 {
-            cam.update(0.1, &scroll_in, &small);
+            cam.update(0.1, &scroll_in, &small, None);
         }
         assert!((cam.target_distance - MIN_DIST).abs() < 1e-4);
         assert!((cam.distance - MIN_DIST).abs() < 0.1);
@@ -415,7 +562,7 @@ mod tests {
         let mut scroll_out = FrameInput::default();
         scroll_out.scroll = -1.0;
         for _ in 0..60 {
-            cam.update(0.1, &scroll_out, &large);
+            cam.update(0.1, &scroll_out, &large, None);
         }
         assert!((cam.target_distance - large_max).abs() < 1e-3);
         assert!((cam.distance - large_max).abs() < 1.0);
@@ -431,8 +578,8 @@ mod tests {
 
         let mut scroll_out = FrameInput::default();
         scroll_out.scroll = -1.0;
-        near_cam.update(0.016, &scroll_out, &map);
-        far_cam.update(0.016, &scroll_out, &map);
+        near_cam.update(0.016, &scroll_out, &map, None);
+        far_cam.update(0.016, &scroll_out, &map, None);
 
         let near_delta = near_cam.target_distance - 6.0;
         let far_delta = far_cam.target_distance - 100.0;
@@ -462,7 +609,7 @@ mod tests {
         cam.set_view(Vector3::new(0.0, 0.0, -0.5), MIN_DIST);
         let idle = FrameInput::default();
         for _ in 0..40 {
-            cam.update(0.05, &idle, &map);
+            cam.update(0.05, &idle, &map, None);
         }
 
         let raylib_cam = cam.to_raylib();
@@ -511,7 +658,7 @@ mod tests {
             if step < 6 {
                 input.scroll = 1.0;
             }
-            cam.update(0.05, &input, &map);
+            cam.update(0.05, &input, &map, None);
         }
 
         assert!(cam.focus.x < -4.0, "camera should pan left toward cursor, focus.x={}", cam.focus.x);
@@ -542,7 +689,7 @@ mod tests {
             if step < 5 {
                 input.scroll = 1.0;
             }
-            cam.update(0.05, &input, &map);
+            cam.update(0.05, &input, &map, None);
         }
 
         assert!(cam.focus.x.abs() < 1e-3 && cam.focus.z.abs() < 1e-3);
@@ -562,7 +709,7 @@ mod tests {
         input.mouse_pos = bottom_left;
         input.scroll = 1.0;
         for _ in 0..20 {
-            cam.update(0.05, &input, &map);
+            cam.update(0.05, &input, &map, None);
         }
 
         assert!(cam.focus.x.abs() < 1e-4 && cam.focus.z.abs() < 1e-4);
@@ -584,7 +731,7 @@ mod tests {
             if step < 6 {
                 input.scroll = -1.0;
             }
-            cam.update(0.05, &input, &map);
+            cam.update(0.05, &input, &map, None);
         }
 
         assert!(cam.focus.x.abs() < 1e-4 && cam.focus.z.abs() < 1e-4);
@@ -622,7 +769,7 @@ mod tests {
         input.window_size = win;
         input.mouse_pos = bottom_left;
         input.scroll = 1.0;
-        cam.update(0.05, &input, &map);
+        cam.update(0.05, &input, &map, None);
 
         assert!(cam.focus.x < 0.0 && cam.focus.z > 0.0);
         // While focus is still in the flat valley, the hilltop stays pinned right under the cursor
@@ -635,5 +782,118 @@ mod tests {
             px_after.x,
             px_after.y
         );
+    }
+
+    #[test]
+    fn rubber_band_follow_is_off_when_whole_map_is_visible() {
+        let map = Map::from_tiles(60, 60, vec![TerrainKind::Grass; 60 * 60]);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::zero(), 60.0); // whole 60x60 map fits on screen
+
+        let idle = FrameInput::default();
+        let target = Some(FollowTarget { pos: Vector2::new(20.0, -15.0), vel: Vector2::zero() });
+        for _ in 0..40 {
+            cam.update(0.05, &idle, &map, target);
+        }
+
+        assert!(cam.focus.x.abs() < 1e-4 && cam.focus.z.abs() < 1e-4);
+    }
+
+    #[test]
+    fn rubber_band_follow_softly_chases_target_and_centers_without_overshoot() {
+        let map = Map::from_tiles(60, 60, vec![TerrainKind::Grass; 60 * 60]);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::zero(), 12.0); // zoomed in to a small fraction of the map
+
+        let idle = FrameInput::default();
+        let target = FollowTarget { pos: Vector2::new(10.0, 0.0), vel: Vector2::zero() };
+
+        // First frame should start smoothly (no instant teleport)
+        cam.update(0.016, &idle, &map, Some(target));
+        assert!(cam.focus.x > 0.0 && cam.focus.x < 0.05, "start should be soft, got {}", cam.focus.x);
+
+        // Over several seconds, smoothly glide toward target, capping speed and never overshooting
+        let mut max_speed = 0.0_f32;
+        for _ in 0..160 {
+            let prev_x = cam.focus.x;
+            cam.update(0.05, &idle, &map, Some(target));
+            let step_speed = (cam.focus.x - prev_x) / 0.05;
+            max_speed = max_speed.max(step_speed);
+            assert!(cam.focus.x <= target.pos.x + 1e-3, "should not overshoot target, got {}", cam.focus.x);
+        }
+
+        assert!(max_speed <= FOLLOW_MAX_SPEED + 1e-2, "speed {max_speed} exceeded cap");
+        assert!(
+            (target.pos.x - cam.focus.x).abs() < 0.02,
+            "camera should settle dead-center on target, focus.x={}",
+            cam.focus.x
+        );
+    }
+
+    #[test]
+    fn rubber_band_follow_leads_ahead_of_moving_unit_then_centers_on_arrival() {
+        let map = Map::from_tiles(128, 128, vec![TerrainKind::Grass; 128 * 128]);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::zero(), 12.0);
+
+        let idle = FrameInput::default();
+        let lead = cam.look_ahead_distance(1.0, 0.0);
+        let mut unit_x = 0.0_f32;
+        // Fast scout running east at 5.0 units/sec with look-ahead target ahead of it
+        for _ in 0..60 {
+            unit_x += 5.0 * 0.05;
+            let target = FollowTarget {
+                pos: Vector2::new(unit_x + lead, 0.0),
+                vel: Vector2::new(5.0, 0.0),
+            };
+            cam.update(0.05, &idle, &map, Some(target));
+        }
+
+        // Camera should be ahead of the moving unit (showing where it is heading), not behind it
+        assert!(
+            cam.focus.x > unit_x + 1.5,
+            "camera should lead ahead of moving unit, focus.x={}, unit_x={unit_x}",
+            cam.focus.x
+        );
+
+        // Once the unit stops at its destination, camera settles dead-center on it
+        let final_x = unit_x + lead;
+        let stopped = FollowTarget { pos: Vector2::new(final_x, 0.0), vel: Vector2::zero() };
+        for _ in 0..80 {
+            cam.update(0.05, &idle, &map, Some(stopped));
+        }
+        assert!(
+            (cam.focus.x - final_x).abs() < 0.02,
+            "camera should center on stopped unit, focus.x={}, final_x={final_x}",
+            cam.focus.x
+        );
+    }
+
+    #[test]
+    fn rubber_band_follow_yields_to_manual_pan_and_resumes_after_pause() {
+        let map = Map::from_tiles(60, 60, vec![TerrainKind::Grass; 60 * 60]);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::zero(), 12.0);
+        let target = Some(FollowTarget { pos: Vector2::new(12.0, 0.0), vel: Vector2::zero() });
+
+        // Pan west (away from target)
+        let mut pan_west = FrameInput::default();
+        pan_west.pan = Vector2::new(-1.0, 0.0);
+        cam.update(0.1, &pan_west, &map, target);
+        let after_pan_x = cam.focus.x;
+        assert!(after_pan_x < 0.0);
+
+        // Immediately after releasing pan, camera stays paused during grace window
+        let idle = FrameInput::default();
+        for _ in 0..10 {
+            cam.update(0.05, &idle, &map, target);
+        }
+        assert!((cam.focus.x - after_pan_x).abs() < 1e-4, "follow should pause briefly after manual pan");
+
+        // After the grace window expires, camera softly begins drifting back toward target
+        for _ in 0..30 {
+            cam.update(0.05, &idle, &map, target);
+        }
+        assert!(cam.focus.x > after_pan_x + 2.0, "follow should softly resume after pause");
     }
 }
