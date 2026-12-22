@@ -148,6 +148,15 @@ pub fn update_combat(w: &mut World) {
             continue;
         }
 
+        // Units inside the Armistice Zone cannot shoot and drop any active attack orders
+        if w.is_in_armistice_zone(pos) {
+            if w.attack_targets.remove(e).is_some() {
+                w.move_targets.remove(e);
+                w.paths.remove(e);
+            }
+            continue;
+        }
+
         let can_fire = w.can_fire(e);
         let can_move = w.can_move(e);
         let ready = cooldown_ready && can_fire;
@@ -156,7 +165,10 @@ pub fn update_combat(w: &mut World) {
         let order = w.attack_targets.get(e).copied();
         match order {
             Some(AttackTarget::Unit(target)) => {
-                if target == e || !is_valid_target(w, target) {
+                if target == e
+                    || !is_valid_target(w, target)
+                    || w.is_entity_in_armistice_zone(target)
+                {
                     w.attack_targets.remove(e);
                     w.move_targets.remove(e);
                     w.paths.remove(e);
@@ -184,6 +196,12 @@ pub fn update_combat(w: &mut World) {
                 }
             }
             Some(AttackTarget::Ground(gpos)) => {
+                if w.is_in_armistice_zone(gpos) {
+                    w.attack_targets.remove(e);
+                    w.move_targets.remove(e);
+                    w.paths.remove(e);
+                    continue;
+                }
                 let d = dist(pos, gpos);
                 let stop_range = if w.move_targets.get(e).is_some() {
                     (weapon_def.range - APPROACH_STOP_MARGIN).max(0.5)
@@ -439,8 +457,10 @@ pub fn update_projectiles(w: &mut World) {
             let mut hit_pos = start.lerp(p.pos, t);
             let ground_hit = w.map.height_at(hit_pos.x, hit_pos.z);
             hit_pos.y = hit_pos.y.max(ground_hit);
-            apply_splash_damage(w, hit_pos, p.damage, p.splash_radius, p.hit_radius);
-            w.impacts.push(ImpactEffect::new(p.kind, hit_pos, p.splash_radius));
+            if !w.is_in_armistice_zone(Position { x: hit_pos.x, z: hit_pos.z }) {
+                apply_splash_damage(w, hit_pos, p.damage, p.splash_radius, p.hit_radius);
+                w.impacts.push(ImpactEffect::new(p.kind, hit_pos, p.splash_radius));
+            }
             continue;
         }
 
@@ -470,7 +490,7 @@ fn find_unit_hit_t(
     let mut best_t: Option<f32> = None;
 
     for (e, &epos) in w.positions.iter() {
-        if Some(e) == shooter || !is_valid_target(w, e) {
+        if Some(e) == shooter || !is_valid_target(w, e) || w.is_in_armistice_zone(epos) {
             continue;
         }
         let radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0) + hit_radius;
@@ -532,7 +552,7 @@ fn apply_splash_damage(
     let mut hits: Vec<(Entity, i32)> = Vec::new();
 
     for (e, &epos) in w.positions.iter() {
-        if !is_valid_target(w, e) {
+        if !is_valid_target(w, e) || w.is_in_armistice_zone(epos) {
             continue;
         }
         let unit_radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);
@@ -580,7 +600,10 @@ fn find_nearest_enemy(
     let mut best: Option<(Entity, Position, f32)> = None;
 
     for (e, &epos) in w.positions.iter() {
-        if !is_valid_enemy(w, e, shooter_owner) || !w.is_unit_visible_to(shooter_owner, e) {
+        if !is_valid_enemy(w, e, shooter_owner)
+            || !w.is_unit_visible_to(shooter_owner, e)
+            || w.is_in_armistice_zone(epos)
+        {
             continue;
         }
         let dx = epos.x - from.x;
@@ -692,6 +715,7 @@ mod tests {
         for e in all {
             sim.world.despawn(e);
         }
+        sim.world.export_zone = None;
         sim
     }
 
@@ -1737,6 +1761,118 @@ mod tests {
         assert!(
             sim.world.healths.get(near_enemy).unwrap().current < near_hp_after_kill,
             "Turret should automatically resume firing at remaining enemies after manual target dies"
+        );
+    }
+
+    #[test]
+    fn armistice_zone_prohibits_shooting_from_inside_into_or_within_zone() {
+        use crate::sim::export_zone::ExportZone;
+        use crate::sim::map::TileCoord;
+
+        let mut sim = empty_sim();
+        let w = 40;
+        let d = 40;
+        sim.world.map = Map::from_tiles(w, d, vec![TerrainKind::Grass; (w * d) as usize]);
+        sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
+        let zone = ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5);
+        sim.world.export_zone = Some(zone);
+
+        // Two opposing units inside the Armistice / Export Zone
+        let inside_p0 = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -2.0, z: 0.0 }, 0);
+        let inside_p1 = sim.world.spawn_unit(UnitKind::LightTank, Position { x: 2.0, z: 0.0 }, 1);
+        // Opposing units outside the Armistice Zone within range of inside units
+        let outside_p0 = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -10.0, z: 0.0 }, 0);
+        let outside_p1 = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: 10.0, z: 0.0 }, 1);
+        // Completed Turret just outside the Armistice Zone whose 11.0 range overlaps the zone
+        let turret = sim
+            .world
+            .spawn_building(BuildingKind::Turret, TileCoord { x: 10, z: 22 }, 0)
+            .expect("turret outside armistice should place");
+        sim.world.construction.remove(turret);
+
+        assert!(!sim.world.can_fire(inside_p0));
+        assert!(!sim.world.can_fire(inside_p1));
+        assert!(sim.world.can_fire(outside_p0));
+        assert!(sim.world.can_fire(outside_p1));
+
+        // 1. Explicit AttackUnit & AttackGround from inside -> rejected
+        sim.push_command(Command::AttackUnit { units: vec![inside_p0], target: inside_p1 });
+        sim.push_command(Command::AttackUnit { units: vec![inside_p0], target: outside_p1 });
+        sim.push_command(Command::AttackGround {
+            units: vec![inside_p0],
+            target: Position { x: 10.0, z: 0.0 },
+        });
+        // 2. Explicit AttackUnit & AttackGround from outside INTO armistice -> rejected
+        sim.push_command(Command::AttackUnit { units: vec![outside_p0], target: inside_p1 });
+        sim.push_command(Command::AttackGround {
+            units: vec![outside_p0],
+            target: Position { x: 0.0, z: 0.0 },
+        });
+        // 3. Even retaliatory triggers inside the zone must not fire
+        sim.push_command(Command::DebugDamage { units: vec![inside_p0, inside_p1], amount: 1 });
+
+        for _ in 0..40 {
+            sim.tick();
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "no unit or turret may fire from or into the Armistice Zone"
+            );
+        }
+        assert!(sim.world.attack_targets.get(inside_p0).is_none());
+        assert!(sim.world.attack_targets.get(outside_p0).is_none());
+    }
+
+    #[test]
+    fn armistice_zone_cancels_chase_on_entry_and_blocks_border_splash_damage() {
+        use crate::sim::export_zone::ExportZone;
+
+        let mut sim = empty_sim();
+        let w = 40;
+        let d = 40;
+        sim.world.map = Map::from_tiles(w, d, vec![TerrainKind::Grass; (w * d) as usize]);
+        sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
+        let zone = ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5);
+        sim.world.export_zone = Some(zone);
+
+        // Enemy stands just inside the western border of the Armistice Zone (x = -7.0, r = 7.5)
+        let sheltered = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -7.0, z: 0.0 }, 1);
+        let sheltered_hp0 = sim.world.healths.get(sheltered).unwrap().current;
+
+        // Player HeavyTank (splash radius 2.1) attacks ground just outside the border (x = -7.8)
+        let heavy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -13.5, z: 0.0 }, 0);
+        sim.push_command(Command::AttackGround {
+            units: vec![heavy],
+            target: Position { x: -7.8, z: 0.0 },
+        });
+
+        for _ in 0..40 {
+            sim.tick();
+        }
+        assert_eq!(
+            sim.world.healths.get(sheltered).unwrap().current,
+            sheltered_hp0,
+            "splash damage from outside the Armistice border must not hurt units inside it"
+        );
+
+        // Chasing an enemy that runs into the Armistice Zone cancels the attack order
+        let runner = sim.world.spawn_unit(UnitKind::Scout, Position { x: -9.5, z: 3.0 }, 1);
+        let chaser = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -14.5, z: 3.0 }, 0);
+        sim.push_command(Command::AttackUnit { units: vec![chaser], target: runner });
+        sim.push_command(Command::Move {
+            units: vec![runner],
+            target: Position { x: -2.0, z: 0.0 },
+            append: false,
+        });
+        sim.tick();
+        assert!(sim.world.attack_targets.get(chaser).is_some());
+
+        for _ in 0..80 {
+            sim.tick();
+        }
+        assert!(sim.world.is_entity_in_armistice_zone(runner));
+        assert!(
+            sim.world.attack_targets.get(chaser).is_none(),
+            "attacker should drop attack target once target enters the Armistice Zone"
         );
     }
 }

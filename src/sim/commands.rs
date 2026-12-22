@@ -277,7 +277,10 @@ fn order_move(w: &mut World, units: &[Entity], target: Position, append: bool) {
 }
 
 fn order_attack_unit(w: &mut World, units: &[Entity], target: Entity) {
-    if !w.entities.is_alive(target) || w.positions.get(target).is_none() {
+    if !w.entities.is_alive(target)
+        || w.positions.get(target).is_none()
+        || w.is_entity_in_armistice_zone(target)
+    {
         return;
     }
 
@@ -295,6 +298,9 @@ fn order_attack_unit(w: &mut World, units: &[Entity], target: Entity) {
 
 fn order_attack_ground(w: &mut World, units: &[Entity], target: Position) {
     let dest = w.map.clamp(target, 0.0);
+    if w.is_in_armistice_zone(dest) {
+        return;
+    }
     for &e in units {
         if !w.entities.is_alive(e) || !w.can_fire(e) {
             continue;

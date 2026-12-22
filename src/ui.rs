@@ -884,6 +884,7 @@ impl Ui {
                     && world.buildings.get(e).is_none_or(|_| world.weapons.get(e).is_some())
                     && world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
                     && world.weapons.get(e).is_none_or(Weapon::has_ammo)
+                    && !world.is_entity_in_armistice_zone(e)
             });
             self.attack_active = selected
                 .iter()
@@ -3005,6 +3006,7 @@ mod tests {
         let win = Vector2::new(1280.0, 720.0);
         let mut w = World::new();
         w.map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
+        w.export_zone = None;
         let tower = w
             .spawn_building(BuildingKind::ObservationTower, TileCoord { x: 4, z: 4 }, 0)
             .expect("tower spawns");
@@ -3261,6 +3263,7 @@ mod tests {
             sim.world.despawn(e);
         }
         sim.world.map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
+        sim.world.export_zone = None;
 
         let depot = sim
             .world
@@ -3309,6 +3312,45 @@ mod tests {
         // 4. Selecting the completed Depot shows its Resupply range row
         ui.update(1.0 / 60.0, &[depot], &sim.world, false, None);
         assert!(ui.stats.rows.iter().any(|(k, _)| *k == "Resupply"));
+    }
+
+    #[test]
+    fn armistice_zone_disables_attack_action_in_ui() {
+        use crate::config::LOCAL_PLAYER;
+        use crate::sim::Sim;
+
+        let mut sim = Sim::new();
+        let zone = sim.world.export_zone.expect("default ExportZone exists");
+        let tank = sim.world.spawn_unit(UnitKind::LightTank, zone.center, LOCAL_PLAYER);
+
+        let mut ui = Ui::new();
+        let win = Vector2::new(1280.0, 720.0);
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        }
+
+        // Inside Armistice / Export Zone: Move works, Attack button & hotkey are disabled
+        assert!(ui.can_move && !ui.can_attack);
+        let mut a_press = FrameInput {
+            window_size: win,
+            action_attack_pressed: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut a_press), None);
+
+        // Moving outside Armistice Zone restores Attack action
+        sim.world.positions.insert(
+            tank,
+            Position { x: zone.center.x - zone.armistice_radius - 2.0, z: zone.center.z },
+        );
+        ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        assert!(ui.can_move && ui.can_attack);
+        let mut a_press2 = FrameInput {
+            window_size: win,
+            action_attack_pressed: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut a_press2), Some(UiAction::Attack));
     }
 }
 

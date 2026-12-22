@@ -2,6 +2,7 @@ pub mod commands;
 pub mod components;
 pub mod defs;
 pub mod ecs;
+pub mod export_zone;
 pub mod fog;
 pub mod formation;
 pub mod map;
@@ -18,6 +19,7 @@ use commands::Command;
 use components::*;
 use defs::{BuildingKind, BuildingUpgrade, EntityKind, UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
+use export_zone::ExportZone;
 use fog::FogOfWar;
 use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
 use map::{Map, TileCoord};
@@ -30,6 +32,7 @@ use systems::{
 pub struct World {
     pub map: Map,
     pub fog: FogOfWar,
+    pub export_zone: Option<ExportZone>,
     pub entities: Entities,
     pub positions: SparseSet<Position>,
     pub prev_positions: SparseSet<PrevPosition>,
@@ -63,9 +66,11 @@ impl World {
         let map = Map::from_rtsm(include_bytes!("../assets/map.rtsmap"))
             .expect("bundled map failed to load");
         let fog = FogOfWar::new(&map);
+        let export_zone = ExportZone::default_for_map(&map);
         Self {
             map,
             fog,
+            export_zone,
             entities: Entities::new(),
             positions: SparseSet::new(),
             prev_positions: SparseSet::new(),
@@ -389,12 +394,37 @@ impl World {
             && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Mobile)
     }
 
-    /// True if `e` is not under construction, has a weapon with remaining ammunition, and
-    /// (if deployable) is currently anchored.
+    /// True if `pos` lies inside the shared Export Zone.
+    #[allow(dead_code)]
+    pub fn is_in_export_zone(&self, pos: Position) -> bool {
+        self.export_zone.is_some_and(|z| z.contains_export(pos))
+    }
+
+    /// True if `pos` lies inside the Armistice Zone encompassing the Export Zone.
+    pub fn is_in_armistice_zone(&self, pos: Position) -> bool {
+        self.export_zone.is_some_and(|z| z.contains_armistice(pos))
+    }
+
+    /// True if alive entity `e` is currently positioned inside the shared Export Zone.
+    #[allow(dead_code)]
+    pub fn is_entity_in_export_zone(&self, e: Entity) -> bool {
+        self.entities.is_alive(e)
+            && self.positions.get(e).is_some_and(|&p| self.is_in_export_zone(p))
+    }
+
+    /// True if alive entity `e` is currently positioned inside the Armistice Zone.
+    pub fn is_entity_in_armistice_zone(&self, e: Entity) -> bool {
+        self.entities.is_alive(e)
+            && self.positions.get(e).is_some_and(|&p| self.is_in_armistice_zone(p))
+    }
+
+    /// True if `e` is not under construction, has a weapon with remaining ammunition,
+    /// (if deployable) is currently anchored, and is not inside the Armistice Zone.
     pub fn can_fire(&self, e: Entity) -> bool {
         self.construction.get(e).is_none()
             && self.weapons.get(e).is_some_and(Weapon::has_ammo)
             && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
+            && !self.is_entity_in_armistice_zone(e)
     }
 
     /// True if `pos` is within the resupply radius of at least one completed, alive Depot owned by `owner`.

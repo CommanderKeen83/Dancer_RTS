@@ -1,5 +1,6 @@
 pub mod buildings;
 pub mod camera;
+pub mod export_zone;
 pub mod fog;
 pub mod portrait;
 pub mod projectiles;
@@ -19,6 +20,7 @@ use buildings::{
     draw_build_preview, draw_buildings, draw_radar_blips, draw_rally_points, BuildPreview,
 };
 use camera::{GameCamera, PickRay};
+use export_zone::draw_export_zone;
 use portrait::PortraitSet;
 use projectiles::draw_projectiles;
 use target::{LowResTarget, Viewport};
@@ -128,6 +130,7 @@ impl Renderer {
             t.clear_background(Color::new(20, 24, 32, 255));
             let mut d3 = t.begin_mode3D(cam);
             self.terrain.draw(&mut d3);
+            draw_export_zone(&mut d3, &sim.world);
             draw_units(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_buildings(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_radar_blips(&mut d3, &sim.world, alpha);

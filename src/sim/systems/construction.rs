@@ -58,6 +58,11 @@ pub fn can_place_building(
 
     // 3. No alive mobile unit may overlap the building's world-space footprint
     let (min_x, max_x, min_z, max_z) = world.map.footprint_world_bounds(origin, fw, fd);
+    if let Some(zone) = world.export_zone {
+        if zone.overlaps_rect(min_x, max_x, min_z, max_z) {
+            return false;
+        }
+    }
     for (e, &pos) in world.positions.iter() {
         if !world.entities.is_alive(e) || world.buildings.get(e).is_some() {
             continue;
@@ -177,6 +182,7 @@ mod tests {
         }
         sim.world.map = Map::from_tiles(width, depth, vec![TerrainKind::Grass; (width * depth) as usize]);
         sim.world.fog = FogOfWar::new(&sim.world.map);
+        sim.world.export_zone = None;
         sim
     }
 
@@ -578,5 +584,28 @@ mod tests {
         // Despawning a building cleans up its rally point
         sim.world.despawn(barracks);
         assert!(sim.world.rally_points.get(barracks).is_none());
+    }
+
+    #[test]
+    fn building_placement_rejects_armistice_and_export_zone() {
+        use crate::sim::export_zone::ExportZone;
+
+        let mut sim = flat_sim(40, 40);
+        sim.world.export_zone = Some(ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5));
+
+        // Inside Export Zone (tile (20, 20) -> world (0.5, 0.5)) -> rejected
+        assert!(!can_place_building(&sim.world, BuildingKind::Wall, TileCoord { x: 20, z: 20 }, None));
+        assert!(!can_place_building(
+            &sim.world,
+            BuildingKind::Turret,
+            TileCoord { x: 20, z: 20 },
+            Some(LOCAL_PLAYER)
+        ));
+
+        // Inside Armistice Zone outside Export Zone (tile (25, 20) -> world (5.5, 0.5)) -> rejected
+        assert!(!can_place_building(&sim.world, BuildingKind::Wall, TileCoord { x: 25, z: 20 }, None));
+
+        // Outside Armistice Zone (tile (29, 20) -> world (9.5, 0.5)) -> allowed
+        assert!(can_place_building(&sim.world, BuildingKind::Turret, TileCoord { x: 29, z: 20 }, None));
     }
 }
