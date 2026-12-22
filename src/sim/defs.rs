@@ -38,6 +38,9 @@ pub struct WeaponDef {
     pub max_ammo: Option<u32>, // finite ammo capacity (None = unlimited); refills nearby a friendly Depot
 }
 
+/// Production seconds per point of unit `max_hp` (so heavier, higher-health units take longer to build).
+pub const UNIT_BUILD_SECS_PER_HP: f32 = 0.10;
+
 pub struct UnitDef {
     pub name: &'static str,
     pub max_hp: i32,
@@ -46,6 +49,7 @@ pub struct UnitDef {
     pub vision_range: f32,       // fog-of-war sight radius in world units
     pub turn_speed: Option<f32>, // radians per second; None for agile units that don't rotate
     pub anchor_time: Option<f32>,// seconds to deploy ground anchors before firing; None if mobile-firing
+    pub cost: u32,               // credits spent to train/build this unit
     pub export_value: u32,       // credits earned when collected by the cargo helicopter in the Export Zone
     pub weapon: Option<WeaponDef>,
 }
@@ -55,6 +59,11 @@ impl UnitDef {
     /// Currently based on `max_hp`; can incorporate firepower once weapons exist in Phase 3.
     pub fn strength(&self) -> i32 {
         self.max_hp
+    }
+
+    /// Time in seconds to build/train this unit, scaled directly from its `max_hp`.
+    pub fn build_time(&self) -> f32 {
+        self.max_hp as f32 * UNIT_BUILD_SECS_PER_HP
     }
 }
 
@@ -83,7 +92,8 @@ impl UnitKind {
                 vision_range: 15.0,
                 turn_speed: None,
                 anchor_time: None,
-                export_value: 75,
+                cost: 65,
+                export_value: 100,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::MachineGunBullet,
                     damage: 1,
@@ -110,7 +120,8 @@ impl UnitKind {
                 vision_range: 11.0,
                 turn_speed: Some(7.0),
                 anchor_time: None,
-                export_value: 180,
+                cost: 150,
+                export_value: 230,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::Rocket,
                     damage: 35,
@@ -137,7 +148,8 @@ impl UnitKind {
                 vision_range: 10.0,
                 turn_speed: None,
                 anchor_time: None,
-                export_value: 100,
+                cost: 50,
+                export_value: 80,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::MachineGunBullet,
                     damage: 2,
@@ -164,6 +176,7 @@ impl UnitKind {
                 vision_range: 11.0,
                 turn_speed: Some(8.0),
                 anchor_time: None,
+                cost: 120,
                 export_value: 200,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::LightShell,
@@ -191,6 +204,7 @@ impl UnitKind {
                 vision_range: 10.0,
                 turn_speed: Some(2.5),
                 anchor_time: Some(5.0),
+                cost: 260,
                 export_value: 400,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::ArtilleryShell,
@@ -218,6 +232,7 @@ impl UnitKind {
                 vision_range: 11.5,
                 turn_speed: Some(5.5),
                 anchor_time: None,
+                cost: 200,
                 export_value: 320,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::MediumShell,
@@ -245,6 +260,7 @@ impl UnitKind {
                 vision_range: 12.0,
                 turn_speed: Some(4.0),
                 anchor_time: None,
+                cost: 350,
                 export_value: 550,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::HeavyShell,
@@ -320,6 +336,25 @@ impl BuildingKind {
     /// True if this building produces units and supports selecting a collection (rally) point.
     pub fn supports_rally_point(self) -> bool {
         self.def().can_produce
+    }
+
+    /// Units that can be trained/built by this structure.
+    pub fn producible_units(self) -> &'static [UnitKind] {
+        match self {
+            BuildingKind::Barracks => &[UnitKind::Soldier, UnitKind::Scout],
+            BuildingKind::Factory => &[
+                UnitKind::LightTank,
+                UnitKind::MediumTank,
+                UnitKind::HeavyTank,
+                UnitKind::RocketLauncher,
+            ],
+            _ => &[],
+        }
+    }
+
+    /// True if this building can train/build `unit`.
+    pub fn can_produce_unit(self, unit: UnitKind) -> bool {
+        self.producible_units().contains(&unit)
     }
 
     pub fn def(self) -> &'static BuildingDef {
@@ -689,5 +724,54 @@ mod tests {
             assert!(!w.indirect_fire);
             assert!(w.max_ammo.is_none());
         }
+    }
+
+    #[test]
+    fn unit_costs_export_profit_and_health_scaled_build_times_hold() {
+        let soldier_cost = UnitKind::Soldier.def().cost;
+        for kind in UnitKind::ALL {
+            let def = kind.def();
+            assert!(def.cost > 0, "{} must have positive cost", def.name);
+            assert!(
+                def.export_value > def.cost,
+                "{} export_value ({}) should exceed cost ({})",
+                def.name,
+                def.export_value,
+                def.cost
+            );
+            assert!(def.build_time() > 0.0, "{} must have positive build time", def.name);
+            if kind != UnitKind::Soldier {
+                assert!(
+                    soldier_cost < def.cost,
+                    "Soldier ({soldier_cost}) must be cheaper than {} ({})",
+                    def.name,
+                    def.cost
+                );
+            }
+        }
+
+        // Build time strictly tracks health: HeavyTank > MediumTank > LightTank > RocketLauncher > Scout
+        assert!(UnitKind::HeavyTank.def().build_time() > UnitKind::MediumTank.def().build_time());
+        assert!(UnitKind::MediumTank.def().build_time() > UnitKind::LightTank.def().build_time());
+        assert!(UnitKind::LightTank.def().build_time() > UnitKind::Soldier.def().build_time());
+        assert!(UnitKind::Soldier.def().build_time() > UnitKind::RocketLauncher.def().build_time());
+        assert!(UnitKind::RocketLauncher.def().build_time() > UnitKind::Scout.def().build_time());
+
+        // Building production rosters
+        assert_eq!(
+            BuildingKind::Barracks.producible_units(),
+            &[UnitKind::Soldier, UnitKind::Scout]
+        );
+        assert_eq!(
+            BuildingKind::Factory.producible_units(),
+            &[
+                UnitKind::LightTank,
+                UnitKind::MediumTank,
+                UnitKind::HeavyTank,
+                UnitKind::RocketLauncher,
+            ]
+        );
+        assert!(BuildingKind::Depot.producible_units().is_empty());
+        assert!(BuildingKind::Turret.producible_units().is_empty());
     }
 }

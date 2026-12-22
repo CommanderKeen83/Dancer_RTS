@@ -161,6 +161,42 @@ pub fn update_construction(w: &mut World) {
             w.turn_speeds.insert(e, TurnSpeed(turn_speed));
         }
     }
+
+    // Advance active unit production queues on completed Barracks and Factories
+    let mut produced: Vec<(Entity, crate::sim::defs::UnitKind)> = Vec::new();
+    let mut empty_queues: Vec<Entity> = Vec::new();
+    let producers: Vec<Entity> = w.production.iter().map(|(e, _)| e).collect();
+    for e in producers {
+        if !w.entities.is_alive(e)
+            || w.construction.get(e).is_some()
+            || w.healths.get(e).is_some_and(|h| h.current <= 0)
+        {
+            continue;
+        }
+        let Some(pq) = w.production.get_mut(e) else {
+            continue;
+        };
+        let Some(front) = pq.queue.front_mut() else {
+            empty_queues.push(e);
+            continue;
+        };
+        front.elapsed_ticks = (front.elapsed_ticks + 1).min(front.total_ticks);
+        if front.is_complete() {
+            let kind = front.kind;
+            pq.queue.pop_front();
+            produced.push((e, kind));
+            if pq.is_empty() {
+                empty_queues.push(e);
+            }
+        }
+    }
+
+    for e in empty_queues {
+        w.production.remove(e);
+    }
+    for (producer, kind) in produced {
+        w.spawn_produced_unit(producer, kind);
+    }
 }
 
 #[cfg(test)]
@@ -607,5 +643,134 @@ mod tests {
 
         // Outside Armistice Zone (tile (29, 20) -> world (9.5, 0.5)) -> allowed
         assert!(can_place_building(&sim.world, BuildingKind::Turret, TileCoord { x: 29, z: 20 }, None));
+    }
+
+    #[test]
+    fn barracks_and_factory_build_respective_units_scaled_by_health_and_spend_credits() {
+        let mut sim = flat_sim(40, 40);
+        sim.world.credits.clear();
+        sim.world.add_credits(LOCAL_PLAYER, 2000);
+
+        let barracks = sim
+            .world
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 8, z: 8 }, LOCAL_PLAYER)
+            .expect("barracks spawns");
+        let factory = sim
+            .world
+            .spawn_building(BuildingKind::Factory, TileCoord { x: 16, z: 8 }, LOCAL_PLAYER)
+            .expect("factory spawns");
+
+        // Unfinished buildings cannot queue unit production
+        assert!(!sim.world.can_queue_unit(barracks, UnitKind::Soldier));
+        assert!(!sim.world.can_queue_unit(factory, UnitKind::LightTank));
+
+        sim.world.construction.remove(barracks);
+        sim.world.construction.remove(factory);
+
+        // Barracks builds Soldiers and Scouts only; rejects tanks/rocket launchers
+        assert!(sim.world.can_queue_unit(barracks, UnitKind::Soldier));
+        assert!(sim.world.can_queue_unit(barracks, UnitKind::Scout));
+        assert!(!sim.world.can_queue_unit(barracks, UnitKind::LightTank));
+        assert!(!sim.world.can_queue_unit(barracks, UnitKind::HeavyTank));
+        assert!(!sim.world.can_queue_unit(barracks, UnitKind::RocketLauncher));
+
+        // Factory builds Light/Medium/Heavy Tanks and Rocket Launchers; rejects infantry
+        assert!(sim.world.can_queue_unit(factory, UnitKind::LightTank));
+        assert!(sim.world.can_queue_unit(factory, UnitKind::MediumTank));
+        assert!(sim.world.can_queue_unit(factory, UnitKind::HeavyTank));
+        assert!(sim.world.can_queue_unit(factory, UnitKind::RocketLauncher));
+        assert!(!sim.world.can_queue_unit(factory, UnitKind::Soldier));
+        assert!(!sim.world.can_queue_unit(factory, UnitKind::Scout));
+
+        let credits_before = sim.world.credits(LOCAL_PLAYER);
+        // Queue a Soldier (100 HP -> 10s = 200 ticks) at Barracks and a LightTank (120 HP -> 12s = 240 ticks) + HeavyTank (360 HP -> 36s = 720 ticks) at Factory
+        sim.push_command(Command::ProduceUnit { buildings: vec![barracks], kind: UnitKind::Soldier });
+        sim.push_command(Command::ProduceUnit { buildings: vec![factory], kind: UnitKind::LightTank });
+        sim.push_command(Command::ProduceUnit { buildings: vec![factory], kind: UnitKind::HeavyTank });
+        sim.tick();
+
+        let expected_spent = UnitKind::Soldier.def().cost
+            + UnitKind::LightTank.def().cost
+            + UnitKind::HeavyTank.def().cost;
+        assert_eq!(sim.world.credits(LOCAL_PLAYER), credits_before - expected_spent);
+
+        let soldier_ticks = (UnitKind::Soldier.def().build_time() * TICK_RATE).round() as u32;
+        let light_ticks = (UnitKind::LightTank.def().build_time() * TICK_RATE).round() as u32;
+        let heavy_ticks = (UnitKind::HeavyTank.def().build_time() * TICK_RATE).round() as u32;
+        assert!(heavy_ticks > light_ticks && light_ticks > soldier_ticks);
+
+        // Advance to exact Soldier completion tick (tick 200 total; 1 already ran)
+        for _ in 1..soldier_ticks {
+            sim.tick();
+        }
+        let soldiers = sim.world.kinds.iter().filter(|(_, k)| **k == UnitKind::Soldier).count();
+        let lights = sim.world.kinds.iter().filter(|(_, k)| **k == UnitKind::LightTank).count();
+        assert_eq!(soldiers, 1, "Soldier should complete after its health-based build time");
+        assert_eq!(lights, 0, "LightTank (higher HP) should still be building when Soldier finishes");
+
+        // Advance until LightTank completes
+        for _ in soldier_ticks..light_ticks {
+            sim.tick();
+        }
+        assert_eq!(
+            sim.world.kinds.iter().filter(|(_, k)| **k == UnitKind::LightTank).count(),
+            1,
+            "LightTank should finish after its build time"
+        );
+        assert_eq!(
+            sim.world.kinds.iter().filter(|(_, k)| **k == UnitKind::HeavyTank).count(),
+            0,
+            "HeavyTank should now be building in the Factory queue"
+        );
+
+        // Advance until HeavyTank completes
+        for _ in 0..heavy_ticks {
+            sim.tick();
+        }
+        assert_eq!(
+            sim.world.kinds.iter().filter(|(_, k)| **k == UnitKind::HeavyTank).count(),
+            1,
+            "HeavyTank should finish after its longer health-based build time"
+        );
+        assert!(sim.world.production.get(barracks).is_none());
+        assert!(sim.world.production.get(factory).is_none());
+    }
+
+    #[test]
+    fn unit_production_enforces_credits_and_load_balances_across_selected_factories() {
+        let mut sim = flat_sim(40, 40);
+        sim.world.credits.clear();
+        let light_cost = UnitKind::LightTank.def().cost;
+        sim.world.add_credits(LOCAL_PLAYER, light_cost * 2);
+
+        let fac_a = sim
+            .world
+            .spawn_building(BuildingKind::Factory, TileCoord { x: 8, z: 8 }, LOCAL_PLAYER)
+            .expect("factory A spawns");
+        let fac_b = sim
+            .world
+            .spawn_building(BuildingKind::Factory, TileCoord { x: 14, z: 8 }, LOCAL_PLAYER)
+            .expect("factory B spawns");
+        sim.world.construction.remove(fac_a);
+        sim.world.construction.remove(fac_b);
+
+        // Queue 3 LightTanks with credits for only 2 -> distributes 1 to fac_a, 1 to fac_b, rejects 3rd
+        sim.push_command(Command::ProduceUnit {
+            buildings: vec![fac_a, fac_b],
+            kind: UnitKind::LightTank,
+        });
+        sim.push_command(Command::ProduceUnit {
+            buildings: vec![fac_a, fac_b],
+            kind: UnitKind::LightTank,
+        });
+        sim.push_command(Command::ProduceUnit {
+            buildings: vec![fac_a, fac_b],
+            kind: UnitKind::LightTank,
+        });
+        sim.tick();
+
+        assert_eq!(sim.world.credits(LOCAL_PLAYER), 0);
+        assert_eq!(sim.world.production.get(fac_a).map( |pq| pq.len()), Some(1));
+        assert_eq!(sim.world.production.get(fac_b).map( |pq| pq.len()), Some(1));
     }
 }

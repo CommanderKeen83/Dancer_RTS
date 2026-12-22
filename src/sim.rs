@@ -54,6 +54,7 @@ pub struct World {
     pub construction: SparseSet<Construction>,
     pub upgrades: SparseSet<ActiveUpgrade>,
     pub rally_points: SparseSet<RallyPoint>,
+    pub production: SparseSet<ProductionQueue>,
     pub healths: SparseSet<Health>,
     pub radii: SparseSet<Radius>,
     pub formation_members: SparseSet<FormationId>,
@@ -62,6 +63,9 @@ pub struct World {
     pub impacts: Vec<ImpactEffect>,
     next_formation_id: u64,
 }
+
+/// Starting credits granted to each player at the beginning of a match (`Sim::new`).
+pub const STARTING_CREDITS: u32 = 250;
 
 impl World {
     pub fn new() -> Self {
@@ -94,6 +98,7 @@ impl World {
             construction: SparseSet::new(),
             upgrades: SparseSet::new(),
             rally_points: SparseSet::new(),
+            production: SparseSet::new(),
             healths: SparseSet::new(),
             radii: SparseSet::new(),
             formation_members: SparseSet::new(),
@@ -276,9 +281,72 @@ impl World {
             .or_else(|| self.map.nearest_passable(self.map.clamp(doorway, MAX_UNIT_RADIUS)))
     }
 
+    /// True if `producer` is a completed, alive building that can train `kind`, has queue capacity,
+    /// and its owner has enough credits to pay `kind.def().cost`.
+    pub fn can_queue_unit(&self, producer: Entity, kind: UnitKind) -> bool {
+        if !self.entities.is_alive(producer)
+            || self.construction.get(producer).is_some()
+            || self.healths.get(producer).is_some_and(|h| h.current <= 0)
+        {
+            return false;
+        }
+        let Some(b) = self.buildings.get(producer) else {
+            return false;
+        };
+        if !b.kind.can_produce_unit(kind) {
+            return false;
+        }
+        if self.production.get(producer).is_some_and(|pq| pq.len() >= MAX_PRODUCTION_QUEUE) {
+            return false;
+        }
+        let Some(owner) = self.owners.get(producer).map(|o| o.0) else {
+            return false;
+        };
+        self.credits(owner) >= kind.def().cost
+    }
+
+    /// Queues one `kind` unit at the best eligible building in `buildings` (shortest queue first),
+    /// deducting `kind.def().cost` from that building's owner. Returns the chosen producer entity.
+    pub fn queue_unit_production(&mut self, buildings: &[Entity], kind: UnitKind) -> Option<Entity> {
+        let mut best: Option<(Entity, usize, u32)> = None;
+        for &e in buildings {
+            if !self.can_queue_unit(e, kind) {
+                continue;
+            }
+            let (qlen, rem_ticks) = self
+                .production
+                .get(e)
+                .map_or((0, 0), |pq| (pq.len(), pq.total_remaining_ticks()));
+            let better = match best {
+                None => true,
+                Some((be, b_len, b_rem)) => {
+                    (qlen, rem_ticks, e.index, e.generation)
+                        < (b_len, b_rem, be.index, be.generation)
+                }
+            };
+            if better {
+                best = Some((e, qlen, rem_ticks));
+            }
+        }
+
+        let (producer, _, _) = best?;
+        let owner = self.owners.get(producer)?.0;
+        let cost = kind.def().cost;
+        if !self.spend_credits(owner, cost) {
+            return None;
+        }
+        if let Some(pq) = self.production.get_mut(producer) {
+            pq.queue.push_back(ProductionOrder::new(kind));
+        } else {
+            let mut pq = ProductionQueue::default();
+            pq.queue.push_back(ProductionOrder::new(kind));
+            self.production.insert(producer, pq);
+        }
+        Some(producer)
+    }
+
     /// Spawns a newly produced unit outside `producer` (a completed Barracks or Factory) and,
     /// if a collection point is set, immediately dispatches the unit to traverse there.
-    #[allow(dead_code)]
     pub fn spawn_produced_unit(&mut self, producer: Entity, kind: UnitKind) -> Option<Entity> {
         if !self.entities.is_alive(producer)
             || self.construction.get(producer).is_some()
@@ -373,6 +441,7 @@ impl World {
             self.construction.remove(e);
             self.upgrades.remove(e);
             self.rally_points.remove(e);
+            self.production.remove(e);
             self.positions.remove(e);
             self.prev_positions.remove(e);
             self.facings.remove(e);
@@ -410,6 +479,21 @@ impl World {
         }
         let entry = self.credits.entry(player).or_insert(0);
         *entry = entry.saturating_add(amount);
+    }
+
+    /// Deducts `amount` from `player`'s balance if sufficient credits exist; returns `true` on success.
+    pub fn spend_credits(&mut self, player: u8, amount: u32) -> bool {
+        if amount == 0 {
+            return true;
+        }
+        let Some(entry) = self.credits.get_mut(&player) else {
+            return false;
+        };
+        if *entry < amount {
+            return false;
+        }
+        *entry -= amount;
+        true
     }
 
     /// True if `pos` lies inside the shared Export Zone.
@@ -672,6 +756,8 @@ pub struct Sim {
 impl Sim {
     pub fn new() -> Self {
         let mut world = World::new();
+        world.add_credits(0, STARTING_CREDITS);
+        world.add_credits(1, STARTING_CREDITS);
 
         // Player (owner 0): all 7 kinds (3 Scouts, 2 Soldiers, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery, 1 Rocket Launcher)
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);

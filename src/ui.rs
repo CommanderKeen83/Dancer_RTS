@@ -6,7 +6,7 @@ use crate::render::units::owner_color_by_id;
 use crate::selection::DRAG_THRESHOLD;
 use crate::sim::{
     components::{AnchorPhase, Weapon},
-    defs::{BuildingUpgrade, EntityKind},
+    defs::{BuildingUpgrade, EntityKind, UnitKind},
     ecs::Entity,
     export_zone::HelicopterPhase,
     formation::{selection_formation, FormationKind},
@@ -70,6 +70,7 @@ pub enum UiAction {
     Build(BuildingKind),
     Upgrade(BuildingUpgrade),
     RallyPoint,
+    ProduceUnit(UnitKind),
 }
 
 /// Active map-targeting mode armed from the command card or build menu (local client state).
@@ -222,11 +223,62 @@ const RALLY_SLOT: ActionSlot = ActionSlot {
     accent: Color::new(72, 225, 168, 255),
 };
 
+const BARRACKS_PRODUCTION_SLOTS: [ActionSlot; 2] = [
+    ActionSlot {
+        action: UiAction::ProduceUnit(UnitKind::Soldier),
+        label: "SLD",
+        hotkey: "1",
+        accent: Color::new(98, 218, 128, 255),
+    },
+    ActionSlot {
+        action: UiAction::ProduceUnit(UnitKind::Scout),
+        label: "SCT",
+        hotkey: "2",
+        accent: Color::new(112, 208, 245, 255),
+    },
+];
+
+const FACTORY_PRODUCTION_SLOTS: [ActionSlot; 4] = [
+    ActionSlot {
+        action: UiAction::ProduceUnit(UnitKind::LightTank),
+        label: "LTK",
+        hotkey: "1",
+        accent: Color::new(238, 198, 78, 255),
+    },
+    ActionSlot {
+        action: UiAction::ProduceUnit(UnitKind::MediumTank),
+        label: "MTK",
+        hotkey: "2",
+        accent: Color::new(238, 152, 62, 255),
+    },
+    ActionSlot {
+        action: UiAction::ProduceUnit(UnitKind::HeavyTank),
+        label: "HTK",
+        hotkey: "3",
+        accent: Color::new(235, 96, 84, 255),
+    },
+    ActionSlot {
+        action: UiAction::ProduceUnit(UnitKind::RocketLauncher),
+        label: "RKT",
+        hotkey: "4",
+        accent: Color::new(200, 138, 242, 255),
+    },
+];
+
+fn production_slots_for(kind: BuildingKind) -> &'static [ActionSlot] {
+    match kind {
+        BuildingKind::Barracks => &BARRACKS_PRODUCTION_SLOTS,
+        BuildingKind::Factory => &FACTORY_PRODUCTION_SLOTS,
+        _ => &[],
+    }
+}
+
 fn action_slots(
     show_formations: bool,
     show_anchor: bool,
     show_upgrade_mg: bool,
     show_rally: bool,
+    producer_kind: Option<BuildingKind>,
     can_move: bool,
     can_attack: bool,
 ) -> [Option<ActionSlot>; 6] {
@@ -241,7 +293,13 @@ fn action_slots(
     if show_rally {
         slots[0] = Some(RALLY_SLOT);
     }
-    if show_anchor {
+    if let Some(pk) = producer_kind {
+        for (i, &slot) in production_slots_for(pk).iter().enumerate() {
+            if 1 + i < slots.len() {
+                slots[1 + i] = Some(slot);
+            }
+        }
+    } else if show_anchor {
         slots[3] = Some(ANCHOR_SLOTS[0]);
         slots[4] = Some(ANCHOR_SLOTS[1]);
     } else if show_formations {
@@ -451,6 +509,17 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
                 rows.push(("Upgrade", format!("{} {pct}% ({rem}s)", up.upgrade.def().short_name)));
             } else if b.has_upgrade(BuildingUpgrade::MachineGun) {
                 rows.push(("Upgrade", BuildingUpgrade::MachineGun.def().name.to_string()));
+            } else if let Some(pq) = world.production.get(e).filter(|pq| !pq.is_empty()) {
+                let front = pq.front().unwrap();
+                let pct = (front.progress() * 100.0).floor() as i32;
+                let rem = front.remaining_secs().ceil() as i32;
+                let extra = pq.len().saturating_sub(1);
+                let val = if extra > 0 {
+                    format!("{} {pct}% (+{extra})", front.kind.def().name)
+                } else {
+                    format!("{} {pct}% ({rem}s)", front.kind.def().name)
+                };
+                rows.push(("Train", val));
             } else {
                 rows.push(("Status", "Active".to_string()));
             }
@@ -702,6 +771,10 @@ pub struct Ui {
     upgrade_mg: Option<UpgradeButtonState>, // Machine Gun upgrade state for selected Observation Tower(s)
     show_rally: bool,           // true when all selected entities are Barracks / Factory
     rally_active: bool,         // true when any selected Barracks / Factory has a collection point set
+    producer_kind: Option<BuildingKind>, // Some(Barracks) or Some(Factory) when all selected share that producer kind
+    producer_ready: bool,       // true when at least one selected Barracks/Factory has finished construction
+    producer_credits: u32,      // available credits of the selected producer's owner
+    queued_counts: Vec<(UnitKind, usize)>, // total queued count per UnitKind across selected producers
     can_move: bool,             // false when all selected entities are buildings or anchored
     can_attack: bool,           // false when all selected entities are unarmed buildings or unanchored Artillery
     attack_active: bool,        // true when any selected unit has an active AttackTarget
@@ -734,6 +807,10 @@ impl Ui {
             upgrade_mg: None,
             show_rally: false,
             rally_active: false,
+            producer_kind: None,
+            producer_ready: false,
+            producer_credits: 0,
+            queued_counts: Vec::new(),
             can_move: true,
             can_attack: true,
             attack_active: false,
@@ -982,6 +1059,38 @@ impl Ui {
             self.rally_active = all_rally_capable
                 && selected.iter().any(|&e| world.rally_points.get(e).is_some());
 
+            let shared_producer = selected
+                .first()
+                .and_then(|&e| world.buildings.get(e).map(|b| b.kind))
+                .filter(|&k| !k.producible_units().is_empty())
+                .filter(|&k| {
+                    selected
+                        .iter()
+                        .all(|&e| world.buildings.get(e).is_some_and(|b| b.kind == k))
+                });
+            self.producer_kind = shared_producer;
+            self.producer_ready = shared_producer.is_some()
+                && selected
+                    .iter()
+                    .any(|&e| world.entities.is_alive(e) && world.construction.get(e).is_none());
+            self.producer_credits = selected
+                .first()
+                .and_then(|&e| world.owners.get(e).map(|o| world.credits(o.0)))
+                .unwrap_or(self.local_credits);
+            self.queued_counts.clear();
+            if let Some(pk) = shared_producer {
+                for &unit_kind in pk.producible_units() {
+                    let count: usize = selected
+                        .iter()
+                        .filter_map(|&e| world.production.get(e))
+                        .map(|pq| pq.count_of(unit_kind))
+                        .sum();
+                    if count > 0 {
+                        self.queued_counts.push((unit_kind, count));
+                    }
+                }
+            }
+
             if self.stats.hint.is_none() {
                 let any_refilling = selected
                     .iter()
@@ -989,15 +1098,33 @@ impl Ui {
                 let all_empty = selected
                     .iter()
                     .all(|&e| world.weapons.get(e).is_some_and(Weapon::is_empty));
-                self.stats.hint = match self.upgrade_mg {
+                let hovered_prod_hint = self.hover_action.and_then(|idx| {
+                    let pk = self.producer_kind?;
+                    let slot = production_slots_for(pk).get(idx.checked_sub(1)?)?;
+                    match slot.action {
+                        UiAction::ProduceUnit(UnitKind::Soldier) => Some("Soldier: $50 (10s)"),
+                        UiAction::ProduceUnit(UnitKind::Scout) => Some("Scout: $65 (6s)"),
+                        UiAction::ProduceUnit(UnitKind::LightTank) => Some("Light Tank: $120 (12s)"),
+                        UiAction::ProduceUnit(UnitKind::MediumTank) => Some("Medium Tank: $200 (20s)"),
+                        UiAction::ProduceUnit(UnitKind::HeavyTank) => Some("Heavy Tank: $350 (36s)"),
+                        UiAction::ProduceUnit(UnitKind::RocketLauncher) => {
+                            Some("Rocket Launcher: $150 (8s)")
+                        }
+                        _ => None,
+                    }
+                });
+                self.stats.hint = hovered_prod_hint.or_else(|| match self.upgrade_mg {
                     Some(UpgradeButtonState::Locked) => Some("Finish tower to upgrade"),
                     Some(UpgradeButtonState::Available) => Some("U: Upgrade Machine Gun"),
                     Some(UpgradeButtonState::Installing) => Some("Installing Machine Gun..."),
+                    _ if self.producer_kind.is_some() && !self.producer_ready => {
+                        Some("Finish building to produce")
+                    }
                     _ if self.show_rally => Some("Y: Set collection point"),
                     _ if any_refilling => Some("Refilling at Depot..."),
                     _ if all_empty => Some("Empty - Refill at Depot"),
                     _ => None,
-                };
+                });
             }
             if !groups.is_empty() {
                 self.groups = groups;
@@ -1143,6 +1270,9 @@ impl Ui {
 
         let mut action = None;
         let can_click_upgrade_mg = self.upgrade_mg == Some(UpgradeButtonState::Available);
+        let can_produce_kind = |kind: UnitKind| -> bool {
+            self.producer_ready && self.producer_credits >= kind.def().cost
+        };
         if self.has_selection {
             if self.can_move && input.action_move_down {
                 self.pressed_action = Some(0);
@@ -1158,6 +1288,14 @@ impl Ui {
                 self.pressed_action = Some(4);
             } else if can_click_upgrade_mg && input.action_upgrade_down {
                 self.pressed_action = Some(3);
+            } else if let (Some(pk), Some(idx)) = (self.producer_kind, input.build_hotkey_down) {
+                if let Some(slot) = production_slots_for(pk).get(idx) {
+                    if let UiAction::ProduceUnit(kind) = slot.action {
+                        if can_produce_kind(kind) {
+                            self.pressed_action = Some(1 + idx);
+                        }
+                    }
+                }
             }
 
             if self.can_move && input.action_move_pressed {
@@ -1178,6 +1316,14 @@ impl Ui {
                 action = Some(UiAction::Detach);
             } else if can_click_upgrade_mg && input.action_upgrade_pressed {
                 action = Some(UiAction::Upgrade(BuildingUpgrade::MachineGun));
+            } else if let (Some(pk), Some(idx)) = (self.producer_kind, input.build_hotkey_pressed) {
+                if let Some(slot) = production_slots_for(pk).get(idx) {
+                    if let UiAction::ProduceUnit(kind) = slot.action {
+                        if can_produce_kind(kind) {
+                            action = Some(UiAction::ProduceUnit(kind));
+                        }
+                    }
+                }
             }
         }
 
@@ -1207,6 +1353,7 @@ impl Ui {
                 self.show_anchor,
                 self.upgrade_mg.is_some(),
                 self.show_rally,
+                self.producer_kind,
                 self.can_move,
                 self.can_attack,
             );
@@ -1214,6 +1361,7 @@ impl Ui {
                 if let Some(slot) = slots[i] {
                     let enabled = match slot.action {
                         UiAction::Upgrade(BuildingUpgrade::MachineGun) => can_click_upgrade_mg,
+                        UiAction::ProduceUnit(kind) => can_produce_kind(kind),
                         _ => true,
                     };
                     if enabled {
@@ -1292,6 +1440,10 @@ impl Ui {
             self.upgrade_mg,
             self.show_rally,
             self.rally_active,
+            self.producer_kind,
+            self.producer_ready,
+            self.producer_credits,
+            &self.queued_counts,
             self.can_move,
             self.can_attack,
             self.attack_active,
@@ -1548,6 +1700,10 @@ fn draw_actions(
     upgrade_mg: Option<UpgradeButtonState>,
     show_rally: bool,
     rally_active: bool,
+    producer_kind: Option<BuildingKind>,
+    producer_ready: bool,
+    producer_credits: u32,
+    queued_counts: &[(UnitKind, usize)],
     can_move: bool,
     can_attack: bool,
     attack_active: bool,
@@ -1558,6 +1714,7 @@ fn draw_actions(
         show_anchor,
         upgrade_mg.is_some(),
         show_rally,
+        producer_kind,
         can_move,
         can_attack,
     );
@@ -1571,11 +1728,20 @@ fn draw_actions(
             continue;
         };
 
-        let is_locked = matches!(
-            slot.action,
-            UiAction::Upgrade(BuildingUpgrade::MachineGun)
-                if upgrade_mg == Some(UpgradeButtonState::Locked)
-        );
+        let is_locked = match slot.action {
+            UiAction::Upgrade(BuildingUpgrade::MachineGun) => {
+                upgrade_mg == Some(UpgradeButtonState::Locked)
+            }
+            UiAction::ProduceUnit(kind) => !producer_ready || producer_credits < kind.def().cost,
+            _ => false,
+        };
+        let queued = match slot.action {
+            UiAction::ProduceUnit(kind) => queued_counts
+                .iter()
+                .find_map(|&(k, c)| (k == kind).then_some(c))
+                .unwrap_or(0),
+            _ => 0,
+        };
         let is_active = match slot.action {
             UiAction::Attack => attack_active,
             UiAction::ToggleFormation(k) => active_formation == Some(k),
@@ -1585,6 +1751,7 @@ fn draw_actions(
                 matches!(upgrade_mg, Some(UpgradeButtonState::Installing | UpgradeButtonState::Installed))
             }
             UiAction::RallyPoint => rally_active,
+            UiAction::ProduceUnit(_) => queued > 0,
             _ => false,
         };
         let accent = if is_locked {
@@ -1604,6 +1771,34 @@ fn draw_actions(
             is_active,
             |d, cx, cy, s, color| draw_action_icon(d, slot.action, cx, cy, s, color),
         );
+
+        // Top-right cost badge (and bottom-right queue count when > 0) for unit production buttons
+        if let UiAction::ProduceUnit(kind) = slot.action {
+            let (x, y, w, h) =
+                (rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
+            let pad = 2 * scale;
+            let fs = 4 * scale;
+            let cost = kind.def().cost;
+            let cost_text = format!("${cost}");
+            let cw = d.measure_text(&cost_text, fs);
+            let cost_color = if !producer_ready {
+                Color::new(118, 124, 136, 255)
+            } else if producer_credits >= cost {
+                Color::new(248, 204, 68, 255)
+            } else {
+                Color::new(230, 92, 92, 255)
+            };
+            d.draw_text(&cost_text, x + w - cw - pad, y + pad, fs, cost_color);
+
+            if queued > 0 {
+                let q_text = format!("x{queued}");
+                let qw = d.measure_text(&q_text, fs);
+                let qx = x + w - qw - pad;
+                let qy = y + h - fs - pad;
+                d.draw_rectangle(qx - scale, qy - scale, qw + 2 * scale, fs + scale, Color::new(16, 20, 28, 220));
+                d.draw_text(&q_text, qx, qy, fs, Color::YELLOW);
+            }
+        }
     }
 }
 
@@ -1707,6 +1902,54 @@ fn draw_action_icon(
             d.draw_line(pole_x + t + r + t, cy - r, pole_x + t + r - t, cy - r / 2, color);
             d.draw_line(pole_x + t + r - t, cy - r / 2, pole_x + t + r + t, cy - t, color);
         }
+        UiAction::ProduceUnit(kind) => match kind {
+            UnitKind::Soldier => {
+                // Infantry silhouette: helmet head, torso, and held rifle
+                d.draw_circle(cx - t, cy - r + 2 * t, (t + t / 2) as f32, color);
+                d.draw_rectangle(cx - 2 * t, cy - t, 3 * t, r, color);
+                d.draw_line(cx - t, cy + r - t, cx - 2 * t, cy + r + t, color);
+                d.draw_line(cx, cy + r - t, cx + t, cy + r + t, color);
+                d.draw_line(cx, cy, cx + r, cy - 2 * t, color);
+            }
+            UnitKind::Scout => {
+                // Fast forward double-chevron + recon eye dot
+                d.draw_line(cx - r, cy - r / 2, cx - t, cy, color);
+                d.draw_line(cx - r, cy + r / 2, cx - t, cy, color);
+                d.draw_line(cx, cy - r / 2, cx + r - t, cy, color);
+                d.draw_line(cx, cy + r / 2, cx + r - t, cy, color);
+                d.draw_circle_lines(cx + t, cy - r / 2 - t, (t + 1) as f32, color);
+            }
+            UnitKind::LightTank => {
+                // Compact tank hull + slim turret & barrel
+                d.draw_rectangle(cx - r + t, cy + t, 2 * (r - t), 2 * t, color);
+                d.draw_rectangle(cx - 2 * t, cy - t, 3 * t, 2 * t, color);
+                d.draw_rectangle(cx + t, cy - t, r - t, t, color);
+            }
+            UnitKind::MediumTank => {
+                // Balanced tank hull + turret + cannon
+                d.draw_rectangle(cx - r, cy + t, 2 * r, 3 * t, color);
+                d.draw_rectangle(cx - 2 * t, cy - 2 * t, 4 * t, 3 * t, color);
+                d.draw_rectangle(cx + 2 * t, cy - t, r - t, t, color);
+            }
+            UnitKind::HeavyTank => {
+                // Heavy wide armored hull + bulky turret + thick gun barrel
+                d.draw_rectangle(cx - r - t, cy + t, 2 * r + 2 * t, 3 * t, color);
+                d.draw_rectangle(cx - 3 * t, cy - 2 * t, 5 * t, 3 * t, color);
+                d.draw_rectangle(cx + 2 * t, cy - 2 * t, r, 2 * t, color);
+            }
+            UnitKind::RocketLauncher => {
+                // Chassis + angled multi-tube rocket pod + exhaust trails
+                d.draw_rectangle(cx - r, cy + 2 * t, 2 * r, 2 * t, color);
+                d.draw_line(cx - 2 * t, cy + t, cx + r - t, cy - r + t, color);
+                d.draw_line(cx - 3 * t, cy, cx + r - 2 * t, cy - r, color);
+                d.draw_line(cx - t, cy + 2 * t, cx + r, cy - r + 2 * t, color);
+                d.draw_rectangle(cx + r - t, cy - r, t, t, color);
+            }
+            UnitKind::Artillery => {
+                d.draw_rectangle(cx - r, cy + t, 2 * r, 2 * t, color);
+                d.draw_line(cx - t, cy + t, cx + r, cy - r, color);
+            }
+        },
         UiAction::SelectGroup { .. } => {}
     }
 }
@@ -3471,7 +3714,7 @@ mod tests {
         use crate::sim::export_zone::{
             HELICOPTER_INTERVAL_TICKS, HELICOPTER_LAUNCH_LEAD_TICKS,
         };
-        use crate::sim::Sim;
+        use crate::sim::{Sim, STARTING_CREDITS};
 
         let mut sim = Sim::new();
         let zone = sim.world.export_zone.expect("default ExportZone exists");
@@ -3479,7 +3722,7 @@ mod tests {
 
         let mut ui = Ui::new();
         ui.update(1.0 / 60.0, &[], &sim.world, false, None);
-        assert_eq!(ui.local_credits, 0);
+        assert_eq!(ui.local_credits, STARTING_CREDITS);
         assert_eq!(ui.recent_payout, None);
         assert_eq!(ui.cargo_status, Some(CargoHudStatus::Countdown(60)));
 
@@ -3496,10 +3739,116 @@ mod tests {
             sim.tick();
         }
         ui.update(1.0 / 60.0, &[], &sim.world, false, None);
-        let expected = UnitKind::MediumTank.def().export_value;
-        assert_eq!(ui.local_credits, expected);
-        assert_eq!(ui.recent_payout, Some(expected));
+        let expected_payout = UnitKind::MediumTank.def().export_value;
+        assert_eq!(ui.local_credits, STARTING_CREDITS + expected_payout);
+        assert_eq!(ui.recent_payout, Some(expected_payout));
         assert_eq!(ui.cargo_status, Some(CargoHudStatus::Pickup));
+    }
+
+    #[test]
+    fn barracks_and_factory_context_window_shows_unit_production_options() {
+        use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut w = World::new();
+        w.map = Map::from_tiles(24, 24, vec![TerrainKind::Grass; 24 * 24]);
+        w.export_zone = None;
+        w.add_credits(LOCAL_PLAYER, 1000);
+
+        let barracks = w
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 4, z: 4 }, LOCAL_PLAYER)
+            .expect("barracks spawns");
+        let factory = w
+            .spawn_building(BuildingKind::Factory, TileCoord { x: 10, z: 4 }, LOCAL_PLAYER)
+            .expect("factory spawns");
+
+        let mut ui = Ui::new();
+        for _ in 0..30 {
+            ui.update(1.0 / 60.0, &[barracks], &w, false, None);
+        }
+
+        // 1. Unfinished Barracks shows its production slots locked (clicking/hotkeys blocked)
+        assert_eq!(ui.producer_kind, Some(BuildingKind::Barracks));
+        assert!(!ui.producer_ready);
+        let l = ui.layout(win);
+        let buttons = action_button_rects(l.actions, l.scale);
+        let center_of = |r: Rectangle| Vector2::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+        let mut click_locked = FrameInput {
+            mouse_pos: center_of(buttons[1]),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_locked), None);
+
+        // 2. Completed Barracks exposes Soldier (slot 1 / key 1) and Scout (slot 2 / key 2)
+        w.construction.remove(barracks);
+        ui.update(1.0 / 60.0, &[barracks], &w, false, None);
+        assert!(ui.producer_ready);
+
+        for (slot_idx, expected_unit) in [(1, UnitKind::Soldier), (2, UnitKind::Scout)] {
+            let mut click = FrameInput {
+                mouse_pos: center_of(buttons[slot_idx]),
+                window_size: win,
+                left_pressed: true,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut click), Some(UiAction::ProduceUnit(expected_unit)));
+
+            let mut hk = FrameInput {
+                window_size: win,
+                build_hotkey_pressed: Some(slot_idx - 1),
+                build_hotkey_down: Some(slot_idx - 1),
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut hk), Some(UiAction::ProduceUnit(expected_unit)));
+        }
+
+        // 3. Completed Factory exposes LightTank (1), MediumTank (2), HeavyTank (3), RocketLauncher (4)
+        w.construction.remove(factory);
+        ui.update(1.0 / 60.0, &[factory], &w, false, None);
+        assert_eq!(ui.producer_kind, Some(BuildingKind::Factory));
+        assert!(ui.producer_ready);
+
+        let l_fac = ui.layout(win);
+        let fac_buttons = action_button_rects(l_fac.actions, l_fac.scale);
+        for (slot_idx, expected_unit) in [
+            (1, UnitKind::LightTank),
+            (2, UnitKind::MediumTank),
+            (3, UnitKind::HeavyTank),
+            (4, UnitKind::RocketLauncher),
+        ] {
+            let mut click = FrameInput {
+                mouse_pos: center_of(fac_buttons[slot_idx]),
+                window_size: win,
+                left_pressed: true,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut click), Some(UiAction::ProduceUnit(expected_unit)));
+        }
+
+        // 4. Insufficient credits disables unaffordable Heavy Tank while keeping Light Tank clickable
+        w.credits.insert(LOCAL_PLAYER, UnitKind::LightTank.def().cost);
+        ui.update(1.0 / 60.0, &[factory], &w, false, None);
+        let mut click_heavy = FrameInput {
+            mouse_pos: center_of(fac_buttons[3]),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_heavy), None);
+        let mut click_light = FrameInput {
+            mouse_pos: center_of(fac_buttons[1]),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_light), Some(UiAction::ProduceUnit(UnitKind::LightTank)));
     }
 }
 

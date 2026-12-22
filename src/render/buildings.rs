@@ -528,6 +528,18 @@ pub fn draw_buildings(
                     }
                 }
             }
+            if let Some(pq) = world.production.get(e) {
+                if let Some(front) = pq.front() {
+                    draw_floating_bar(
+                        d3,
+                        ground,
+                        building_model_height(b.kind) + 0.45,
+                        1.8,
+                        front.progress(),
+                        Color::new(82, 224, 142, 255),
+                    );
+                }
+            }
         }
 
         if is_selected {

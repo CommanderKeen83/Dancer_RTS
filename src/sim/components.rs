@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
 use crate::config::{TICK_DURATION, TICK_RATE};
-use crate::sim::defs::{BuildingKind, WeaponDef};
+use crate::sim::defs::{BuildingKind, UnitKind, WeaponDef};
 use crate::sim::ecs::Entity;
 use crate::sim::map::TileCoord;
 
@@ -317,6 +317,68 @@ impl ActiveUpgrade {
 /// Collection / rally point where newly produced units from a Barracks or Factory traverse.
 #[derive(Clone, Copy, Debug)]
 pub struct RallyPoint(pub Position);
+
+/// Maximum queued production orders per Barracks or Factory.
+pub const MAX_PRODUCTION_QUEUE: usize = 8;
+
+/// Single unit currently being trained/built or waiting in a production building's queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProductionOrder {
+    pub kind: UnitKind,
+    pub elapsed_ticks: u32,
+    pub total_ticks: u32,
+}
+
+impl ProductionOrder {
+    pub fn new(kind: UnitKind) -> Self {
+        let total_ticks = (kind.def().build_time() * TICK_RATE).round().max(1.0) as u32;
+        Self { kind, elapsed_ticks: 0, total_ticks }
+    }
+
+    pub fn progress(&self) -> f32 {
+        (self.elapsed_ticks as f32 / self.total_ticks.max(1) as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn remaining_secs(&self) -> f32 {
+        self.total_ticks.saturating_sub(self.elapsed_ticks) as f32 * TICK_DURATION
+    }
+
+    pub fn remaining_ticks(&self) -> u32 {
+        self.total_ticks.saturating_sub(self.elapsed_ticks)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.elapsed_ticks >= self.total_ticks
+    }
+}
+
+/// Active unit production queue attached to a completed Barracks or Factory.
+#[derive(Clone, Debug, Default)]
+pub struct ProductionQueue {
+    pub queue: VecDeque<ProductionOrder>,
+}
+
+impl ProductionQueue {
+    pub fn front(&self) -> Option<&ProductionOrder> {
+        self.queue.front()
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn count_of(&self, kind: UnitKind) -> usize {
+        self.queue.iter().filter(|o| o.kind == kind).count()
+    }
+
+    pub fn total_remaining_ticks(&self) -> u32 {
+        self.queue.iter().map(ProductionOrder::remaining_ticks).sum()
+    }
+}
 
 #[cfg(test)]
 mod tests {

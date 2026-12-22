@@ -151,6 +151,12 @@ impl Application {
                     self.order_queued_any = false;
                 }
             }
+            UiAction::ProduceUnit(kind) => {
+                let buildings = self.selection.sorted();
+                if !buildings.is_empty() {
+                    self.sim.push_command(Command::ProduceUnit { buildings, kind });
+                }
+            }
         }
     }
 

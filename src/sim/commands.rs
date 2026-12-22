@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::components::{AnchorPhase, AttackTarget, MoveQueue, MoveTarget, Position};
-use super::defs::{BuildingKind, BuildingUpgrade, MAX_UNIT_RADIUS};
+use super::defs::{BuildingKind, BuildingUpgrade, UnitKind, MAX_UNIT_RADIUS};
 use super::ecs::Entity;
 use super::formation::{
     compute_centroid, normalize_heading, order_members_for_formation, selection_formation,
@@ -22,6 +22,7 @@ pub enum Command {
     PlaceBuilding { kind: BuildingKind, origin: TileCoord, owner: u8 },
     UpgradeBuilding { units: Vec<Entity>, upgrade: BuildingUpgrade },
     SetRallyPoint { buildings: Vec<Entity>, target: Position },
+    ProduceUnit { buildings: Vec<Entity>, kind: UnitKind },
     DebugDamage { units: Vec<Entity>, amount: i32 },
 }
 
@@ -48,6 +49,9 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
                 for e in buildings {
                     w.set_rally_point(e, target);
                 }
+            }
+            Command::ProduceUnit { buildings, kind } => {
+                w.queue_unit_production(&buildings, kind);
             }
             Command::DebugDamage { units, amount } => apply_debug_damage(w, &units, amount),
         }
