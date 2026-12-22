@@ -5,6 +5,7 @@ pub mod terrain;
 use crate::config::TILE_SIZE;
 
 use super::components::Position;
+use super::fog::{FLAT_ROCK_BLOCK_HEIGHT, FOG_SUBDIV};
 use terrain::TerrainKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -14,10 +15,12 @@ pub struct TileCoord {
 }
 
 pub struct Map {
-    width: u32,             // tiles along X
-    depth: u32,             // tiles along Z
-    tiles: Vec<TerrainKind>, // row-major: z * width + x
-    heights: Vec<f32>,      // world-space elevation per tile (row-major: z * width + x)
+    width: u32,               // tiles along X
+    depth: u32,               // tiles along Z
+    tiles: Vec<TerrainKind>,  // row-major: z * width + x
+    corner_heights: Vec<f32>, // averaged corner elevations: (width + 1) * (depth + 1)
+    fog_heights: Vec<f32>,    // precomputed LOS elevation per fog sub-cell (width*FOG_SUBDIV x depth*FOG_SUBDIV)
+    blocked: Vec<u16>,        // dynamic obstacle occupancy count per tile (e.g. buildings)
     min_height: f32,
     max_height: f32,
 }
@@ -49,7 +52,87 @@ impl Map {
             }
             (mn, mx)
         };
-        Self { width, depth, tiles, heights, min_height, max_height }
+
+        let cw = width as usize + 1;
+        let cd = depth as usize + 1;
+        let mut corner_heights = vec![0.0_f32; cw * cd];
+        if width > 0 && depth > 0 {
+            let w = width as i32;
+            let d = depth as i32;
+            for vz in 0..=d {
+                for vx in 0..=w {
+                    let mut sum = 0.0_f32;
+                    let mut count = 0u32;
+                    for dz in [-1, 0] {
+                        let tz = vz + dz;
+                        if tz < 0 || tz >= d {
+                            continue;
+                        }
+                        for dx in [-1, 0] {
+                            let tx = vx + dx;
+                            if tx < 0 || tx >= w {
+                                continue;
+                            }
+                            sum += heights[tz as usize * width as usize + tx as usize];
+                            count += 1;
+                        }
+                    }
+                    corner_heights[vz as usize * cw + vx as usize] =
+                        if count > 0 { sum / count as f32 } else { 0.0 };
+                }
+            }
+        }
+
+        let mut map = Self {
+            width,
+            depth,
+            tiles,
+            corner_heights,
+            fog_heights: Vec::new(),
+            blocked: vec![0; n],
+            min_height,
+            max_height,
+        };
+        map.fog_heights = map.build_fog_heights();
+        map
+    }
+
+    fn build_fog_heights(&self) -> Vec<f32> {
+        let fw = (self.width * FOG_SUBDIV) as usize;
+        let fd = (self.depth * FOG_SUBDIV) as usize;
+        if fw == 0 || fd == 0 {
+            return Vec::new();
+        }
+        let is_flat = (self.max_height - self.min_height).abs() < 1e-4;
+        let cell_size = TILE_SIZE / FOG_SUBDIV as f32;
+        let min_x = self.min_x();
+        let min_z = self.min_z();
+        let mut out = vec![0.0_f32; fw * fd];
+
+        for gz in 0..fd {
+            let cz = min_z + (gz as f32 + 0.5) * cell_size;
+            let tz = gz / FOG_SUBDIV as usize;
+            let row = gz * fw;
+            for gx in 0..fw {
+                out[row + gx] = if is_flat {
+                    let tx = gx / FOG_SUBDIV as usize;
+                    if self.tiles[tz * self.width as usize + tx] == TerrainKind::Rock {
+                        FLAT_ROCK_BLOCK_HEIGHT
+                    } else {
+                        0.0
+                    }
+                } else {
+                    let cx = min_x + (gx as f32 + 0.5) * cell_size;
+                    self.height_at(cx, cz)
+                };
+            }
+        }
+        out
+    }
+
+    /// Precomputed LOS terrain elevation per fog sub-cell (`width * FOG_SUBDIV` by `depth * FOG_SUBDIV`).
+    pub fn fog_heights(&self) -> &[f32] {
+        &self.fog_heights
     }
 
     /// Loads a map baked by `tools/bake_map.py` (.rtsmap, little endian).
@@ -117,25 +200,9 @@ impl Map {
         if self.width == 0 || self.depth == 0 {
             return 0.0;
         }
-        let w = self.width as i32;
-        let d = self.depth as i32;
-        let mut sum = 0.0_f32;
-        let mut count = 0u32;
-        for dz in [-1, 0] {
-            let tz = vz + dz;
-            if tz < 0 || tz >= d {
-                continue;
-            }
-            for dx in [-1, 0] {
-                let tx = vx + dx;
-                if tx < 0 || tx >= w {
-                    continue;
-                }
-                sum += self.heights[tz as usize * self.width as usize + tx as usize];
-                count += 1;
-            }
-        }
-        if count > 0 { sum / count as f32 } else { 0.0 }
+        let vx = vx.clamp(0, self.width as i32) as usize;
+        let vz = vz.clamp(0, self.depth as i32) as usize;
+        self.corner_heights[vz * (self.width as usize + 1) + vx]
     }
 
     /// Exact terrain surface elevation at world `(x, z)`, matching the rendered quad triangulation
@@ -264,11 +331,136 @@ impl Map {
         Some(self.tiles[idx])
     }
 
-    /// True if `p` is inside the map and on a passable tile.
+    /// True if a dynamic structure currently occupies tile `t`.
+    pub fn is_tile_blocked(&self, t: TileCoord) -> bool {
+        if t.x < 0 || t.z < 0 || t.x >= self.width as i32 || t.z >= self.depth as i32 {
+            return false;
+        }
+        let idx = t.z as usize * self.width as usize + t.x as usize;
+        self.blocked[idx] > 0
+    }
+
+    /// True if tile `t` is in-bounds, has passable terrain, and is not blocked by a structure.
+    pub fn is_tile_passable(&self, t: TileCoord) -> bool {
+        self.kind_at(t).is_some_and(TerrainKind::passable) && !self.is_tile_blocked(t)
+    }
+
+    /// Marks all in-bounds tiles in `[origin.x..origin.x+width, origin.z..origin.z+depth]` as blocked.
+    pub fn block_rect(&mut self, origin: TileCoord, width: u32, depth: u32) {
+        let w = self.width as i32;
+        let d = self.depth as i32;
+        for dz in 0..depth as i32 {
+            let tz = origin.z + dz;
+            if tz < 0 || tz >= d {
+                continue;
+            }
+            for dx in 0..width as i32 {
+                let tx = origin.x + dx;
+                if tx < 0 || tx >= w {
+                    continue;
+                }
+                let idx = tz as usize * self.width as usize + tx as usize;
+                self.blocked[idx] = self.blocked[idx].saturating_add(1);
+            }
+        }
+    }
+
+    /// Releases a previously blocked tile rectangle.
+    pub fn unblock_rect(&mut self, origin: TileCoord, width: u32, depth: u32) {
+        let w = self.width as i32;
+        let d = self.depth as i32;
+        for dz in 0..depth as i32 {
+            let tz = origin.z + dz;
+            if tz < 0 || tz >= d {
+                continue;
+            }
+            for dx in 0..width as i32 {
+                let tx = origin.x + dx;
+                if tx < 0 || tx >= w {
+                    continue;
+                }
+                let idx = tz as usize * self.width as usize + tx as usize;
+                self.blocked[idx] = self.blocked[idx].saturating_sub(1);
+            }
+        }
+    }
+
+    /// Max elevation difference among the four corners of tile `t` (in world units).
+    /// Returns `None` if `t` is outside map bounds.
+    pub fn tile_slope(&self, t: TileCoord) -> Option<f32> {
+        if t.x < 0 || t.z < 0 || t.x >= self.width as i32 || t.z >= self.depth as i32 {
+            return None;
+        }
+        let h00 = self.corner_height(t.x, t.z);
+        let h01 = self.corner_height(t.x, t.z + 1);
+        let h10 = self.corner_height(t.x + 1, t.z);
+        let h11 = self.corner_height(t.x + 1, t.z + 1);
+        let mn = h00.min(h01).min(h10).min(h11);
+        let mx = h00.max(h01).max(h10).max(h11);
+        Some(mx - mn)
+    }
+
+    /// `(min_corner_height, max_corner_height)` across all corners of a rectangular tile footprint.
+    /// Returns `None` if any tile of the footprint lies outside map bounds.
+    pub fn footprint_height_bounds(
+        &self,
+        origin: TileCoord,
+        width: u32,
+        depth: u32,
+    ) -> Option<(f32, f32)> {
+        if width == 0 || depth == 0 {
+            return None;
+        }
+        let x_end = origin.x + width as i32;
+        let z_end = origin.z + depth as i32;
+        if origin.x < 0 || origin.z < 0 || x_end > self.width as i32 || z_end > self.depth as i32 {
+            return None;
+        }
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        for vz in origin.z..=z_end {
+            for vx in origin.x..=x_end {
+                let h = self.corner_height(vx, vz);
+                mn = mn.min(h);
+                mx = mx.max(h);
+            }
+        }
+        Some((mn, mx))
+    }
+
+    /// World-space center of a rectangular tile footprint `[origin, origin + (width, depth))`.
+    pub fn footprint_center(&self, origin: TileCoord, width: u32, depth: u32) -> Position {
+        Position {
+            x: self.min_x() + (origin.x as f32 + width as f32 * 0.5) * TILE_SIZE,
+            z: self.min_z() + (origin.z as f32 + depth as f32 * 0.5) * TILE_SIZE,
+        }
+    }
+
+    /// World-space XZ bounds `(min_x, max_x, min_z, max_z)` of a rectangular tile footprint.
+    pub fn footprint_world_bounds(
+        &self,
+        origin: TileCoord,
+        width: u32,
+        depth: u32,
+    ) -> (f32, f32, f32, f32) {
+        let min_x = self.min_x() + origin.x as f32 * TILE_SIZE;
+        let max_x = min_x + width as f32 * TILE_SIZE;
+        let min_z = self.min_z() + origin.z as f32 * TILE_SIZE;
+        let max_z = min_z + depth as f32 * TILE_SIZE;
+        (min_x, max_x, min_z, max_z)
+    }
+
+    /// Snaps a world position to the closest tile origin that centers a `(width, depth)` footprint
+    /// under `pos`.
+    pub fn snap_footprint_origin(&self, pos: Position, width: u32, depth: u32) -> TileCoord {
+        let fx = (pos.x - self.min_x()) / TILE_SIZE - width as f32 * 0.5;
+        let fz = (pos.z - self.min_z()) / TILE_SIZE - depth as f32 * 0.5;
+        TileCoord { x: fx.round() as i32, z: fz.round() as i32 }
+    }
+
+    /// True if `p` is inside the map and on a passable, unblocked tile.
     pub fn is_passable(&self, p: Position) -> bool {
-        self.world_to_tile(p)
-            .and_then(|t| self.kind_at(t))
-            .is_some_and(TerrainKind::passable)
+        self.world_to_tile(p).is_some_and(|t| self.is_tile_passable(t))
     }
 
     /// Moves from `from` toward `to`, sliding along blocked axes.
@@ -311,7 +503,7 @@ impl Map {
                         continue;
                     }
                     let t = TileCoord { x: ox + dx, z: oz + dz };
-                    if !self.kind_at(t).is_some_and(TerrainKind::passable) {
+                    if !self.is_tile_passable(t) {
                         continue;
                     }
                     let center = self.tile_center(t);

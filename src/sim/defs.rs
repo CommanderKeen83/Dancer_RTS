@@ -188,6 +188,142 @@ impl UnitKind {
     }
 }
 
+/// Buildable structure types exposed by the map long-press build context menu.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum BuildingKind {
+    ObservationTower,
+    Barracks,
+    Factory,
+    Turret,
+    Wall,
+    Depot,
+    Radar,
+}
+
+pub struct BuildingDef {
+    pub name: &'static str,
+    pub max_hp: i32,
+    pub footprint: (u32, u32),    // occupied tiles: (width along X, depth along Z)
+    pub build_time: f32,          // seconds until construction completes
+    pub vision_range: f32,        // fog-of-war sight radius once completed
+    pub construction_vision: f32, // smaller sight radius while under construction
+    pub eye_height: f32,          // lookout height above terrain for 3D line-of-sight
+}
+
+impl BuildingDef {
+    pub fn strength(&self) -> i32 {
+        self.max_hp
+    }
+}
+
+impl BuildingKind {
+    #[allow(dead_code)]
+    pub const ALL: [BuildingKind; 7] = [
+        BuildingKind::ObservationTower,
+        BuildingKind::Barracks,
+        BuildingKind::Factory,
+        BuildingKind::Turret,
+        BuildingKind::Wall,
+        BuildingKind::Depot,
+        BuildingKind::Radar,
+    ];
+
+    pub fn name(self) -> &'static str {
+        self.def().name
+    }
+
+    pub fn def(self) -> &'static BuildingDef {
+        match self {
+            BuildingKind::ObservationTower => &BuildingDef {
+                name: "Observation Tower",
+                max_hp: 250,
+                footprint: (2, 2),
+                build_time: 60.0,
+                vision_range: 22.0,
+                construction_vision: 5.0,
+                eye_height: 2.4,
+            },
+            BuildingKind::Barracks => &BuildingDef {
+                name: "Barracks",
+                max_hp: 500,
+                footprint: (3, 2),
+                build_time: 75.0,
+                vision_range: 10.0,
+                construction_vision: 5.0,
+                eye_height: 1.3,
+            },
+            BuildingKind::Factory => &BuildingDef {
+                name: "Factory",
+                max_hp: 700,
+                footprint: (3, 3),
+                build_time: 90.0,
+                vision_range: 10.0,
+                construction_vision: 5.0,
+                eye_height: 1.6,
+            },
+            BuildingKind::Turret => &BuildingDef {
+                name: "Turret",
+                max_hp: 300,
+                footprint: (1, 1),
+                build_time: 45.0,
+                vision_range: 12.0,
+                construction_vision: 4.0,
+                eye_height: 0.9,
+            },
+            BuildingKind::Wall => &BuildingDef {
+                name: "Wall",
+                max_hp: 400,
+                footprint: (1, 1),
+                build_time: 20.0,
+                vision_range: 4.0,
+                construction_vision: 3.0,
+                eye_height: 1.0,
+            },
+            BuildingKind::Depot => &BuildingDef {
+                name: "Depot",
+                max_hp: 450,
+                footprint: (2, 2),
+                build_time: 50.0,
+                vision_range: 9.0,
+                construction_vision: 5.0,
+                eye_height: 1.1,
+            },
+            BuildingKind::Radar => &BuildingDef {
+                name: "Radar",
+                max_hp: 300,
+                footprint: (2, 2),
+                build_time: 70.0,
+                vision_range: 26.0,
+                construction_vision: 5.0,
+                eye_height: 2.0,
+            },
+        }
+    }
+}
+
+/// Distinguishes selectable units and structures for UI grouping, portraits, and selection filtering.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum EntityKind {
+    Unit(UnitKind),
+    Building(BuildingKind),
+}
+
+impl EntityKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            EntityKind::Unit(k) => k.def().name,
+            EntityKind::Building(k) => k.def().name,
+        }
+    }
+
+    pub fn strength(self) -> i32 {
+        match self {
+            EntityKind::Unit(k) => k.def().strength(),
+            EntityKind::Building(k) => k.def().strength(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +409,29 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), UnitKind::ALL.len());
+    }
+
+    #[test]
+    fn building_defs_respect_invariants_and_observation_tower_is_first() {
+        assert_eq!(BuildingKind::ALL[0], BuildingKind::ObservationTower);
+        let obs = BuildingKind::ObservationTower.def();
+        assert_eq!(obs.build_time, 60.0, "Observation Tower should take 1 minute to build");
+        assert!(
+            obs.vision_range > UnitKind::Scout.def().vision_range,
+            "Observation Tower should see farther than a Scout"
+        );
+
+        let mut names: Vec<_> = BuildingKind::ALL.iter().map(|k| k.def().name).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), BuildingKind::ALL.len());
+
+        for k in BuildingKind::ALL {
+            let d = k.def();
+            assert!(d.max_hp > 0, "{}", d.name);
+            assert!(d.footprint.0 >= 1 && d.footprint.1 >= 1, "{}", d.name);
+            assert!(d.build_time > 0.0, "{}", d.name);
+            assert!(d.vision_range >= d.construction_vision && d.construction_vision > 0.0, "{}", d.name);
+        }
     }
 }

@@ -2,9 +2,15 @@ use sola_raylib::prelude::*;
 use crate::{
     config::*,
     input::FrameInput,
-    render::Renderer,
+    render::{buildings::BuildPreview, Renderer},
     selection::{pick_any_unit_at, pick_enemy_at, Selection},
-    sim::{commands::Command, components::Position, formation::selection_formation, Sim},
+    sim::{
+        commands::Command,
+        components::Position,
+        defs::BuildingKind,
+        formation::selection_formation,
+        Sim,
+    },
     ui::{PendingOrder, Ui, UiAction},
 };
 
@@ -13,6 +19,7 @@ pub struct Application {
     ui: Ui,
     selection: Selection,
     pending_order: Option<PendingOrder>,
+    build_preview: Option<BuildPreview>,
     order_queued_any: bool,
     sim: Sim,
     accumulator: f32,
@@ -41,6 +48,7 @@ impl Application {
             renderer,
             ui: Ui::new(),
             pending_order: None,
+            build_preview: None,
             order_queued_any: false,
             accumulator: 0.0,
             selection: Selection::new(),
@@ -119,47 +127,90 @@ impl Application {
                     }
                 }
             }
-            UiAction::Build(_kind) => {
-                // Building placement/construction will be wired up later.
+            UiAction::Build(kind) => {
+                self.pending_order = Some(PendingOrder::Build(kind));
+                self.order_queued_any = false;
             }
         }
     }
 
-    /// Consumes map clicks while a command-card order is armed, before Selection sees them.
-    /// Holding Shift queues multiple Move waypoints and keeps the context panel hidden
-    /// until Shift is released.
+    fn compute_build_preview(
+        &self,
+        kind: BuildingKind,
+        mouse_pos: Vector2,
+        window_size: Vector2,
+    ) -> Option<BuildPreview> {
+        let ground = self.renderer.window_to_ground(mouse_pos, window_size, &self.sim.world.map)?;
+        let (fw, fd) = kind.def().footprint;
+        let origin = self
+            .sim
+            .world
+            .map
+            .snap_footprint_origin(Position { x: ground.x, z: ground.z }, fw, fd);
+        let valid = self
+            .sim
+            .world
+            .can_place_building(kind, origin, Some(LOCAL_PLAYER));
+        Some(BuildPreview { kind, origin, valid })
+    }
+
+    /// Consumes map clicks while a command-card or build placement order is armed, before Selection sees them.
+    /// Holding Shift queues multiple Move waypoints or places multiple buildings in a row.
     fn handle_pending_order(&mut self, input: &mut FrameInput) {
         let Some(order) = self.pending_order else {
             return;
         };
 
-        // Right-click cancels targeting mode without issuing an order
-        if input.right_pressed {
+        // Right-click (or Escape) cancels targeting / placement mode without issuing an order
+        if input.right_pressed || input.escape_pressed {
             self.pending_order = None;
+            self.build_preview = None;
             self.order_queued_any = false;
             input.right_pressed = false;
+            input.escape_pressed = false;
             return;
         }
 
-        // Once the player has Shift-queued at least one waypoint, releasing Shift
+        // Once the player has Shift-queued at least one waypoint/building, releasing Shift
         // finishes queuing and lets the context panel re-appear.
         if self.order_queued_any && !input.shift_down {
             self.pending_order = None;
+            self.build_preview = None;
             self.order_queued_any = false;
             return;
         }
 
         if input.left_pressed {
-            input.left_pressed = false; // never start a box-select / deselect while targeting
-            let units = self.selection.sorted();
-            if units.is_empty() {
-                self.pending_order = None;
-                self.order_queued_any = false;
-                return;
-            }
+            input.left_pressed = false; // never start a box-select / deselect while targeting/building
             let alpha = self.accumulator / TICK_DURATION;
             match order {
+                PendingOrder::Build(kind) => {
+                    if let Some(preview) =
+                        self.compute_build_preview(kind, input.mouse_pos, input.window_size)
+                    {
+                        if preview.valid {
+                            self.sim.push_command(Command::PlaceBuilding {
+                                kind,
+                                origin: preview.origin,
+                                owner: LOCAL_PLAYER,
+                            });
+                            if input.shift_down {
+                                self.order_queued_any = true;
+                            } else {
+                                self.pending_order = None;
+                                self.build_preview = None;
+                                self.order_queued_any = false;
+                            }
+                        }
+                    }
+                }
                 PendingOrder::Move => {
+                    let units = self.selection.sorted();
+                    if units.is_empty() {
+                        self.pending_order = None;
+                        self.order_queued_any = false;
+                        return;
+                    }
                     if let Some(p) = self.renderer.window_to_ground(
                         input.mouse_pos,
                         input.window_size,
@@ -179,6 +230,12 @@ impl Application {
                     }
                 }
                 PendingOrder::Attack => {
+                    let units = self.selection.sorted();
+                    if units.is_empty() {
+                        self.pending_order = None;
+                        self.order_queued_any = false;
+                        return;
+                    }
                     if let Some(target) = pick_any_unit_at(
                         &self.sim.world,
                         &self.renderer.camera,
@@ -223,6 +280,7 @@ impl Application {
             KeyboardKey::KEY_FOUR,
             KeyboardKey::KEY_FIVE,
             KeyboardKey::KEY_SIX,
+            KeyboardKey::KEY_SEVEN,
         ];
 
         FrameInput {
@@ -252,6 +310,7 @@ impl Application {
             action_detach_down: self.rl.is_key_down(KeyboardKey::KEY_R),
             build_hotkey_pressed: build_keys.iter().position(|&k| self.rl.is_key_pressed(k)),
             build_hotkey_down: build_keys.iter().position(|&k| self.rl.is_key_down(k)),
+            escape_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),
         }
     }
 
@@ -281,10 +340,18 @@ impl Application {
         self.selection.update(input, &self.sim.world, &self.renderer.camera, alpha);
 
         let selected = self.selection.sorted();
-        if selected.is_empty() {
+        if selected.is_empty() && !matches!(self.pending_order, Some(PendingOrder::Build(_))) {
             self.pending_order = None;
             self.order_queued_any = false;
         }
+
+        self.build_preview = match self.pending_order {
+            Some(PendingOrder::Build(kind)) => {
+                self.compute_build_preview(kind, input.mouse_pos, input.window_size)
+            }
+            _ => None,
+        };
+        self.ui.set_build_preview_valid(self.build_preview.map(|p| p.valid));
         self.ui.update(dt, &selected, &self.sim.world, false, self.pending_order);
 
         if input.right_pressed && !selected.is_empty() {
@@ -319,7 +386,15 @@ impl Application {
 
     fn render(&mut self) {
         let alpha = self.accumulator / TICK_DURATION;
-        self.renderer.draw(&mut self.rl, &self.thread, &self.sim, alpha, &self.selection, &self.ui);
+        self.renderer.draw(
+            &mut self.rl,
+            &self.thread,
+            &self.sim,
+            alpha,
+            &self.selection,
+            &self.ui,
+            self.build_preview,
+        );
     }
 }
 

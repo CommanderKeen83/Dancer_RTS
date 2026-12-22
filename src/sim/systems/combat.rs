@@ -1,6 +1,6 @@
 use crate::config::TICK_DURATION;
 use crate::sim::components::{AnchorPhase, AttackTarget, Facing, MoveTarget, Position};
-use crate::sim::defs::{UnitKind, MAX_UNIT_RADIUS};
+use crate::sim::defs::{BuildingKind, UnitKind, MAX_UNIT_RADIUS};
 use crate::sim::ecs::Entity;
 use crate::sim::map::{terrain::TerrainKind, Map};
 use crate::sim::projectile::{ImpactEffect, Projectile, Vec3};
@@ -145,7 +145,7 @@ pub fn update_combat(w: &mut World) {
                     w.move_targets.remove(e);
                     w.paths.remove(e);
                     if can_fire {
-                        let aim_y = w.kinds.get(target).copied().map_or(0.35, target_aim_height);
+                        let aim_y = entity_aim_height(w, target);
                         aim_and_fire(w, e, pos, owner, tpos, aim_y, weapon_def, ready);
                     }
                 } else if can_move {
@@ -186,7 +186,7 @@ pub fn update_combat(w: &mut World) {
                         weapon_def.indirect_fire,
                         facing_arc,
                     ) {
-                        let aim_y = w.kinds.get(enemy).copied().map_or(0.35, target_aim_height);
+                        let aim_y = entity_aim_height(w, enemy);
                         fire_projectile(w, e, pos, owner, tpos, aim_y, weapon_def);
                     }
                 }
@@ -206,7 +206,7 @@ fn try_idle_engage(
     if let Some((enemy, tpos)) =
         find_nearest_enemy(w, pos, owner, weapon_def.range, weapon_def.indirect_fire, None)
     {
-        let aim_y = w.kinds.get(enemy).copied().map_or(0.35, target_aim_height);
+        let aim_y = entity_aim_height(w, enemy);
         aim_and_fire(w, e, pos, owner, tpos, aim_y, weapon_def, ready);
     }
 }
@@ -375,7 +375,7 @@ fn find_unit_hit_t(
             continue;
         }
         let radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0) + hit_radius;
-        let height = w.kinds.get(e).copied().map_or(0.8, unit_hit_height) + hit_radius;
+        let height = entity_hit_height(w, e) + hit_radius;
         let ground_y = w.map.height_at(epos.x, epos.z);
 
         let t = if seg_len_sq > 1e-8 {
@@ -515,6 +515,38 @@ fn find_nearest_enemy(
     }
 
     best.map(|(e, p, _)| (e, p))
+}
+
+fn entity_aim_height(w: &World, e: Entity) -> f32 {
+    if let Some(&kind) = w.kinds.get(e) {
+        target_aim_height(kind)
+    } else if let Some(b) = w.buildings.get(e) {
+        building_hit_height(b.kind) * 0.45
+    } else {
+        0.35
+    }
+}
+
+fn entity_hit_height(w: &World, e: Entity) -> f32 {
+    if let Some(&kind) = w.kinds.get(e) {
+        unit_hit_height(kind)
+    } else if let Some(b) = w.buildings.get(e) {
+        building_hit_height(b.kind)
+    } else {
+        0.8
+    }
+}
+
+fn building_hit_height(kind: BuildingKind) -> f32 {
+    match kind {
+        BuildingKind::ObservationTower => 2.8,
+        BuildingKind::Barracks => 1.5,
+        BuildingKind::Factory => 2.2,
+        BuildingKind::Turret => 0.85,
+        BuildingKind::Wall => 1.05,
+        BuildingKind::Depot => 1.15,
+        BuildingKind::Radar => 1.9,
+    }
 }
 
 fn target_aim_height(kind: UnitKind) -> f32 {

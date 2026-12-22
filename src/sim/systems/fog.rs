@@ -1,8 +1,9 @@
+use crate::sim::fog::UNIT_EYE_HEIGHT;
 use crate::sim::World;
 
 /// Recomputes current-tick Fog of War visibility for all players.
 /// Previously visible cells transition to `Explored` ("grey blanket"),
-/// and every alive unit reveals a circle of `Visible` cells around its position.
+/// and every alive unit/building reveals terrain-occluded line-of-sight cells around its position.
 pub fn update_fog(w: &mut World) {
     w.fog.sync_map(&w.map);
     w.fog.demote_all_visible_to_explored();
@@ -14,10 +15,19 @@ pub fn update_fog(w: &mut World) {
         let Some(owner) = w.owners.get(e).map(|o| o.0) else {
             continue;
         };
-        let Some(&kind) = w.kinds.get(e) else {
+        let (vision, eye_height) = if let Some(&kind) = w.kinds.get(e) {
+            (kind.def().vision_range, UNIT_EYE_HEIGHT)
+        } else if let Some(building) = w.buildings.get(e) {
+            let def = building.kind.def();
+            if w.construction.get(e).is_some() {
+                (def.construction_vision, UNIT_EYE_HEIGHT)
+            } else {
+                (def.vision_range, def.eye_height)
+            }
+        } else {
             continue;
         };
-        w.fog.reveal_for(owner, &w.map, pos, kind.def().vision_range);
+        w.fog.reveal_for_with_height(owner, &w.map, pos, vision, eye_height);
     }
 }
 
@@ -128,5 +138,47 @@ mod tests {
         let mut w = World::new();
         let own = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, LOCAL_PLAYER);
         assert!(w.is_unit_visible_to_local(own));
+    }
+
+    #[test]
+    fn observation_tower_next_to_real_map_mountain_cannot_see_behind_it() {
+        use crate::sim::defs::BuildingKind;
+        use crate::sim::map::TileCoord;
+
+        let mut sim = empty_sim();
+        // East mountain on bundled map.rtsmap rises from x = 35..49, z = 18..30 (peak height ~6.0).
+        // Build an Observation Tower on flat grass just west of the mountain at tile (32, 23).
+        let origin = TileCoord { x: 32, z: 23 };
+        let tower = sim
+            .world
+            .spawn_building(BuildingKind::ObservationTower, origin, LOCAL_PLAYER)
+            .expect("flat grass west of east mountain should be buildable");
+        // Complete construction immediately so full 22.0 vision is active
+        sim.world.construction.remove(tower);
+        update_fog(&mut sim.world);
+
+        // Open grass west of the tower (15 units away, < 22.0) is clearly visible
+        let west_open = sim.world.map.tile_center(TileCoord { x: 18, z: 24 });
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, west_open),
+            FogState::Visible,
+            "open ground west of tower should be visible"
+        );
+
+        // Valley directly behind the mountain to the east (tile (51, 24), ~18.5 units away < 22.0)
+        // MUST remain obscured and hide an enemy tank standing there!
+        let east_behind = sim.world.map.tile_center(TileCoord { x: 51, z: 24 });
+        let enemy = sim.world.spawn_unit(UnitKind::MediumTank, east_behind, 1);
+        update_fog(&mut sim.world);
+
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, east_behind),
+            FogState::Unexplored,
+            "mountain must block Observation Tower fog reveal behind it"
+        );
+        assert!(
+            !sim.world.is_unit_visible_to_local(enemy),
+            "enemy behind mountain must stay hidden from Observation Tower"
+        );
     }
 }

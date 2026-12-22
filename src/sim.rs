@@ -13,16 +13,19 @@ pub mod systems;
 use std::collections::BTreeMap;
 use std::f32::consts::FRAC_PI_2;
 
-use crate::config::LOCAL_PLAYER;
+use crate::config::{LOCAL_PLAYER, TILE_SIZE};
 use commands::Command;
 use components::*;
-use defs::{UnitKind, MAX_UNIT_RADIUS};
+use defs::{BuildingKind, EntityKind, UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
 use fog::FogOfWar;
 use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
-use map::Map;
+use map::{Map, TileCoord};
 use projectile::{ImpactEffect, Projectile};
-use systems::{cleanup, combat, fog as fog_sys, formation as formation_sys, movement, routing, separation};
+use systems::{
+    cleanup, combat, construction, fog as fog_sys, formation as formation_sys, movement, routing,
+    separation,
+};
 
 pub struct World {
     pub map: Map,
@@ -42,6 +45,8 @@ pub struct World {
     pub speeds: SparseSet<Speed>,
     pub owners: SparseSet<Owner>,
     pub kinds: SparseSet<UnitKind>,
+    pub buildings: SparseSet<Building>,
+    pub construction: SparseSet<Construction>,
     pub healths: SparseSet<Health>,
     pub radii: SparseSet<Radius>,
     pub formation_members: SparseSet<FormationId>,
@@ -74,6 +79,8 @@ impl World {
             speeds: SparseSet::new(),
             owners: SparseSet::new(),
             kinds: SparseSet::new(),
+            buildings: SparseSet::new(),
+            construction: SparseSet::new(),
             healths: SparseSet::new(),
             radii: SparseSet::new(),
             formation_members: SparseSet::new(),
@@ -110,9 +117,98 @@ impl World {
         e
     }
 
+    pub fn can_place_building(
+        &self,
+        kind: BuildingKind,
+        origin: TileCoord,
+        viewer: Option<u8>,
+    ) -> bool {
+        construction::can_place_building(self, kind, origin, viewer)
+    }
+
+    /// Places a new structure under construction at tile `origin` if valid.
+    /// Blocks its footprint tiles, invalidates crossing paths, and reveals initial vision.
+    pub fn spawn_building(
+        &mut self,
+        kind: BuildingKind,
+        origin: TileCoord,
+        owner: u8,
+    ) -> Option<Entity> {
+        if !self.can_place_building(kind, origin, None) {
+            return None;
+        }
+        let def = kind.def();
+        let (fw, fd) = def.footprint;
+        let pos = self.map.footprint_center(origin, fw, fd);
+        let c = Construction::new(def.build_time, def.max_hp);
+        let radius = (fw.min(fd) as f32 * 0.5) * TILE_SIZE;
+
+        let e = self.entities.create();
+        self.positions.insert(e, pos);
+        self.prev_positions.insert(e, PrevPosition(pos));
+        self.owners.insert(e, Owner(owner));
+        self.buildings.insert(e, Building { kind, origin, width: fw, depth: fd });
+        self.construction.insert(e, c);
+        self.healths.insert(e, Health { current: c.start_hp, max: def.max_hp });
+        self.radii.insert(e, Radius(radius));
+
+        self.map.block_rect(origin, fw, fd);
+        self.invalidate_paths_crossing(origin, fw, fd);
+        self.fog.reveal_for(owner, &self.map, pos, def.construction_vision);
+        Some(e)
+    }
+
+    fn invalidate_paths_crossing(&mut self, origin: TileCoord, width: u32, depth: u32) {
+        let in_rect = |p: Position, map: &Map| -> bool {
+            let Some(t) = map.world_to_tile(p) else {
+                return false;
+            };
+            t.x >= origin.x
+                && t.x < origin.x + width as i32
+                && t.z >= origin.z
+                && t.z < origin.z + depth as i32
+        };
+
+        let stale: Vec<Entity> = self
+            .paths
+            .iter()
+            .filter(|(_, path)| {
+                let rem = &path.waypoints[path.next.min(path.waypoints.len())..];
+                rem.iter().any(|&wp| in_rect(wp, &self.map))
+            })
+            .map(|(e, _)| e)
+            .collect();
+        for e in stale {
+            self.paths.remove(e);
+        }
+
+        for group in self.formations.values_mut() {
+            if let Some(path) = &group.path {
+                let rem = &path.waypoints[path.next.min(path.waypoints.len())..];
+                if rem.iter().any(|&wp| in_rect(wp, &self.map)) {
+                    group.path = None;
+                }
+            }
+        }
+    }
+
+    pub fn entity_kind(&self, e: Entity) -> Option<EntityKind> {
+        if let Some(&u) = self.kinds.get(e) {
+            Some(EntityKind::Unit(u))
+        } else if let Some(b) = self.buildings.get(e) {
+            Some(EntityKind::Building(b.kind))
+        } else {
+            None
+        }
+    }
+
     pub fn despawn(&mut self, e: Entity) {
         if self.entities.destroy(e) {
             self.detach_from_formation(e);
+            if let Some(b) = self.buildings.remove(e) {
+                self.map.unblock_rect(b.origin, b.width, b.depth);
+            }
+            self.construction.remove(e);
             self.positions.remove(e);
             self.prev_positions.remove(e);
             self.facings.remove(e);
@@ -335,6 +431,7 @@ impl Sim {
         movement::snapshot_facings(&mut self.world);
         formation_sys::snapshot_anchors(&mut self.world);
         combat::snapshot_projectiles(&mut self.world);
+        construction::update_construction(&mut self.world);
         combat::update_combat(&mut self.world);
         routing::assign_paths(&mut self.world);
         formation_sys::update_formations(&mut self.world);

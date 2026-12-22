@@ -5,11 +5,12 @@ use sola_raylib::prelude::*;
 use crate::config::LOCAL_PLAYER;
 use crate::input::FrameInput;
 use crate::render::{
+    buildings::{building_bounds, building_visual_center},
     camera::{GameCamera, PickRay},
     units::{render_facing, render_position, unit_bounds, visual_center, Obb},
     viewport_scale, window_to_ray, window_to_texel_ray, world_to_window,
 };
-use crate::sim::{defs::UnitKind, ecs::Entity, World};
+use crate::sim::{defs::EntityKind, ecs::Entity, World};
 
 pub const DRAG_THRESHOLD: f32 = 6.0;         // px; below this a drag counts as a click
 const CLICK_PICK_MARGIN_INTERNAL: f32 = 2.0; // low-res px around a unit's rendered bounds
@@ -44,13 +45,13 @@ impl Selection {
         self.selected.is_empty()
     }
 
-    /// Keep only units of this group.
-    pub fn narrow_to(&mut self, world: &World, kind: UnitKind, owner: u8) {
+    /// Keep only entities of this group.
+    pub fn narrow_to(&mut self, world: &World, kind: EntityKind, owner: u8) {
         self.selected.retain(|&e| is_group(world, e, kind, owner));
     }
 
-    /// Drop units of this group.
-    pub fn remove_group(&mut self, world: &World, kind: UnitKind, owner: u8) {
+    /// Drop entities of this group.
+    pub fn remove_group(&mut self, world: &World, kind: EntityKind, owner: u8) {
         self.selected.retain(|&e| !is_group(world, e, kind, owner));
     }
 
@@ -121,18 +122,36 @@ fn is_selectable(world: &World, e: Entity) -> bool {
     world.entities.is_alive(e) && world.owners.get(e).map(|o| o.0) == Some(LOCAL_PLAYER)
 }
 
-fn is_group(world: &World, e: Entity, kind: UnitKind, owner: u8) -> bool {
-    world.kinds.get(e) == Some(&kind) && world.owners.get(e).map(|o| o.0) == Some(owner)
+fn is_group(world: &World, e: Entity, kind: EntityKind, owner: u8) -> bool {
+    world.entity_kind(e) == Some(kind) && world.owners.get(e).map(|o| o.0) == Some(owner)
+}
+
+fn entity_pick_geometry(world: &World, e: Entity, alpha: f32) -> Option<([Option<Obb>; 3], Vector3)> {
+    let at = render_position(world, e, alpha);
+    let ground_y = world.map.height_at(at.x, at.z);
+    let ground = Vector3::new(at.x, ground_y, at.z);
+    if let Some(&kind) = world.kinds.get(e) {
+        let yaw = render_facing(world, e, alpha);
+        let boxes = unit_bounds(kind, ground, yaw);
+        let center = Vector3::new(at.x, ground_y + visual_center(kind), at.z);
+        Some((boxes, center))
+    } else if let Some(b) = world.buildings.get(e) {
+        let boxes = [Some(building_bounds(b.kind, ground)), None, None];
+        let center = Vector3::new(at.x, ground_y + building_visual_center(b.kind), at.z);
+        Some((boxes, center))
+    } else {
+        None
+    }
 }
 
 fn min_max(a: Vector2, b: Vector2) -> (Vector2, Vector2) {
     (Vector2::new(a.x.min(b.x), a.y.min(b.y)), Vector2::new(a.x.max(b.x), a.y.max(b.y)))
 }
 
-/// Picks the single best local-player unit under `mouse`:
-/// 1. Direct 3D ray hit against unit model boxes (body + turret + barrel), preferring the frontmost hit.
+/// Picks the single best local-player unit or building under `mouse`:
+/// 1. Direct 3D ray hit against model boxes, preferring the frontmost hit.
 ///    Tests the rendered low-res texel center first, then the exact cursor ray.
-/// 2. If no direct hit, falls back to the nearest unit whose projected screen bounds lie within
+/// 2. If no direct hit, falls back to the nearest entity whose projected screen bounds lie within
 ///    a small screen-space margin (keeps small zoomed-out units easy to click).
 fn pick_unit_at(
     world: &World,
@@ -144,7 +163,7 @@ fn pick_unit_at(
     pick_unit_matching(world, camera, win, alpha, mouse, |owner| owner == LOCAL_PLAYER)
 }
 
-/// Picks the single best enemy (non-local-player) unit under `mouse`, for right-click targeting.
+/// Picks the single best enemy (non-local-player) unit or building under `mouse`, for right-click targeting.
 pub fn pick_enemy_at(
     world: &World,
     camera: &GameCamera,
@@ -155,7 +174,7 @@ pub fn pick_enemy_at(
     pick_unit_matching(world, camera, win, alpha, mouse, |owner| owner != LOCAL_PLAYER)
 }
 
-/// Picks the single best unit of any party under `mouse`, for explicit Attack command targeting.
+/// Picks the single best unit or building of any party under `mouse`, for explicit Attack command targeting.
 pub fn pick_any_unit_at(
     world: &World,
     camera: &GameCamera,
@@ -194,11 +213,9 @@ fn pick_unit_matching(
         {
             continue;
         }
-        let at = render_position(world, e, alpha);
-        let ground_y = world.map.height_at(at.x, at.z);
-        let yaw = render_facing(world, e, alpha);
-        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, ground_y, at.z), yaw);
+        let Some((boxes, center)) = entity_pick_geometry(world, e, alpha) else {
+            continue;
+        };
 
         let mut min_dist_sq = f32::INFINITY;
         for b in boxes.into_iter().flatten() {
@@ -210,12 +227,7 @@ fn pick_unit_matching(
             continue;
         }
 
-        let center_dist_sq = world_to_window(
-            camera,
-            Vector3::new(at.x, ground_y + visual_center(kind), at.z),
-            win,
-        )
-        .map_or(f32::INFINITY, |c| {
+        let center_dist_sq = world_to_window(camera, center, win).map_or(f32::INFINITY, |c| {
             let dx = c.x - mouse.x;
             let dy = c.y - mouse.y;
             dx * dx + dy * dy
@@ -249,11 +261,9 @@ fn ray_pick_unit(
         {
             continue;
         }
-        let at = render_position(world, e, alpha);
-        let ground_y = world.map.height_at(at.x, at.z);
-        let yaw = render_facing(world, e, alpha);
-        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, ground_y, at.z), yaw);
+        let Some((boxes, _)) = entity_pick_geometry(world, e, alpha) else {
+            continue;
+        };
         for b in boxes.into_iter().flatten() {
             if let Some(t) = b.ray_hit(ray.origin, ray.dir) {
                 if best.is_none_or(|(_, best_t)| t < best_t) {
@@ -302,33 +312,40 @@ fn units_in_rect(
     min: Vector2,
     max: Vector2,
 ) -> Vec<Entity> {
-    let mut hits = Vec::new();
+    let mut unit_hits = Vec::new();
+    let mut building_hits = Vec::new();
     for (e, _) in world.positions.iter() {
         if world.owners.get(e).map(|o| o.0) != Some(LOCAL_PLAYER) {
             continue;
         }
-        let at = render_position(world, e, alpha);
-        let ground_y = world.map.height_at(at.x, at.z);
-        let yaw = render_facing(world, e, alpha);
-        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
-        let boxes = unit_bounds(kind, Vector3::new(at.x, ground_y, at.z), yaw);
+        let Some((boxes, _)) = entity_pick_geometry(world, e, alpha) else {
+            continue;
+        };
         let overlaps = boxes
             .into_iter()
             .flatten()
             .filter_map(|b| project_obb(camera, b, win))
             .any(|(bmin, bmax)| rects_overlap(min, max, bmin, bmax));
         if overlaps {
-            hits.push(e);
+            if world.buildings.get(e).is_some() {
+                building_hits.push(e);
+            } else {
+                unit_hits.push(e);
+            }
         }
     }
-    hits
+    if !unit_hits.is_empty() {
+        unit_hits
+    } else {
+        building_hits
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{WINDOW_HEIGHT, WINDOW_WIDTH};
-    use crate::sim::{commands::Command, components::Position, Sim};
+    use crate::sim::{commands::Command, components::Position, defs::UnitKind, Sim};
 
     fn win_size() -> Vector2 {
         Vector2::new(WINDOW_WIDTH as f32, WINDOW_HEIGHT as f32)
@@ -415,12 +432,32 @@ mod tests {
         sel.selected.insert(s);
         sel.selected.insert(t);
 
-        sel.narrow_to(&w, UnitKind::MediumTank, 0);
+        sel.narrow_to(&w, EntityKind::Unit(UnitKind::MediumTank), 0);
         assert!(sel.contains(t) && !sel.contains(s));
 
         sel.selected.insert(s);
-        sel.remove_group(&w, UnitKind::MediumTank, 0);
+        sel.remove_group(&w, EntityKind::Unit(UnitKind::MediumTank), 0);
         assert!(sel.contains(s) && !sel.contains(t));
+    }
+
+    #[test]
+    fn clicking_placed_building_selects_it() {
+        use crate::sim::{defs::BuildingKind, map::TileCoord};
+
+        let mut w = flat_world();
+        let origin = TileCoord { x: 4, z: 4 };
+        let tower = w
+            .spawn_building(BuildingKind::ObservationTower, origin, LOCAL_PLAYER)
+            .expect("tower spawns on flat grass");
+        let pos = *w.positions.get(tower).unwrap();
+
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(pos.x, 0.0, pos.z), 16.0);
+        let px = world_to_window(&cam, Vector3::new(pos.x, 1.5, pos.z), win_size()).unwrap();
+
+        let mut sel = Selection::new();
+        click_at(&mut sel, &w, &cam, px);
+        assert!(sel.contains(tower), "clicking on Observation Tower should select it");
     }
 
     fn flat_world() -> World {

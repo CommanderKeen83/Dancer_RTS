@@ -1,3 +1,4 @@
+pub mod buildings;
 pub mod camera;
 pub mod fog;
 pub mod portrait;
@@ -13,6 +14,7 @@ use crate::selection::Selection;
 use crate::sim::{fog::FogGrid, map::Map, Sim};
 use crate::ui::{PendingOrder, Ui};
 
+use buildings::{draw_build_preview, draw_buildings, BuildPreview};
 use camera::{GameCamera, PickRay};
 use portrait::PortraitSet;
 use projectiles::draw_projectiles;
@@ -94,6 +96,7 @@ impl Renderer {
         alpha: f32,
         selection: &Selection,
         ui: &Ui,
+        build_preview: Option<BuildPreview>,
     ) {
         let rl_w = rl.get_screen_width();
         let rl_h = rl.get_screen_height();
@@ -116,11 +119,15 @@ impl Renderer {
             let mut d3 = t.begin_mode3D(cam);
             self.terrain.draw(&mut d3);
             draw_units(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
+            draw_buildings(&mut d3, &sim.world, selection, ui.hovered_group());
             draw_paths(&mut d3, &sim.world, alpha, selection);
             if ui.pending_order() == Some(PendingOrder::Attack) {
                 draw_attack_ranges(&mut d3, &sim.world, alpha, selection);
             }
             draw_projectiles(&mut d3, &sim.world, alpha);
+            if let Some(preview) = build_preview {
+                draw_build_preview(&mut d3, &sim.world, preview);
+            }
         }
 
         // Pass 1b: portrait textures, only while the panel is on screen

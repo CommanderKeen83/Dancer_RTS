@@ -1,7 +1,8 @@
 use sola_raylib::prelude::*;
 
+use super::buildings::{building_footprint_extent, building_model_height, draw_building_model};
 use super::units::{draw_unit_model, model_height, owner_color_by_id};
-use crate::sim::defs::UnitKind;
+use crate::sim::defs::EntityKind;
 use crate::ui::{PortraitGroup, MAX_PORTRAIT_TILES};
 
 /// Internal resolutions for single and split portraits. Drawn at an integer multiple so pixels stay square.
@@ -25,22 +26,32 @@ impl Portrait {
         Self { texture, res }
     }
 
-    /// Renders the unit on a small platform with an orbiting camera into the texture.
+    /// Renders the unit or building on a small platform with an orbiting camera into the texture.
     fn render(
         &mut self,
         d: &mut RaylibDrawHandle,
         thread: &RaylibThread,
-        kind: UnitKind,
+        kind: EntityKind,
         owner: u8,
         time: f32,
         phase: f32,
     ) {
-        let h = model_height(kind);
-        let radius = 2.6 + h;
+        let (h, radius, pad_size) = match kind {
+            EntityKind::Unit(u) => {
+                let h = model_height(u);
+                (h, 2.6 + h, 3.0)
+            }
+            EntityKind::Building(b) => {
+                let h = building_model_height(b);
+                let ext = building_footprint_extent(b);
+                let span = h.max(ext);
+                (h, 2.0 + span * 1.25, (ext + 1.0).max(3.0))
+            }
+        };
         let angle = time * ORBIT_SPEED + phase;
 
-        let eye = Vector3::new(angle.cos() * radius, h * 1.4 + 0.8, angle.sin() * radius);
-        let focus = Vector3::new(0.0, h * 0.5, 0.0);
+        let eye = Vector3::new(angle.cos() * radius, h * 1.15 + 1.0, angle.sin() * radius);
+        let focus = Vector3::new(0.0, h * 0.45, 0.0);
         let cam = Camera3D::perspective(eye, focus, Vector3::new(0.0, 1.0, 0.0), 40.0);
 
         let mut t = d.begin_texture_mode(thread, &mut self.texture);
@@ -48,12 +59,19 @@ impl Portrait {
         let mut d3 = t.begin_mode3D(cam);
         d3.draw_cube(
             Vector3::new(0.0, -0.1, 0.0),
-            3.0,
+            pad_size,
             0.2,
-            3.0,
+            pad_size,
             Color::new(46, 54, 68, 255),
         );
-        draw_unit_model(&mut d3, kind, Vector3::zero(), 0.0, owner_color_by_id(owner));
+        match kind {
+            EntityKind::Unit(u) => {
+                draw_unit_model(&mut d3, u, Vector3::zero(), 0.0, owner_color_by_id(owner));
+            }
+            EntityKind::Building(b) => {
+                draw_building_model(&mut d3, b, Vector3::zero(), owner_color_by_id(owner));
+            }
+        }
     }
 
     /// Draws the texture centered in `zone`, at the largest integer scale that fits.

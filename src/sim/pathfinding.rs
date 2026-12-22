@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use super::components::Position;
-use super::map::{terrain::TerrainKind, Map, TileCoord};
+use super::map::{Map, TileCoord};
 
 /// Fixed 8-connected neighbor order: (dx, dz, step_cost).
 /// 10 for cardinal, 14 for diagonal (approx 10 * sqrt(2)).
@@ -41,7 +41,7 @@ pub fn find_path(map: &Map, from: Position, to: Position) -> Option<Vec<Position
 
     let to_idx = |t: TileCoord| t.z as usize * w + t.x as usize;
     let from_idx = |idx: usize| TileCoord { x: (idx % w) as i32, z: (idx / w) as i32 };
-    let is_tile_passable = |t: TileCoord| map.kind_at(t).is_some_and(TerrainKind::passable);
+    let is_tile_passable = |t: TileCoord| map.is_tile_passable(t);
 
     let start_idx = to_idx(start);
     let goal_idx = to_idx(goal);
@@ -147,6 +147,7 @@ fn octile(a: TileCoord, b: TileCoord) -> u32 {
 mod tests {
     use super::*;
     use crate::sim::map::generate::test_map;
+    use crate::sim::map::terrain::TerrainKind;
 
     #[test]
     fn open_field_ends_at_exact_target() {

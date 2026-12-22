@@ -7,10 +7,14 @@ use crate::sim::World;
 
 pub fn separation(w: &mut World) {
     // Phase 1: read-only. Everything is computed from the same snapshot of positions.
+    // Static buildings block tiles directly on the map grid (enforced by pathfinding & map.slide).
     let hash = SpatialHash::build(
         &w.map,
         SEPARATION_CELL,
-        w.positions.iter().map(|(e, p)| (e, *p)),
+        w.positions
+            .iter()
+            .filter(|&(e, _)| w.buildings.get(e).is_none())
+            .map(|(e, p)| (e, *p)),
     );
 
     let mut pushes: Vec<(Entity, f32, f32)> = Vec::new();
@@ -18,6 +22,9 @@ pub fn separation(w: &mut World) {
     let mut formation_settled: Vec<Entity> = Vec::new();
 
     for (e, pos) in w.positions.iter() {
+        if w.buildings.get(e).is_some() {
+            continue;
+        }
         let moving = w.is_unit_moving(e);
         let idle_slot = w.formation_idle_slot(e);
         let ra = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);

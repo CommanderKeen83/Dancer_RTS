@@ -6,11 +6,13 @@ use crate::render::units::owner_color_by_id;
 use crate::selection::DRAG_THRESHOLD;
 use crate::sim::{
     components::AnchorPhase,
-    defs::UnitKind,
+    defs::EntityKind,
     ecs::Entity,
     formation::{selection_formation, FormationKind},
     World,
 };
+
+pub use crate::sim::defs::BuildingKind;
 
 const PANEL_FRACTION: f32 = 0.18; // share of window height
 const REF_HEIGHT: i32 = 360;      // one UI scale step per 360 px of window height
@@ -24,7 +26,7 @@ pub const LONG_PRESS_INDICATOR_DELAY: f32 = 0.12; // seconds before showing the 
 /// A distinct `(kind, owner)` bucket derived from the current selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortraitGroup {
-    pub kind: UnitKind,
+    pub kind: EntityKind,
     pub owner: u8,
     pub count: usize,
 }
@@ -53,44 +55,10 @@ impl StatsView {
     }
 }
 
-/// Buildable structure types exposed by the map long-press build context menu.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum BuildingKind {
-    Barracks,
-    Factory,
-    Turret,
-    Wall,
-    Depot,
-    Radar,
-}
-
-impl BuildingKind {
-    #[allow(dead_code)]
-    pub const ALL: [BuildingKind; 6] = [
-        BuildingKind::Barracks,
-        BuildingKind::Factory,
-        BuildingKind::Turret,
-        BuildingKind::Wall,
-        BuildingKind::Depot,
-        BuildingKind::Radar,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            BuildingKind::Barracks => "Barracks",
-            BuildingKind::Factory => "Factory",
-            BuildingKind::Turret => "Turret",
-            BuildingKind::Wall => "Wall",
-            BuildingKind::Depot => "Depot",
-            BuildingKind::Radar => "Radar",
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UiAction {
     /// Narrow the selection to this group (or remove it, with `remove`).
-    SelectGroup { kind: UnitKind, owner: u8, remove: bool },
+    SelectGroup { kind: EntityKind, owner: u8, remove: bool },
     Move,
     Attack,
     CancelAttack,
@@ -101,11 +69,12 @@ pub enum UiAction {
     Build(BuildingKind),
 }
 
-/// Active map-targeting mode armed from the command card (local client state).
+/// Active map-targeting mode armed from the command card or build menu (local client state).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PendingOrder {
     Move,
     Attack,
+    Build(BuildingKind),
 }
 
 #[derive(Clone, Copy)]
@@ -124,44 +93,54 @@ struct BuildSlot {
     accent: Color,
 }
 
-const BUILD_SLOTS: [BuildSlot; 6] = [
+const BUILD_SLOTS: [BuildSlot; 7] = [
+    BuildSlot {
+        kind: BuildingKind::ObservationTower,
+        label: "OBS",
+        hotkey: "1",
+        accent: Color::new(180, 145, 245, 255),
+    },
     BuildSlot {
         kind: BuildingKind::Barracks,
         label: "BRK",
-        hotkey: "1",
+        hotkey: "2",
         accent: Color::new(80, 210, 110, 255),
     },
     BuildSlot {
         kind: BuildingKind::Factory,
         label: "FAC",
-        hotkey: "2",
+        hotkey: "3",
         accent: Color::new(235, 160, 55, 255),
     },
     BuildSlot {
         kind: BuildingKind::Turret,
         label: "TUR",
-        hotkey: "3",
+        hotkey: "4",
         accent: Color::new(230, 82, 82, 255),
     },
     BuildSlot {
         kind: BuildingKind::Wall,
         label: "WAL",
-        hotkey: "4",
+        hotkey: "5",
         accent: Color::new(165, 180, 200, 255),
     },
     BuildSlot {
         kind: BuildingKind::Depot,
         label: "DEP",
-        hotkey: "5",
+        hotkey: "6",
         accent: Color::new(235, 195, 75, 255),
     },
     BuildSlot {
         kind: BuildingKind::Radar,
         label: "RAD",
-        hotkey: "6",
+        hotkey: "7",
         accent: Color::new(90, 185, 240, 255),
     },
 ];
+
+pub const BUILD_MENU_COLS: usize = 3;
+pub const BUILD_MENU_ROWS: usize = BUILD_SLOTS.len().div_ceil(BUILD_MENU_COLS);
+pub const BUILD_MENU_SLOTS: usize = BUILD_MENU_COLS * BUILD_MENU_ROWS;
 
 /// 3 columns x 2 rows command card (row-major): top row holds Move, Attack, Patrol;
 /// bottom row displays Anchor/Detach for Artillery or Formations when >1 non-artillery unit is selected.
@@ -276,7 +255,7 @@ pub fn tile_hit(tiles: &[Rectangle], p: Vector2) -> Option<usize> {
 pub fn group_selection(entities: &[Entity], world: &World) -> Vec<PortraitGroup> {
     let mut groups: Vec<PortraitGroup> = Vec::new();
     for &entity in entities {
-        let Some(&kind) = world.kinds.get(entity) else {
+        let Some(kind) = world.entity_kind(entity) else {
             continue;
         };
         let Some(owner) = world.owners.get(entity).map(|o| o.0) else {
@@ -288,11 +267,11 @@ pub fn group_selection(entities: &[Entity], world: &World) -> Vec<PortraitGroup>
             groups.push(PortraitGroup { kind, owner, count: 1 });
         }
     }
-    groups.sort_by_key(|g| (g.kind.def().strength(), g.kind, g.owner));
+    groups.sort_by_key(|g| (g.kind.strength(), g.kind, g.owner));
     groups
 }
 
-/// Pure builder for the stats column. Only adds rows for components that exist on the unit(s).
+/// Pure builder for the stats column. Only adds rows for components that exist on the entity.
 pub fn build_stats(
     entities: &[Entity],
     world: &World,
@@ -310,15 +289,15 @@ pub fn build_stats(
                 .iter()
                 .copied()
                 .filter(|&e| {
-                    world.kinds.get(e) == Some(&g.kind)
+                    world.entity_kind(e) == Some(g.kind)
                         && world.owners.get(e).map(|o| o.0) == Some(g.owner)
                 })
                 .collect();
             if !matching.is_empty() {
                 let title = if matching.len() == 1 {
-                    g.kind.def().name.to_string()
+                    g.kind.name().to_string()
                 } else {
-                    format!("{} x{}", g.kind.def().name, matching.len())
+                    format!("{} x{}", g.kind.name(), matching.len())
                 };
                 return StatsView {
                     title,
@@ -332,13 +311,13 @@ pub fn build_stats(
         }
     }
 
-    // Single group (1 unit, or N units of the exact same kind & owner)
+    // Single group (1 entity, or N entities of the exact same kind & owner)
     if groups.len() == 1 {
         let g = groups[0];
         let title = if entities.len() == 1 {
-            g.kind.def().name.to_string()
+            g.kind.name().to_string()
         } else {
-            format!("{} x{}", g.kind.def().name, entities.len())
+            format!("{} x{}", g.kind.name(), entities.len())
         };
         let mut rows = unit_component_rows(entities[0], world);
         if let Some(kind) = selection_formation(entities, world) {
@@ -354,7 +333,7 @@ pub fn build_stats(
         };
     }
 
-    // Mixed army (2+ groups, or entities without UnitKind)
+    // Mixed army (2+ groups, or entities without kind)
     let shared_owner = groups
         .first()
         .map(|g| g.owner)
@@ -392,8 +371,7 @@ fn sum_health(entities: &[Entity], world: &World) -> Option<(i32, i32)> {
     any.then_some((cur, max))
 }
 
-/// Component-driven stat rows for a single representative unit.
-/// Future components (Weapon, Kills, Ammo, Fuel) slot in here as one `if let Some(...)` each.
+/// Component-driven stat rows for a single representative unit or building.
 fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     if let Some(speed) = world.speeds.get(e) {
@@ -415,6 +393,17 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
             }
         };
         rows.push(("Mode", mode));
+    }
+    if let Some(b) = world.buildings.get(e) {
+        let def = b.kind.def();
+        if let Some(c) = world.construction.get(e) {
+            let pct = (c.progress() * 100.0).floor() as i32;
+            let rem = c.remaining_secs().ceil() as i32;
+            rows.push(("Build", format!("{pct}% ({rem}s)")));
+        } else {
+            rows.push(("Status", "Active".to_string()));
+            rows.push(("Vision", format!("{:.0}", def.vision_range)));
+        }
     }
     rows
 }
@@ -539,7 +528,7 @@ impl Layout {
 }
 
 /// Pure geometry of the floating map build context menu in window pixels.
-/// Uses the exact same button size and 3x2 grid layout as the Context Window's Action Buttons.
+/// Uses the exact same button size and 3-column grid spacing as the Context Window's Action Buttons.
 #[derive(Clone, Copy)]
 pub struct BuildMenuLayout {
     pub scale: i32,
@@ -547,7 +536,7 @@ pub struct BuildMenuLayout {
     pub header: Rectangle,
     #[allow(dead_code)]
     pub grid: Rectangle,
-    pub buttons: [Rectangle; 6],
+    pub buttons: [Rectangle; BUILD_MENU_SLOTS],
 }
 
 impl BuildMenuLayout {
@@ -555,8 +544,8 @@ impl BuildMenuLayout {
         let (scale, _h, _pad, gap, btn) = command_metrics(win.y);
         let frame_pad = (5 * scale) as f32;
         let header_h = (10 * scale) as f32;
-        let grid_w = 3.0 * btn + 2.0 * gap;
-        let grid_h = 2.0 * btn + gap;
+        let grid_w = BUILD_MENU_COLS as f32 * btn + (BUILD_MENU_COLS - 1) as f32 * gap;
+        let grid_h = BUILD_MENU_ROWS as f32 * btn + (BUILD_MENU_ROWS - 1) as f32 * gap;
         let menu_w = grid_w + 2.0 * frame_pad;
         let menu_h = frame_pad + header_h + gap + grid_h + frame_pad;
 
@@ -580,7 +569,16 @@ impl BuildMenuLayout {
         let frame = Rectangle::new(x, y, menu_w, menu_h);
         let header = Rectangle::new(x + frame_pad, y + frame_pad, grid_w, header_h);
         let grid = Rectangle::new(x + frame_pad, y + frame_pad + header_h + gap, grid_w, grid_h);
-        let buttons = action_button_rects(grid, scale);
+        let buttons = std::array::from_fn(|i| {
+            let col = (i % BUILD_MENU_COLS) as f32;
+            let row = (i / BUILD_MENU_COLS) as f32;
+            Rectangle::new(
+                grid.x + col * (btn + gap),
+                grid.y + row * (btn + gap),
+                btn,
+                btn,
+            )
+        });
 
         Self { scale, frame, header, grid, buttons }
     }
@@ -617,16 +615,17 @@ pub struct Ui {
     hide_timer: f32,
     groups: Vec<PortraitGroup>, // last non-empty portrait groups, kept while sliding out
     stats: StatsView,           // last non-empty stats snapshot, kept while sliding out
-    show_formations: bool,      // true when >1 unit is selected (cached while sliding out)
+    show_formations: bool,      // true when >1 mobile unit is selected (cached while sliding out)
     active_formation: Option<FormationKind>, // active formation shared by selected units
     show_anchor: bool,          // true when all selected units have Anchor capability (Artillery)
     anchor_active: Option<AnchorActive>,
-    can_move: bool,             // false when all selected units are anchored/anchoring
-    can_attack: bool,           // false when all selected units are unanchored Artillery
+    can_move: bool,             // false when all selected entities are buildings or anchored
+    can_attack: bool,           // false when all selected entities are unarmed buildings or unanchored Artillery
     attack_active: bool,        // true when any selected unit has an active AttackTarget
-    has_selection: bool,        // true when 1+ units are currently selected
+    has_selection: bool,        // true when 1+ entities are currently selected
     interactive: bool,          // false while sliding out so stale cached groups aren't clickable
     pending_order: Option<PendingOrder>,
+    build_preview_valid: Option<bool>,
     shift_queuing: bool,
     hover_tile: Option<usize>,
     hover_action: Option<usize>,
@@ -652,6 +651,7 @@ impl Ui {
             has_selection: false,
             interactive: false,
             pending_order: None,
+            build_preview_valid: None,
             shift_queuing: false,
             hover_tile: None,
             hover_action: None,
@@ -659,6 +659,10 @@ impl Ui {
             map_hold: None,
             build_menu: None,
         }
+    }
+
+    pub fn set_build_preview_valid(&mut self, valid: Option<bool>) {
+        self.build_preview_valid = valid;
     }
 
     fn eased(&self) -> f32 {
@@ -796,12 +800,11 @@ impl Ui {
             let groups = group_selection(selected, world);
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
             self.stats = build_stats(selected, world, &groups, hovered);
-            self.can_move = selected
-                .iter()
-                .any(|&e| world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Mobile));
-            self.can_attack = selected
-                .iter()
-                .any(|&e| world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored));
+            self.can_move = selected.iter().any(|&e| world.can_move(e));
+            self.can_attack = selected.iter().any(|&e| {
+                world.buildings.get(e).is_none_or(|_| world.weapons.get(e).is_some())
+                    && world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
+            });
             self.attack_active = selected
                 .iter()
                 .any(|&e| world.attack_targets.get(e).is_some());
@@ -827,7 +830,9 @@ impl Ui {
             } else {
                 None
             };
-            self.show_formations = selected.len() > 1 && !self.show_anchor;
+            self.show_formations = selected.len() > 1
+                && !self.show_anchor
+                && selected.iter().all(|&e| world.buildings.get(e).is_none());
             self.active_formation = selection_formation(selected, world);
             if !groups.is_empty() {
                 self.groups = groups;
@@ -855,7 +860,7 @@ impl Ui {
     }
 
     /// The `(kind, owner)` of the portrait tile currently under the cursor, if interactive.
-    pub fn hovered_group(&self) -> Option<(UnitKind, u8)> {
+    pub fn hovered_group(&self) -> Option<(EntityKind, u8)> {
         if !self.interactive {
             return None;
         }
@@ -899,7 +904,7 @@ impl Ui {
     }
 
     /// Call once per frame, first. Returns a UI action if a widget was clicked or an action
-    /// hotkey (M / A / P, plus E / R for Artillery, or 1..6 for the build menu) was pressed,
+    /// hotkey (M / A / P, plus E / R for Artillery, or 1..7 for the build menu) was pressed,
     /// and swallows mouse presses that land on UI widgets. Releases pass through (see rule 2).
     pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
         let win = input.window_size;
@@ -931,18 +936,20 @@ impl Ui {
             }
 
             if let Some(i) = tile_hit(&layout.buttons, input.mouse_pos) {
-                hover = Some(i);
-                if input.left_down && !awaiting_release {
-                    pressed = Some(i);
-                }
-                if input.left_pressed {
-                    action = Some(UiAction::Build(BUILD_SLOTS[i].kind));
-                    close_menu = true;
+                if let Some(slot) = BUILD_SLOTS.get(i) {
+                    hover = Some(i);
+                    if input.left_down && !awaiting_release {
+                        pressed = Some(i);
+                    }
+                    if input.left_pressed {
+                        action = Some(UiAction::Build(slot.kind));
+                        close_menu = true;
+                    }
                 }
             }
 
             let inside_menu = contains(layout.frame, input.mouse_pos);
-            if input.right_pressed || (input.left_pressed && !inside_menu) {
+            if input.right_pressed || input.escape_pressed || (input.left_pressed && !inside_menu) {
                 close_menu = true;
             }
 
@@ -951,6 +958,9 @@ impl Ui {
             if input.left_pressed || input.right_pressed || inside_menu {
                 input.left_pressed = false;
                 input.right_pressed = false;
+            }
+            if input.escape_pressed {
+                input.escape_pressed = false;
             }
             if inside_menu {
                 input.scroll = 0.0;
@@ -1045,7 +1055,7 @@ impl Ui {
     pub fn draw(&self, d: &mut RaylibDrawHandle, win: Vector2, mouse: Vector2) {
         if let Some(order) = self.pending_order {
             let scale = (win.y as i32 / REF_HEIGHT).max(1);
-            draw_order_cursor(d, mouse, scale, order, self.shift_queuing);
+            draw_order_cursor(d, mouse, scale, order, self.shift_queuing, self.build_preview_valid);
         }
 
         if self.slide <= 0.0 {
@@ -1517,6 +1527,21 @@ fn draw_building_icon(
             d.draw_rectangle(cx + r / 2, cy - r + t, t, t, color);
             d.draw_rectangle(cx + r - t, cy - r / 2, t, t, color);
         }
+        BuildingKind::ObservationTower => {
+            // Elevated watch cabin with overhanging roof on a braced lattice tower
+            let cab_w = (r * 3) / 2;
+            let cab_h = (r * 3) / 4;
+            let cab_top = cy - r + t;
+            let cab_bot = cab_top + cab_h;
+            d.draw_rectangle(cx - r, cy - r, 2 * r, t, color);
+            d.draw_rectangle_lines(cx - cab_w / 2, cab_top, cab_w, cab_h, color);
+            d.draw_rectangle(cx - r / 4, cab_top + t, (r / 2).max(t), t, color);
+            d.draw_line(cx - r / 2, cab_bot, cx - (r * 3) / 4, cy + r, color);
+            d.draw_line(cx + r / 2, cab_bot, cx + (r * 3) / 4, cy + r, color);
+            d.draw_line(cx - r / 2, cab_bot, cx + (r * 3) / 4, cy + r - t, color);
+            d.draw_line(cx + r / 2, cab_bot, cx - (r * 3) / 4, cy + r - t, color);
+            d.draw_rectangle(cx - r, cy + r - t, 2 * r, t, color);
+        }
     }
 }
 
@@ -1580,17 +1605,31 @@ fn draw_build_menu(
         Some(slot) => (slot.kind.name(), Color::YELLOW),
         None => ("BUILD", Color::RAYWHITE),
     };
-    let title_fs = 6 * s;
+    let header_w = layout.header.width as i32;
+    let mut title_fs = 6 * s;
+    if d.measure_text(title, title_fs) > header_w {
+        title_fs = 5 * s;
+    }
+    if d.measure_text(title, title_fs) > header_w {
+        title_fs = 4 * s;
+    }
     let hx = layout.header.x as i32;
     let hy = layout.header.y as i32 + ((layout.header.height as i32 - title_fs) / 2).max(0);
     d.draw_text(title, hx, hy, title_fs, title_color);
 
     // Subtle divider line beneath the header
     let div_y = (layout.header.y + layout.header.height) as i32 + s;
-    d.draw_rectangle(hx, div_y, layout.header.width as i32, s, Color::new(50, 58, 72, 255));
+    d.draw_rectangle(hx, div_y, header_w, s, Color::new(50, 58, 72, 255));
 
-    // 3x2 grid of Rectangle Buttons styled identically to Context Window Action Buttons
-    for (i, (&rect, slot)) in layout.buttons.iter().zip(BUILD_SLOTS.iter()).enumerate() {
+    // 3-column grid of Rectangle Buttons styled identically to Context Window Action Buttons
+    for (i, &rect) in layout.buttons.iter().enumerate() {
+        let Some(slot) = BUILD_SLOTS.get(i) else {
+            // Recessed empty build slot matching empty Context Window command slots
+            let (x, y, w, h) = (rect.x as i32, rect.y as i32, rect.width as i32, rect.height as i32);
+            d.draw_rectangle(x, y, w, h, Color::new(20, 24, 32, 255));
+            d.draw_rectangle_lines(x, y, w, h, Color::new(40, 46, 58, 255));
+            continue;
+        };
         draw_command_button(
             d,
             rect,
@@ -1612,11 +1651,29 @@ fn draw_order_cursor(
     scale: i32,
     order: PendingOrder,
     queuing: bool,
+    build_valid: Option<bool>,
 ) {
-    let (color, label) = match (order, queuing) {
-        (PendingOrder::Move, false) => (Color::new(80, 210, 110, 255), "MOVE"),
-        (PendingOrder::Move, true) => (Color::new(80, 210, 110, 255), "MOVE +QUEUE"),
-        (PendingOrder::Attack, _) => (Color::new(230, 82, 82, 255), "ATTACK"),
+    let (color, label): (Color, String) = match (order, queuing) {
+        (PendingOrder::Move, false) => (Color::new(80, 210, 110, 255), "MOVE".to_string()),
+        (PendingOrder::Move, true) => (Color::new(80, 210, 110, 255), "MOVE +QUEUE".to_string()),
+        (PendingOrder::Attack, _) => (Color::new(230, 82, 82, 255), "ATTACK".to_string()),
+        (PendingOrder::Build(kind), multi) => {
+            let ok = build_valid.unwrap_or(false);
+            let col = if ok {
+                Color::new(80, 225, 110, 255)
+            } else {
+                Color::new(235, 78, 78, 255)
+            };
+            let name = kind.name().to_uppercase();
+            let text = if !ok {
+                format!("BLOCKED: {name}")
+            } else if multi {
+                format!("BUILD: {name} +MULTI")
+            } else {
+                format!("BUILD: {name}")
+            };
+            (col, text)
+        }
     };
     let cx = mouse.x.round() as i32;
     let cy = mouse.y.round() as i32;
@@ -1631,8 +1688,8 @@ fn draw_order_cursor(
     let fs = 5 * scale;
     let lx = cx + r + 3 * scale;
     let ly = cy - fs / 2;
-    d.draw_text(label, lx + scale, ly + scale, fs, Color::new(10, 12, 16, 200));
-    d.draw_text(label, lx, ly, fs, color);
+    d.draw_text(&label, lx + scale, ly + scale, fs, Color::new(10, 12, 16, 200));
+    d.draw_text(&label, lx, ly, fs, color);
 }
 
 #[cfg(test)]
@@ -1640,6 +1697,7 @@ mod tests {
     use super::*;
     use crate::render::portrait::{PORTRAIT_RES_MULTI, PORTRAIT_RES_SINGLE};
     use crate::sim::components::Position;
+    use crate::sim::defs::UnitKind;
 
     #[test]
     fn stats_single_unit_shows_name_health_and_speed() {
@@ -1952,9 +2010,13 @@ mod tests {
         };
         assert_eq!(
             ui.handle_input(&mut click),
-            Some(UiAction::SelectGroup { kind: UnitKind::MediumTank, owner: 0, remove: false })
+            Some(UiAction::SelectGroup {
+                kind: EntityKind::Unit(UnitKind::MediumTank),
+                owner: 0,
+                remove: false,
+            })
         );
-        assert_eq!(ui.hovered_group(), Some((UnitKind::MediumTank, 0)));
+        assert_eq!(ui.hovered_group(), Some((EntityKind::Unit(UnitKind::MediumTank), 0)));
         assert!(!click.left_pressed, "panel must swallow press");
         assert_eq!(click.scroll, 0.0);
 
@@ -1963,7 +2025,11 @@ mod tests {
         click.shift_down = true;
         assert_eq!(
             ui.handle_input(&mut click),
-            Some(UiAction::SelectGroup { kind: UnitKind::MediumTank, owner: 0, remove: true })
+            Some(UiAction::SelectGroup {
+                kind: EntityKind::Unit(UnitKind::MediumTank),
+                owner: 0,
+                remove: true,
+            })
         );
 
         // Once selection empties (sliding out), clicks on stale tiles must do nothing
@@ -2054,9 +2120,9 @@ mod tests {
         assert_eq!(
             groups,
             vec![
-                PortraitGroup { kind: UnitKind::Scout, owner: 0, count: 7 },
-                PortraitGroup { kind: UnitKind::Scout, owner: 1, count: 1 },
-                PortraitGroup { kind: UnitKind::MediumTank, owner: 0, count: 3 },
+                PortraitGroup { kind: EntityKind::Unit(UnitKind::Scout), owner: 0, count: 7 },
+                PortraitGroup { kind: EntityKind::Unit(UnitKind::Scout), owner: 1, count: 1 },
+                PortraitGroup { kind: EntityKind::Unit(UnitKind::MediumTank), owner: 0, count: 3 },
             ]
         );
     }
@@ -2075,15 +2141,15 @@ mod tests {
         ];
 
         let groups = group_selection(&sel, &w);
-        let strengths: Vec<i32> = groups.iter().map(|g| g.kind.def().strength()).collect();
+        let strengths: Vec<i32> = groups.iter().map(|g| g.kind.strength()).collect();
         assert!(strengths.windows(2).all(|pair| pair[0] <= pair[1]));
 
         let l = Layout::new(1280.0, 720.0, 1.0, groups.len());
         let tiles = portrait_tiles(l.portrait, groups.len());
         // Weakest (Scout) is in the leftmost column; strongest (HeavyTank) is in the rightmost column
         assert!(tiles.first().unwrap().x < tiles.last().unwrap().x);
-        assert_eq!(groups.first().unwrap().kind, UnitKind::Scout);
-        assert_eq!(groups.last().unwrap().kind, UnitKind::HeavyTank);
+        assert_eq!(groups.first().unwrap().kind, EntityKind::Unit(UnitKind::Scout));
+        assert_eq!(groups.last().unwrap().kind, EntityKind::Unit(UnitKind::HeavyTank));
     }
 
     #[test]
@@ -2622,21 +2688,34 @@ mod tests {
             assert!(!ui.is_build_menu_open(), "clicking build button closes menu");
         }
 
-        // Number hotkey selects building and closes menu
+        // Number hotkeys select buildings (Observation Tower is first on key 1) and close menu
         open_menu(&mut ui);
         let mut hk = FrameInput {
             mouse_pos: anchor,
             window_size: win,
-            build_hotkey_pressed: Some(2),
-            build_hotkey_down: Some(2),
+            build_hotkey_pressed: Some(0),
+            build_hotkey_down: Some(0),
             ..FrameInput::default()
         };
-        assert_eq!(ui.handle_input(&mut hk), Some(UiAction::Build(BuildingKind::Turret)));
+        assert_eq!(ui.handle_input(&mut hk), Some(UiAction::Build(BuildingKind::ObservationTower)));
         assert!(!ui.is_build_menu_open());
 
-        // Clicking inside header keeps menu open and swallows left_pressed
+        // Clicking empty recessed slots or header keeps menu open and swallows left_pressed
         open_menu(&mut ui);
         let layout = ui.build_menu_layout(win).unwrap();
+        for empty_idx in BUILD_SLOTS.len()..BUILD_MENU_SLOTS {
+            let mut empty_click = FrameInput {
+                mouse_pos: center(layout.buttons[empty_idx]),
+                window_size: win,
+                left_pressed: true,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut empty_click), None);
+            assert!(!empty_click.left_pressed);
+            assert_eq!(ui.build_menu.unwrap().hover, None);
+            assert!(ui.is_build_menu_open());
+        }
         let mut header_click = FrameInput {
             mouse_pos: center(layout.header),
             window_size: win,
@@ -2671,5 +2750,28 @@ mod tests {
         assert_eq!(ui.handle_input(&mut right_click), None);
         assert!(!right_click.right_pressed);
         assert!(!ui.is_build_menu_open());
+    }
+
+    #[test]
+    fn selected_building_shows_construction_progress_and_hides_unit_actions() {
+        use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+
+        let mut w = World::new();
+        w.map = Map::from_tiles(16, 16, vec![TerrainKind::Grass; 256]);
+        let tower = w
+            .spawn_building(BuildingKind::ObservationTower, TileCoord { x: 4, z: 4 }, 0)
+            .expect("tower spawns");
+
+        let mut ui = Ui::new();
+        ui.update(0.1, &[tower], &w, false, None);
+        assert!(!ui.can_move && !ui.can_attack && !ui.show_formations);
+        assert_eq!(ui.stats.title, "Observation Tower");
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Build" && v.contains("60s")));
+
+        // Complete construction -> shows Active + Vision
+        w.construction.remove(tower);
+        ui.update(0.1, &[tower], &w, false, None);
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Status" && v == "Active"));
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Vision" && v == "22"));
     }
 }

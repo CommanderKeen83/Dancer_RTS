@@ -1,0 +1,394 @@
+use crate::sim::defs::{BuildingKind, MAX_UNIT_RADIUS};
+use crate::sim::ecs::Entity;
+use crate::sim::map::{Map, TileCoord};
+use crate::sim::World;
+
+/// Max elevation difference among a single tile's four corners to allow building on it.
+pub const MAX_BUILD_TILE_SLOPE: f32 = 0.35;
+/// Max elevation difference across all corners of a building's entire footprint.
+pub const MAX_BUILD_FOOTPRINT_HEIGHT_SPAN: f32 = 0.45;
+
+/// True if a single tile is in-bounds, passable (not rock/water), unoccupied by another structure,
+/// and flat enough for construction.
+pub fn is_tile_buildable(map: &Map, tile: TileCoord) -> bool {
+    if !map.is_tile_passable(tile) {
+        return false;
+    }
+    map.tile_slope(tile)
+        .is_some_and(|slope| slope <= MAX_BUILD_TILE_SLOPE + 1e-4)
+}
+
+/// Checks whether a structure of `kind` can be placed with its top-left tile at `origin`.
+///
+/// Rejects footprints overlapping map edges, rock/cliff/water tiles, steep terrain, other
+/// structures, or alive mobile units. When `viewer` is `Some(player)`, only units currently
+/// visible to `player` are tested (preventing placement preview from leaking enemies in fog);
+/// when `None`, all alive units are tested (authoritative sim validation).
+pub fn can_place_building(
+    world: &World,
+    kind: BuildingKind,
+    origin: TileCoord,
+    viewer: Option<u8>,
+) -> bool {
+    let (fw, fd) = kind.def().footprint;
+    if fw == 0 || fd == 0 {
+        return false;
+    }
+
+    // 1. Footprint bounds & overall flatness
+    let Some((min_h, max_h)) = world.map.footprint_height_bounds(origin, fw, fd) else {
+        return false;
+    };
+    if max_h - min_h > MAX_BUILD_FOOTPRINT_HEIGHT_SPAN + 1e-4 {
+        return false;
+    }
+
+    // 2. Every tile inside the footprint must be passable, unblocked, and non-steep
+    for dz in 0..fd as i32 {
+        for dx in 0..fw as i32 {
+            let t = TileCoord { x: origin.x + dx, z: origin.z + dz };
+            if !is_tile_buildable(&world.map, t) {
+                return false;
+            }
+        }
+    }
+
+    // 3. No alive mobile unit may overlap the building's world-space footprint
+    let (min_x, max_x, min_z, max_z) = world.map.footprint_world_bounds(origin, fw, fd);
+    for (e, &pos) in world.positions.iter() {
+        if !world.entities.is_alive(e) || world.buildings.get(e).is_some() {
+            continue;
+        }
+        if world.healths.get(e).is_some_and(|h| h.current <= 0) {
+            continue;
+        }
+        if let Some(v) = viewer {
+            if !world.is_unit_visible_to(v, e) {
+                continue;
+            }
+        }
+        let r = world.radii.get(e).map_or(MAX_UNIT_RADIUS, |rad| rad.0);
+        // Circle-vs-AABB intersection test
+        let nearest_x = pos.x.clamp(min_x, max_x);
+        let nearest_z = pos.z.clamp(min_z, max_z);
+        let dx = pos.x - nearest_x;
+        let dz = pos.z - nearest_z;
+        if dx * dx + dz * dz < r * r {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Advances construction progress by one tick on all unfinished buildings.
+/// Health grows proportionally with construction; completed buildings lose their
+/// `Construction` component and become fully operational.
+pub fn update_construction(w: &mut World) {
+    let mut completed: Vec<Entity> = Vec::new();
+    let entities: Vec<Entity> = w.construction.iter().map(|(e, _)| e).collect();
+
+    for e in entities {
+        if !w.entities.is_alive(e) {
+            continue;
+        }
+        if w.healths.get(e).is_some_and(|h| h.current <= 0) {
+            continue;
+        }
+
+        let Some(c) = w.construction.get_mut(e) else {
+            continue;
+        };
+        let prev_ticks = c.elapsed_ticks;
+        let next_ticks = (prev_ticks + 1).min(c.total_ticks);
+        c.elapsed_ticks = next_ticks;
+        let c_copy = *c;
+
+        if let Some(health) = w.healths.get_mut(e) {
+            let prev_hp = c_copy.hp_at_tick(health.max, prev_ticks);
+            let next_hp = c_copy.hp_at_tick(health.max, next_ticks);
+            let delta = (next_hp - prev_hp).max(0);
+            health.current = (health.current + delta).min(health.max);
+        }
+
+        if c_copy.is_complete() {
+            completed.push(e);
+        }
+    }
+
+    for e in completed {
+        w.construction.remove(e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LOCAL_PLAYER, TICK_RATE};
+    use crate::sim::commands::Command;
+    use crate::sim::components::Position;
+    use crate::sim::defs::UnitKind;
+    use crate::sim::fog::{FogOfWar, FogState};
+    use crate::sim::map::terrain::TerrainKind;
+    use crate::sim::Sim;
+
+    fn flat_sim(width: u32, depth: u32) -> Sim {
+        let mut sim = Sim::new();
+        let all: Vec<_> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+        sim.world.map = Map::from_tiles(width, depth, vec![TerrainKind::Grass; (width * depth) as usize]);
+        sim.world.fog = FogOfWar::new(&sim.world.map);
+        sim
+    }
+
+    #[test]
+    fn observation_tower_builds_slowly_over_one_minute_and_expands_vision() {
+        let mut sim = flat_sim(60, 60);
+        let origin = TileCoord { x: 29, z: 29 };
+        let center = sim.world.map.footprint_center(origin, 2, 2);
+
+        sim.push_command(Command::PlaceBuilding {
+            kind: BuildingKind::ObservationTower,
+            origin,
+            owner: LOCAL_PLAYER,
+        });
+        sim.tick();
+
+        let (tower, _) = sim.world.buildings.iter().next().expect("tower should spawn");
+        let def = BuildingKind::ObservationTower.def();
+        let total_ticks = (60.0 * TICK_RATE).round() as u32;
+        assert_eq!(total_ticks, 1200);
+
+        // After 1 tick: still under construction, HP near 10%, far point not yet visible
+        let c1 = sim.world.construction.get(tower).expect("should be under construction");
+        assert_eq!(c1.total_ticks, 1200);
+        assert_eq!(c1.elapsed_ticks, 1);
+        assert!(sim.world.healths.get(tower).unwrap().current < def.max_hp / 5);
+
+        let far_point = Position { x: center.x + 18.0, z: center.z };
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, center),
+            FogState::Visible
+        );
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, far_point),
+            FogState::Unexplored,
+            "unfinished tower should only have small construction vision"
+        );
+
+        // Halfway (30s = 600 ticks total): still building at ~50%
+        for _ in 1..600 {
+            sim.tick();
+        }
+        let mid = sim.world.construction.get(tower).expect("halfway through 1 min build");
+        assert!((mid.progress() - 0.5).abs() < 1e-3);
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, far_point),
+            FogState::Unexplored
+        );
+
+        // Remaining 600 ticks -> finishes at exactly 1200 ticks (60 seconds)
+        for _ in 600..1200 {
+            sim.tick();
+        }
+        assert!(
+            sim.world.construction.get(tower).is_none(),
+            "tower should finish after 1 minute (1200 ticks)"
+        );
+        assert_eq!(sim.world.healths.get(tower).unwrap().current, def.max_hp);
+        assert_eq!(
+            sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, far_point),
+            FogState::Visible,
+            "completed Observation Tower should reveal wide vision range"
+        );
+    }
+
+    #[test]
+    fn damage_during_construction_is_preserved_not_healed_away() {
+        let mut sim = flat_sim(20, 20);
+        let origin = TileCoord { x: 8, z: 8 };
+        let tower = sim
+            .world
+            .spawn_building(BuildingKind::ObservationTower, origin, LOCAL_PLAYER)
+            .expect("valid placement");
+        let max_hp = BuildingKind::ObservationTower.def().max_hp;
+
+        // Build halfway, then apply 50 damage
+        for _ in 0..600 {
+            sim.tick();
+        }
+        sim.world.apply_damage(tower, 50);
+
+        // Finish remaining construction
+        for _ in 0..600 {
+            sim.tick();
+        }
+        assert!(sim.world.construction.get(tower).is_none());
+        assert_eq!(
+            sim.world.healths.get(tower).unwrap().current,
+            max_hp - 50,
+            "damage dealt during construction must remain after completion"
+        );
+    }
+
+    #[test]
+    fn placement_rejects_rocks_water_steep_ground_other_structures_units_and_bounds() {
+        let mut sim = flat_sim(12, 12);
+        let mut tiles = vec![TerrainKind::Grass; 144];
+        let mut heights = vec![0.0_f32; 144];
+
+        // Rock tile at (2, 2)
+        tiles[2 * 12 + 2] = TerrainKind::Rock;
+        // Water tile at (5, 2)
+        tiles[2 * 12 + 5] = TerrainKind::Water;
+        // Steep hill/cliff ramp around x >= 8 (height jumps by 2.0)
+        for z in 0..12 {
+            for x in 8..12 {
+                heights[z * 12 + x] = (x - 7) as f32 * 0.7;
+            }
+        }
+        sim.world.map = Map::from_tiles_and_heights(12, 12, tiles, heights);
+
+        // Flat grass at (0, 6) is valid for 2x2 ObservationTower
+        assert!(can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 0, z: 6 }, None));
+        // Overlapping Rock at (2, 2) is invalid
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 1, z: 1 }, None));
+        // Overlapping Water at (5, 2) is invalid
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 4, z: 2 }, None));
+        // Steep ground at (8, 5) is invalid even though terrain kind is Grass
+        assert_eq!(sim.world.map.kind_at(TileCoord { x: 8, z: 5 }), Some(TerrainKind::Grass));
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 8, z: 5 }, None));
+        // Out of map bounds is invalid
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 11, z: 6 }, None));
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: -1, z: 6 }, None));
+
+        // Existing building blocks overlapping placement, allows adjacent placement
+        let b = sim
+            .world
+            .spawn_building(BuildingKind::ObservationTower, TileCoord { x: 0, z: 6 }, LOCAL_PLAYER)
+            .expect("first building should place");
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 0, z: 6 }, None));
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 1, z: 7 }, None));
+        assert!(can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 2, z: 6 }, None));
+
+        // Alive unit blocks placement over its tile
+        let unit_pos = sim.world.map.tile_center(TileCoord { x: 3, z: 9 });
+        sim.world.spawn_unit(UnitKind::Scout, unit_pos, LOCAL_PLAYER);
+        assert!(!can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 2, z: 8 }, None));
+
+        // Destroying the building unblocks its tiles again
+        sim.world.apply_damage(b, 1000);
+        sim.tick();
+        assert!(!sim.world.entities.is_alive(b));
+        assert!(can_place_building(&sim.world, BuildingKind::ObservationTower, TileCoord { x: 0, z: 6 }, None));
+    }
+
+    #[test]
+    fn units_path_around_placed_buildings() {
+        let mut sim = flat_sim(10, 10);
+        // Place a 2x2 building right in the middle between west and east
+        let origin = TileCoord { x: 4, z: 4 };
+        sim.world
+            .spawn_building(BuildingKind::ObservationTower, origin, LOCAL_PLAYER)
+            .expect("building placed");
+
+        let start = sim.world.map.tile_center(TileCoord { x: 1, z: 4 });
+        let goal = sim.world.map.tile_center(TileCoord { x: 8, z: 4 });
+        let scout = sim.world.spawn_unit(UnitKind::Scout, start, LOCAL_PLAYER);
+        sim.push_command(Command::Move { units: vec![scout], target: goal, append: false });
+
+        for _ in 0..200 {
+            sim.tick();
+            let p = *sim.world.positions.get(scout).unwrap();
+            assert!(
+                sim.world.map.is_passable(p),
+                "unit must not walk through building tiles at ({}, {})",
+                p.x,
+                p.z
+            );
+        }
+
+        let end = *sim.world.positions.get(scout).unwrap();
+        assert!((end.x - goal.x).abs() < 0.05 && (end.z - goal.z).abs() < 0.05);
+    }
+
+    #[test]
+    fn moving_unit_repaths_when_building_is_placed_ahead() {
+        let mut sim = flat_sim(12, 12);
+        let start = sim.world.map.tile_center(TileCoord { x: 1, z: 5 });
+        let goal = sim.world.map.tile_center(TileCoord { x: 10, z: 5 });
+        let scout = sim.world.spawn_unit(UnitKind::Scout, start, LOCAL_PLAYER);
+        sim.push_command(Command::Move { units: vec![scout], target: goal, append: false });
+        sim.tick(); // path assigned straight along z = 5
+
+        // Now drop an Observation Tower directly on the unit's planned path
+        sim.push_command(Command::PlaceBuilding {
+            kind: BuildingKind::ObservationTower,
+            origin: TileCoord { x: 5, z: 4 },
+            owner: LOCAL_PLAYER,
+        });
+
+        for _ in 0..250 {
+            sim.tick();
+            let p = *sim.world.positions.get(scout).unwrap();
+            assert!(sim.world.map.is_passable(p), "unit entered newly placed building");
+        }
+        let end = *sim.world.positions.get(scout).unwrap();
+        assert!((end.x - goal.x).abs() < 0.05 && (end.z - goal.z).abs() < 0.05);
+    }
+
+    #[test]
+    fn real_map_accepts_flat_grass_and_rejects_rocks_and_steep_slopes() {
+        let sim = Sim::new();
+        let w = sim.world.map.width() as i32;
+        let d = sim.world.map.depth() as i32;
+
+        let mut found_valid = false;
+        let mut found_rock_rejected = false;
+        let mut found_steep_grass_rejected = false;
+
+        for z in 0..(d - 2) {
+            for x in 0..(w - 2) {
+                let origin = TileCoord { x, z };
+                let ok = can_place_building(&sim.world, BuildingKind::ObservationTower, origin, None);
+                if ok {
+                    found_valid = true;
+                } else {
+                    let t = TileCoord { x, z };
+                    if sim.world.map.kind_at(t) == Some(TerrainKind::Rock) {
+                        found_rock_rejected = true;
+                    } else if sim.world.map.kind_at(t) == Some(TerrainKind::Grass)
+                        && sim.world.map.tile_slope(t).unwrap_or(0.0) > MAX_BUILD_TILE_SLOPE
+                    {
+                        found_steep_grass_rejected = true;
+                    }
+                }
+            }
+        }
+
+        assert!(found_valid, "bundled map should have valid flat build spots");
+        assert!(found_rock_rejected, "bundled map rocks/cliffs should reject building placement");
+        assert!(
+            found_steep_grass_rejected,
+            "bundled map steep grass slopes should reject building placement"
+        );
+    }
+
+    #[test]
+    fn footprint_snap_and_center_roundtrip_for_all_building_sizes() {
+        let map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
+        for kind in BuildingKind::ALL {
+            let (fw, fd) = kind.def().footprint;
+            let origin = TileCoord { x: 7, z: 9 };
+            let center = map.footprint_center(origin, fw, fd);
+            assert_eq!(
+                map.snap_footprint_origin(center, fw, fd),
+                origin,
+                "snap_footprint_origin should roundtrip for {:?} ({fw}x{fd})",
+                kind
+            );
+        }
+    }
+}

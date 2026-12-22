@@ -1,9 +1,10 @@
 use std::collections::VecDeque;
 use std::f32::consts::{PI, TAU};
 
-use crate::config::TICK_RATE;
-use crate::sim::defs::WeaponDef;
+use crate::config::{TICK_DURATION, TICK_RATE};
+use crate::sim::defs::{BuildingKind, WeaponDef};
 use crate::sim::ecs::Entity;
+use crate::sim::map::TileCoord;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Position {
@@ -184,6 +185,52 @@ pub struct Path {
 /// Queued destinations (Shift-click waypoints) waiting after the current MoveTarget.
 #[derive(Clone, Default)]
 pub struct MoveQueue(pub VecDeque<Position>);
+
+/// Footprint and kind metadata attached to placed structure entities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Building {
+    pub kind: BuildingKind,
+    pub origin: TileCoord,
+    pub width: u32,
+    pub depth: u32,
+}
+
+/// Active construction progress on an unfinished building. Removed once complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Construction {
+    pub elapsed_ticks: u32,
+    pub total_ticks: u32,
+    pub start_hp: i32,
+}
+
+impl Construction {
+    pub fn new(build_secs: f32, max_hp: i32) -> Self {
+        let total_ticks = (build_secs * TICK_RATE).round().max(1.0) as u32;
+        let start_hp = (max_hp / 10).max(1).min(max_hp.max(1));
+        Self { elapsed_ticks: 0, total_ticks, start_hp }
+    }
+
+    /// Completion fraction in `[0.0, 1.0]`.
+    pub fn progress(&self) -> f32 {
+        (self.elapsed_ticks as f32 / self.total_ticks.max(1) as f32).clamp(0.0, 1.0)
+    }
+
+    /// Remaining construction time in seconds.
+    pub fn remaining_secs(&self) -> f32 {
+        self.total_ticks.saturating_sub(self.elapsed_ticks) as f32 * TICK_DURATION
+    }
+
+    /// Exact cumulative construction HP at a given elapsed tick count.
+    pub fn hp_at_tick(&self, max_hp: i32, ticks: u32) -> i32 {
+        let clamped = ticks.min(self.total_ticks) as i64;
+        let span = (max_hp - self.start_hp).max(0) as i64;
+        self.start_hp + ((span * clamped) / self.total_ticks.max(1) as i64) as i32
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.elapsed_ticks >= self.total_ticks
+    }
+}
 
 #[cfg(test)]
 mod tests {

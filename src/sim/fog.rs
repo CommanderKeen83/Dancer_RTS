@@ -3,11 +3,18 @@ use std::collections::BTreeMap;
 use crate::config::{LOCAL_PLAYER, TILE_SIZE};
 
 use super::components::Position;
-use super::map::Map;
+use super::map::{terrain::TerrainKind, Map};
 
 /// Sub-cells per map tile along each axis (2 => 0.5 world units per fog cell).
 /// Gives crisp circular vision edges while keeping the grid small (120x120 for a 60x60 map).
 pub const FOG_SUBDIV: u32 = 2;
+
+/// Default eye height above terrain for ground units and unfinished construction sites.
+pub const UNIT_EYE_HEIGHT: f32 = 0.9;
+/// Vertical clearance added to target terrain cells so units/ground on gentle slopes stay visible.
+const TARGET_VIEW_HEIGHT: f32 = 0.35;
+/// Effective visual height of Rock obstacles on completely flat maps (zero elevation range).
+pub const FLAT_ROCK_BLOCK_HEIGHT: f32 = 3.5;
 
 /// Visibility phase of a fog-of-war cell from a player's perspective.
 #[repr(u8)]
@@ -21,12 +28,74 @@ pub enum FogState {
     Visible = 2,
 }
 
+#[inline]
+fn los_terrain_height(map: &Map, x: f32, z: f32, is_flat_map: bool) -> f32 {
+    if is_flat_map {
+        if map
+            .world_to_tile(Position { x, z })
+            .and_then(|t| map.kind_at(t))
+            == Some(TerrainKind::Rock)
+        {
+            FLAT_ROCK_BLOCK_HEIGHT
+        } else {
+            0.0
+        }
+    } else {
+        map.height_at(x, z)
+    }
+}
+
+/// Farthest distance along unit XZ direction `(dir_x, dir_z)` up to `radius` that remains
+/// visible from `(center, eye_height)` under 3D terrain line-of-sight occlusion.
+pub fn los_visible_distance(
+    map: &Map,
+    center: Position,
+    radius: f32,
+    eye_height: f32,
+    dir_x: f32,
+    dir_z: f32,
+) -> f32 {
+    if radius <= 0.0 || map.width() == 0 || map.depth() == 0 {
+        return 0.0;
+    }
+    let is_flat_map = (map.max_height() - map.min_height()).abs() < 1e-4;
+    let eye_y = map.height_at(center.x, center.z) + eye_height;
+    let step = (TILE_SIZE / FOG_SUBDIV as f32) * 0.65;
+    let min_x = map.min_x();
+    let max_x = map.max_x();
+    let min_z = map.min_z();
+    let max_z = map.max_z();
+
+    let mut max_slope = f32::NEG_INFINITY;
+    let mut farthest = 0.0_f32;
+    let mut d = step;
+    while d <= radius {
+        let rx = center.x + dir_x * d;
+        let rz = center.z + dir_z * d;
+        if rx < min_x || rx > max_x || rz < min_z || rz > max_z {
+            break;
+        }
+        let h = los_terrain_height(map, rx, rz, is_flat_map);
+        let target_slope = (h + TARGET_VIEW_HEIGHT - eye_y) / d;
+        if target_slope >= max_slope {
+            farthest = d;
+        }
+        let blocker_slope = (h - eye_y) / d;
+        if blocker_slope > max_slope {
+            max_slope = blocker_slope;
+        }
+        d += step;
+    }
+    farthest.min(radius)
+}
+
 /// Per-player 2D fog-of-war grid aligned with the map's XZ bounds.
 #[derive(Clone)]
 pub struct FogGrid {
     width: u32,
     depth: u32,
     cells: Vec<FogState>,
+    slope_buf: Vec<f32>,
 }
 
 impl FogGrid {
@@ -37,6 +106,7 @@ impl FogGrid {
             width,
             depth,
             cells: vec![FogState::Unexplored; (width * depth) as usize],
+            slope_buf: Vec::new(),
         }
     }
 
@@ -85,39 +155,116 @@ impl FogGrid {
         }
     }
 
-    /// Marks every cell whose center lies within `radius` world units of `center` as `Visible`.
-    pub fn reveal_circle(&mut self, map: &Map, center: Position, radius: f32) {
+    /// Marks every cell within `radius` that has clear 3D terrain line-of-sight from
+    /// `(center, eye_height)` as `Visible` using an O(R^2) four-quadrant horizon-slope
+    /// viewshed over `map.fog_heights()`. Each cell in the circle is evaluated once.
+    pub fn reveal_circle_with_height(
+        &mut self,
+        map: &Map,
+        center: Position,
+        radius: f32,
+        eye_height: f32,
+    ) {
         if self.width == 0 || self.depth == 0 || radius <= 0.0 {
             return;
         }
+        let fog_heights = map.fog_heights();
+        if fog_heights.len() != self.cells.len() {
+            return;
+        }
+
         let cell_size = TILE_SIZE / FOG_SUBDIV as f32;
+        let inv_cell = 1.0 / cell_size;
         let min_x = map.min_x();
         let min_z = map.min_z();
         let w = self.width as i32;
         let d = self.depth as i32;
+        let w_usize = self.width as usize;
 
-        let gx_min = (((center.x - radius - min_x) / cell_size).floor() as i32).clamp(0, w - 1);
-        let gx_max = (((center.x + radius - min_x) / cell_size).floor() as i32).clamp(0, w - 1);
-        let gz_min = (((center.z - radius - min_z) / cell_size).floor() as i32).clamp(0, d - 1);
-        let gz_max = (((center.z + radius - min_z) / cell_size).floor() as i32).clamp(0, d - 1);
+        let cgx = ((center.x - min_x) * inv_cell).floor() as i32;
+        let cgz = ((center.z - min_z) * inv_cell).floor() as i32;
+        if cgx < 0 || cgz < 0 || cgx >= w || cgz >= d {
+            return;
+        }
 
         let r2 = radius * radius;
-        for gz in gz_min..=gz_max {
-            let cz = min_z + (gz as f32 + 0.5) * cell_size;
-            let dz = cz - center.z;
-            let dz2 = dz * dz;
-            if dz2 > r2 {
-                continue;
-            }
-            let row = gz as usize * self.width as usize;
-            for gx in gx_min..=gx_max {
-                let cx = min_x + (gx as f32 + 0.5) * cell_size;
-                let dx = cx - center.x;
-                if dx * dx + dz2 <= r2 {
-                    self.cells[row + gx as usize] = FogState::Visible;
+        let r_pad = radius + cell_size;
+        let r_pad2 = r_pad * r_pad;
+        let r_cells = (r_pad * inv_cell).ceil() as i32;
+        let stride = (r_cells + 1) as usize;
+        let needed = stride * stride;
+        if self.slope_buf.len() < needed {
+            self.slope_buf.resize(needed, f32::NEG_INFINITY);
+        }
+
+        let eye_y = map.height_at(center.x, center.z) + eye_height;
+        self.cells[cgz as usize * w_usize + cgx as usize] = FogState::Visible;
+
+        for (sx, sz) in [(1_i32, 1_i32), (-1, 1), (1, -1), (-1, -1)] {
+            self.slope_buf[0] = f32::NEG_INFINITY;
+
+            for adz in 0..=r_cells {
+                let gz = cgz + sz * adz;
+                if gz < 0 || gz >= d {
+                    break;
+                }
+                let cz = min_z + (gz as f32 + 0.5) * cell_size;
+                let dz_w = cz - center.z;
+                let dz2 = dz_w * dz_w;
+                if dz2 > r_pad2 {
+                    break;
+                }
+
+                let fog_row = gz as usize * w_usize;
+                let buf_row = adz as usize * stride;
+                let prev_buf_row = (adz - 1).max(0) as usize * stride;
+
+                for adx in 0..=r_cells {
+                    if adx == 0 && adz == 0 {
+                        continue;
+                    }
+                    let gx = cgx + sx * adx;
+                    if gx < 0 || gx >= w {
+                        break;
+                    }
+                    let cx = min_x + (gx as f32 + 0.5) * cell_size;
+                    let dx_w = cx - center.x;
+                    let dist2 = dx_w * dx_w + dz2;
+                    if dist2 > r_pad2 {
+                        break;
+                    }
+
+                    // Exact ray-interpolated horizon slope from the two inward Manhattan parents
+                    let parent_slope = if adz == 0 {
+                        self.slope_buf[adx as usize - 1]
+                    } else if adx == 0 {
+                        self.slope_buf[prev_buf_row]
+                    } else {
+                        let s_x = self.slope_buf[buf_row + adx as usize - 1];
+                        let s_z = self.slope_buf[prev_buf_row + adx as usize];
+                        let inv_sum = 1.0 / (adx + adz) as f32;
+                        s_x * (adx as f32 * inv_sum) + s_z * (adz as f32 * inv_sum)
+                    };
+
+                    let cell_idx = fog_row + gx as usize;
+                    let h = fog_heights[cell_idx];
+                    let inv_dist = 1.0 / dist2.sqrt().max(1e-4);
+                    let target_slope = (h + TARGET_VIEW_HEIGHT - eye_y) * inv_dist;
+                    if target_slope >= parent_slope && dist2 <= r2 {
+                        self.cells[cell_idx] = FogState::Visible;
+                    }
+
+                    let blocker_slope = (h - eye_y) * inv_dist;
+                    self.slope_buf[buf_row + adx as usize] = parent_slope.max(blocker_slope);
                 }
             }
         }
+    }
+
+    /// Marks every visible cell within `radius` using default ground-unit eye height.
+    #[allow(dead_code)]
+    pub fn reveal_circle(&mut self, map: &Map, center: Position, radius: f32) {
+        self.reveal_circle_with_height(map, center, radius, UNIT_EYE_HEIGHT);
     }
 }
 
@@ -169,13 +316,24 @@ impl FogOfWar {
     }
 
     pub fn reveal_for(&mut self, player: u8, map: &Map, center: Position, radius: f32) {
+        self.reveal_for_with_height(player, map, center, radius, UNIT_EYE_HEIGHT);
+    }
+
+    pub fn reveal_for_with_height(
+        &mut self,
+        player: u8,
+        map: &Map,
+        center: Position,
+        radius: f32,
+        eye_height: f32,
+    ) {
         self.sync_map(map);
         let (mw, md) = (self.map_width, self.map_depth);
         let grid = self
             .grids
             .entry(player)
             .or_insert_with(|| FogGrid::new(mw, md));
-        grid.reveal_circle(map, center, radius);
+        grid.reveal_circle_with_height(map, center, radius, eye_height);
     }
 
     #[allow(dead_code)]
@@ -269,5 +427,86 @@ mod tests {
         assert_eq!(fog.state_at(1, &map, p1), FogState::Visible);
         assert_eq!(fog.state_at(1, &map, p0), FogState::Unexplored);
         assert!(fog.grid(1).is_some());
+    }
+
+    #[test]
+    fn mountain_blocks_observation_tower_vision_behind_it() {
+        // 40x20 map with a tall mountain ridge across x = 18..=22 (height = 6.0)
+        let (w, d) = (40u32, 20u32);
+        let tiles = vec![TerrainKind::Grass; (w * d) as usize];
+        let mut heights = vec![0.0_f32; (w * d) as usize];
+        for z in 0..d {
+            for x in 18..=22 {
+                heights[(z * w + x) as usize] = 6.0;
+            }
+        }
+        let map = Map::from_tiles_and_heights(w, d, tiles, heights);
+        let mut grid = FogGrid::new(w, d);
+
+        // Tower on the west flat plain at x = 12 (world x = -7.5, z = 0.5)
+        let tower = Position { x: -7.5, z: 0.5 };
+        grid.reveal_circle_with_height(&map, tower, 22.0, 2.4);
+
+        // Open ground west of the tower (within 22.0) is visible
+        assert_eq!(grid.state_at(&map, Position { x: -16.5, z: 0.5 }), FogState::Visible);
+        // Flat ground right in front of the mountain is visible
+        assert_eq!(grid.state_at(&map, Position { x: -3.5, z: 0.5 }), FogState::Visible);
+        // Valley behind the mountain (world x = +7.5, distance = 15.0 < 22.0) MUST stay obscured!
+        assert_eq!(
+            grid.state_at(&map, Position { x: 7.5, z: 0.5 }),
+            FogState::Unexplored,
+            "mountain must block Observation Tower vision behind it"
+        );
+        // los_visible_distance agrees: much shorter east (into mountain) than west (open)
+        let d_east = los_visible_distance(&map, tower, 22.0, 2.4, 1.0, 0.0);
+        let d_west = los_visible_distance(&map, tower, 22.0, 2.4, -1.0, 0.0);
+        assert!(d_east < 10.0, "east LOS should stop at mountain, got {d_east}");
+        assert!(d_west > 11.0, "west LOS should extend to map edge, got {d_west}");
+    }
+
+    #[test]
+    fn high_ground_tower_sees_over_lower_obstacles_into_valley() {
+        // 40x20 map: high plateau on x <= 10 (height 6.0), small 2.0 hill at x = 18, valley elsewhere
+        let (w, d) = (40u32, 20u32);
+        let tiles = vec![TerrainKind::Grass; (w * d) as usize];
+        let mut heights = vec![0.0_f32; (w * d) as usize];
+        for z in 0..d {
+            for x in 0..=10 {
+                heights[(z * w + x) as usize] = 6.0;
+            }
+            heights[(z * w + 18) as usize] = 2.0;
+        }
+        let map = Map::from_tiles_and_heights(w, d, tiles, heights);
+        let mut grid = FogGrid::new(w, d);
+
+        // Tower near plateau edge (x = 9, world x = -10.5, eye_y = 6.0 + 2.4 = 8.4)
+        let tower = Position { x: -10.5, z: 0.5 };
+        grid.reveal_circle_with_height(&map, tower, 22.0, 2.4);
+
+        // Valley beyond the 2.0 hill (x = 24, world x = +4.5, dist = 15.0) IS visible from high ground
+        assert_eq!(
+            grid.state_at(&map, Position { x: 4.5, z: 0.5 }),
+            FogState::Visible,
+            "elevated tower should see over a lower 2-unit hill into the valley beyond"
+        );
+    }
+
+    #[test]
+    fn flat_map_rock_ridge_blocks_vision() {
+        let map = test_map(); // flat map with rock ridge around x = 14..16 (world x = -2..0) except z in 14..18
+        let mut grid = FogGrid::new(map.width(), map.depth());
+
+        // Observer west of the solid northern rock ridge (z = 6 -> world z = -9.5)
+        let obs = Position { x: -5.5, z: -9.5 };
+        grid.reveal_circle(&map, obs, 15.0);
+
+        // Same side of the ridge is visible
+        assert_eq!(grid.state_at(&map, Position { x: -3.5, z: -9.5 }), FogState::Visible);
+        // Far side of the rock ridge (distance 8.0 < 15.0) is blocked
+        assert_eq!(
+            grid.state_at(&map, Position { x: 2.5, z: -9.5 }),
+            FogState::Unexplored,
+            "flat-map rock ridge should block line of sight"
+        );
     }
 }

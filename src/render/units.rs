@@ -2,7 +2,7 @@ use sola_raylib::prelude::*;
 
 use crate::selection::Selection;
 use crate::sim::components::{AnchorPhase, Position};
-use crate::sim::defs::UnitKind;
+use crate::sim::defs::{EntityKind, UnitKind};
 use crate::sim::ecs::Entity;
 use crate::sim::World;
 
@@ -332,16 +332,18 @@ pub fn draw_units(
     world: &World,
     alpha: f32,
     selection: &Selection,
-    hovered: Option<(UnitKind, u8)>,
+    hovered: Option<(EntityKind, u8)>,
 ) {
     for (e, _) in world.positions.iter() {
+        let Some(&kind) = world.kinds.get(e) else {
+            continue;
+        };
         if !world.is_unit_visible_to_local(e) {
             continue;
         }
         let at = render_position(world, e, alpha);
         let yaw = render_facing(world, e, alpha);
         let is_selected = selection.contains(e);
-        let kind = world.kinds.get(e).copied().unwrap_or(UnitKind::MediumTank);
         let owner = world.owners.get(e).map(|o| o.0);
         let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
         let ground = Vector3::new(at.x, world.map.height_at(at.x, at.z), at.z);
@@ -362,7 +364,7 @@ pub fn draw_units(
                 AnchorPhase::Mobile | AnchorPhase::Anchored => {}
             }
         }
-        if is_selected && hovered == owner.map(|o| (kind, o)) {
+        if is_selected && hovered == owner.map(|o| (EntityKind::Unit(kind), o)) {
             draw_unit_outline(d3, kind, ground, yaw, Color::YELLOW);
         }
     }
