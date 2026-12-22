@@ -59,7 +59,8 @@ pub fn los_visible_distance(
         return 0.0;
     }
     let is_flat_map = (map.max_height() - map.min_height()).abs() < 1e-4;
-    let eye_y = map.height_at(center.x, center.z) + eye_height;
+    let obs_h = map.height_at(center.x, center.z);
+    let eye_y = obs_h + eye_height;
     let step = (TILE_SIZE / FOG_SUBDIV as f32) * 0.65;
     let min_x = map.min_x();
     let max_x = map.max_x();
@@ -75,7 +76,9 @@ pub fn los_visible_distance(
         if rx < min_x || rx > max_x || rz < min_z || rz > max_z {
             break;
         }
-        let h = los_terrain_height(map, rx, rz, is_flat_map);
+        // Treat lower terrain as lying on the observer's elevation plane so a unit on top of
+        // a mountain/plateau isn't blinded by its own cliff rim while taller terrain still blocks.
+        let h = los_terrain_height(map, rx, rz, is_flat_map).max(obs_h);
         let target_slope = (h + TARGET_VIEW_HEIGHT - eye_y) / d;
         if target_slope >= max_slope {
             farthest = d;
@@ -197,7 +200,8 @@ impl FogGrid {
             self.slope_buf.resize(needed, f32::NEG_INFINITY);
         }
 
-        let eye_y = map.height_at(center.x, center.z) + eye_height;
+        let obs_h = map.height_at(center.x, center.z);
+        let eye_y = obs_h + eye_height;
         self.cells[cgz as usize * w_usize + cgx as usize] = FogState::Visible;
 
         for (sx, sz) in [(1_i32, 1_i32), (-1, 1), (1, -1), (-1, -1)] {
@@ -247,7 +251,10 @@ impl FogGrid {
                     };
 
                     let cell_idx = fog_row + gx as usize;
-                    let h = fog_heights[cell_idx];
+                    // Treat lower terrain as lying on the observer's elevation plane so a unit on
+                    // top of a mountain/plateau isn't blinded by its own cliff rim while taller
+                    // terrain still blocks line of sight behind it.
+                    let h = fog_heights[cell_idx].max(obs_h);
                     let inv_dist = 1.0 / dist2.sqrt().max(1e-4);
                     let target_slope = (h + TARGET_VIEW_HEIGHT - eye_y) * inv_dist;
                     if target_slope >= parent_slope && dist2 <= r2 {
@@ -507,6 +514,99 @@ mod tests {
             grid.state_at(&map, Position { x: 2.5, z: -9.5 }),
             FogState::Unexplored,
             "flat-map rock ridge should block line of sight"
+        );
+    }
+
+    #[test]
+    fn unit_on_mountain_top_sees_over_rim_into_valley_below_but_taller_peak_still_blocks() {
+        // 40x20 map:
+        // - flat mountain plateau on x = 6..=14 (height 6.0)
+        // - valley on x = 15..=24 (height 0.0)
+        // - taller mountain on x = 25..=28 (height 10.0)
+        // - far valley on x = 29..39 (height 0.0)
+        let (w, d) = (40u32, 20u32);
+        let tiles = vec![TerrainKind::Grass; (w * d) as usize];
+        let mut heights = vec![0.0_f32; (w * d) as usize];
+        for z in 0..d {
+            for x in 6..=14 {
+                heights[(z * w + x) as usize] = 6.0;
+            }
+            for x in 25..=28 {
+                heights[(z * w + x) as usize] = 10.0;
+            }
+        }
+        let map = Map::from_tiles_and_heights(w, d, tiles, heights);
+        let mut grid = FogGrid::new(w, d);
+
+        // Ground unit on top of the plateau, 4 tiles back from the east cliff edge (x = 10 -> world x = -9.5)
+        let unit_on_top = Position { x: -9.5, z: 0.5 };
+        grid.reveal_circle(&map, unit_on_top, 24.0);
+
+        // Valley right below the cliff (x = 16 -> world x = -3.5) and mid-valley (x = 20 -> world x = +0.5)
+        // MUST be visible from on top of the mountain
+        assert_eq!(
+            grid.state_at(&map, Position { x: -3.5, z: 0.5 }),
+            FogState::Visible,
+            "unit on mountain top should see valley right below the cliff"
+        );
+        assert_eq!(
+            grid.state_at(&map, Position { x: 0.5, z: 0.5 }),
+            FogState::Visible,
+            "unit on mountain top should see valley in front of the mountain"
+        );
+        // Far valley behind the taller 10-unit mountain (x = 31 -> world x = +11.5, dist 21 < 24) stays blocked
+        assert_eq!(
+            grid.state_at(&map, Position { x: 11.5, z: 0.5 }),
+            FogState::Unexplored,
+            "taller mountain should still block vision behind it"
+        );
+
+        // los_visible_distance agrees: sees past the plateau rim across the valley, stops at taller mountain
+        let d_east = los_visible_distance(&map, unit_on_top, 24.0, UNIT_EYE_HEIGHT, 1.0, 0.0);
+        assert!(
+            d_east > 14.0 && d_east < 18.0,
+            "east LOS from plateau should span the valley and stop at taller mountain, got {d_east}"
+        );
+    }
+
+    #[test]
+    fn unit_on_real_map_nw_plateau_sees_valley_beyond_cliff_while_valley_stays_blocked() {
+        use crate::sim::map::TileCoord;
+
+        let map = Map::from_rtsm(include_bytes!("../../assets/map.rtsmap"))
+            .expect("bundled map should load");
+
+        // Scout standing on top of the NW plateau at passable Grass tile (11, 10) (height ~6.0)
+        let top = map.tile_center(TileCoord { x: 11, z: 10 });
+        assert!(map.height_at(top.x, top.z) > 5.0);
+
+        let mut from_top = FogGrid::new(map.width(), map.depth());
+        from_top.reveal_circle(&map, top, 15.0);
+
+        // Valleys below the plateau cliff to the east (19, 10), north (11, 2), and west (1, 10)
+        // are all within 15 units and MUST be visible from on top of the plateau!
+        for (label, tile) in [
+            ("east valley", TileCoord { x: 19, z: 10 }),
+            ("north valley", TileCoord { x: 11, z: 2 }),
+            ("west valley", TileCoord { x: 1, z: 10 }),
+        ] {
+            let p = map.tile_center(tile);
+            assert_eq!(
+                from_top.state_at(&map, p),
+                FogState::Visible,
+                "unit on NW plateau should see {label} at {tile:?}"
+            );
+        }
+
+        // Conversely, a unit down in the east valley at (19, 10) looking west across the plateau
+        // STILL cannot see the west valley behind the mountain at (2, 10) (distance 17 < 22).
+        let valley = map.tile_center(TileCoord { x: 19, z: 10 });
+        let mut from_valley = FogGrid::new(map.width(), map.depth());
+        from_valley.reveal_circle_with_height(&map, valley, 22.0, 2.4);
+        assert_eq!(
+            from_valley.state_at(&map, map.tile_center(TileCoord { x: 2, z: 10 })),
+            FogState::Unexplored,
+            "valley observer must still be blocked from seeing behind the NW plateau"
         );
     }
 }

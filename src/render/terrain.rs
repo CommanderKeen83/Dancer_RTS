@@ -9,13 +9,55 @@ use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
 const CHUNK_TILES: i32 = 16; // 16*16*4 = 1024 vertices per chunk, far below the u16 limit
 const _: () = assert!((CHUNK_TILES * CHUNK_TILES * 4) as usize <= u16::MAX as usize);
 
+const ATLAS_PATH: &str = "assets/terrain_atlas.png";
+const ATLAS_SIZE: f32 = 64.0;
+const ATLAS_TILE: f32 = 16.0;
+const ATLAS_VARIANTS: u32 = 4;
+
+/// Near-white base vertex tint so sun shading and elevation boost modulate the atlas texture
+/// without clipping high plateaus or sunlit slopes at 255.
+const TERRAIN_BASE_TINT: Color = Color::new(230, 230, 230, 255);
+
 /// Plain CPU-side mesh data. No raylib calls, so it can be tested headless.
 pub struct ChunkGeometry {
     pub vertices: Vec<Vector3>,
     pub normals: Vec<Vector3>,
     pub texcoords: Vec<Vector2>,
+    pub texcoords2: Vec<Vector2>,
     pub colors: Vec<Color>,
     pub indices: Vec<u16>,
+}
+
+/// Deterministic coordinate hash used to pick a tile variant without `rand`.
+fn variant_hash(x: i32, z: i32) -> u32 {
+    let mut h = (x as u32)
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add((z as u32).wrapping_mul(0x85EB_CA77));
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7FEB_352D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x846C_A68B);
+    h ^= h >> 16;
+    h
+}
+
+/// Returns `(u0, v0, u1, v1)` for `tile`'s sticker in the 64x64 terrain atlas,
+/// inset by half a texel on all sides to prevent neighbor bleeding.
+fn atlas_rect(kind: TerrainKind, tile: TileCoord) -> (f32, f32, f32, f32) {
+    let row = match kind {
+        TerrainKind::Grass => 0,
+        TerrainKind::Sand => 1,
+        TerrainKind::Water => 2,
+        TerrainKind::Rock => 3,
+    };
+    let col = variant_hash(tile.x, tile.z) % ATLAS_VARIANTS;
+    let step = ATLAS_TILE / ATLAS_SIZE;
+    let half_px = 0.5 / ATLAS_SIZE;
+    let u0 = col as f32 * step + half_px;
+    let v0 = row as f32 * step + half_px;
+    let u1 = (col + 1) as f32 * step - half_px;
+    let v1 = (row + 1) as f32 * step - half_px;
+    (u0, v0, u1, v1)
 }
 
 /// Directional sun vector (upper-northwest) normalized once for terrain shading.
@@ -37,6 +79,7 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
         vertices: vec![],
         normals: vec![],
         texcoords: vec![],
+        texcoords2: vec![],
         colors: vec![],
         indices: vec![],
     };
@@ -78,12 +121,14 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
             } else {
                 1.0
             };
-            let color = shade_color(tile_color(kind, t), diffuse * elev_boost);
+            let color = shade_color(TERRAIN_BASE_TINT, diffuse * elev_boost);
 
             let u0 = tx as f32 * inv_w;
             let u1 = (tx + 1) as f32 * inv_w;
             let v0 = tz as f32 * inv_d;
             let v1 = (tz + 1) as f32 * inv_d;
+
+            let (au0, av0, au1, av1) = atlas_rect(kind, t);
 
             let base = g.vertices.len() as u16;
             g.vertices.extend([
@@ -99,6 +144,12 @@ pub fn build_chunk(map: &Map, chunk_x: i32, chunk_z: i32) -> ChunkGeometry {
                 Vector2::new(u1, v1),
                 Vector2::new(u1, v0),
             ]);
+            g.texcoords2.extend([
+                Vector2::new(au0, av0),
+                Vector2::new(au0, av1),
+                Vector2::new(au1, av1),
+                Vector2::new(au1, av0),
+            ]);
             g.colors.extend([color; 4]);
             g.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -110,6 +161,8 @@ pub struct TerrainRenderer {
     chunks: Vec<Model>,
     default_shader: Option<ffi::Shader>,
     default_texture: Option<ffi::Texture2D>,
+    // Declared after `chunks` so the GPU texture outlives the chunk models that reference it.
+    _atlas: Texture2D,
     fog: FogGpu,
 }
 
@@ -121,6 +174,12 @@ impl TerrainRenderer {
         initial_fog: &FogGrid,
     ) -> Self {
         let fog = FogGpu::new(rl, thread, initial_fog);
+        let atlas = rl
+            .load_texture(thread, ATLAS_PATH)
+            .expect("failed to load terrain atlas: assets/terrain_atlas.png");
+        atlas.set_texture_filter(thread, TextureFilter::TEXTURE_FILTER_POINT);
+        atlas.set_texture_wrap(thread, TextureWrap::TEXTURE_WRAP_CLAMP);
+
         let chunks_x = (map.width() as i32 + CHUNK_TILES - 1) / CHUNK_TILES;
         let chunks_z = (map.depth() as i32 + CHUNK_TILES - 1) / CHUNK_TILES;
 
@@ -146,6 +205,10 @@ impl TerrainRenderer {
                             MaterialMapIndex::MATERIAL_MAP_ALBEDO,
                             fog.texture(),
                         );
+                        mat.set_material_texture(
+                            MaterialMapIndex::MATERIAL_MAP_METALNESS,
+                            &atlas,
+                        );
                         if let Some(shader) = fog.shader() {
                             mat.as_mut().shader = *shader.as_ref();
                         }
@@ -154,7 +217,7 @@ impl TerrainRenderer {
                 }
             }
         }
-        Self { chunks, default_shader, default_texture, fog }
+        Self { chunks, default_shader, default_texture, _atlas: atlas, fog }
     }
 
     pub fn update_fog(&mut self, fog_grid: &FogGrid, dt: f32) {
@@ -170,8 +233,8 @@ impl TerrainRenderer {
 
 impl Drop for TerrainRenderer {
     fn drop(&mut self) {
-        // Restore default shader and texture before chunk `Model`s drop so Raylib's
-        // `UnloadModel` never double-unloads the shared FogGpu texture or shader.
+        // Restore default shader and textures before chunk `Model`s drop so Raylib's
+        // `UnloadModel` never double-unloads the shared FogGpu or atlas textures/shader.
         for model in &mut self.chunks {
             if let Some(mat) = model.materials_mut().first_mut() {
                 if let Some(tex) = self.default_texture {
@@ -179,6 +242,11 @@ impl Drop for TerrainRenderer {
                         ffi::SetMaterialTexture(
                             mat.as_mut(),
                             MaterialMapIndex::MATERIAL_MAP_ALBEDO as i32,
+                            tex,
+                        );
+                        ffi::SetMaterialTexture(
+                            mat.as_mut(),
+                            MaterialMapIndex::MATERIAL_MAP_METALNESS as i32,
                             tex,
                         );
                     }
@@ -196,17 +264,20 @@ fn upload(rl: &mut RaylibHandle, thread: &RaylibThread, g: &ChunkGeometry) -> Mo
     let mut vertices = Vec::with_capacity(g.vertices.len() * 3);
     let mut normals = Vec::with_capacity(g.normals.len() * 3);
     let mut texcoords = Vec::with_capacity(g.texcoords.len() * 2);
+    let mut texcoords2 = Vec::with_capacity(g.texcoords2.len() * 2);
     let mut colors = Vec::with_capacity(g.colors.len() * 4);
-    for (((v, n), uv), c) in g
+    for ((((v, n), uv), uv2), c) in g
         .vertices
         .iter()
         .zip(g.normals.iter())
         .zip(g.texcoords.iter())
+        .zip(g.texcoords2.iter())
         .zip(g.colors.iter())
     {
         vertices.extend([v.x, v.y, v.z]);
         normals.extend([n.x, n.y, n.z]);
         texcoords.extend([uv.x, uv.y]);
+        texcoords2.extend([uv2.x, uv2.y]);
         colors.extend([c.r, c.g, c.b, c.a]);
     }
 
@@ -217,6 +288,7 @@ fn upload(rl: &mut RaylibHandle, thread: &RaylibThread, g: &ChunkGeometry) -> Mo
         raw.vertices = mem_alloc_copy(&vertices);
         raw.normals = mem_alloc_copy(&normals);
         raw.texcoords = mem_alloc_copy(&texcoords);
+        raw.texcoords2 = mem_alloc_copy(&texcoords2);
         raw.colors = mem_alloc_copy(&colors);
         raw.indices = mem_alloc_copy(&g.indices);
 
@@ -239,40 +311,6 @@ unsafe fn mem_alloc_copy<T: Copy>(src: &[T]) -> *mut T {
     ptr
 }
 
-fn tile_color(kind: TerrainKind, tile: TileCoord) -> Color {
-    let even = (tile.x + tile.z).rem_euclid(2) == 0;
-    match kind {
-        TerrainKind::Grass => {
-            if even {
-                Color::new(72, 128, 64, 255)
-            } else {
-                Color::new(66, 120, 58, 255)
-            }
-        }
-        TerrainKind::Sand => {
-            if even {
-                Color::new(194, 178, 128, 255)
-            } else {
-                Color::new(186, 170, 120, 255)
-            }
-        }
-        TerrainKind::Water => {
-            if even {
-                Color::new(42, 92, 148, 255)
-            } else {
-                Color::new(38, 86, 140, 255)
-            }
-        }
-        TerrainKind::Rock => {
-            if even {
-                Color::new(108, 108, 114, 255)
-            } else {
-                Color::new(98, 98, 104, 255)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,13 +323,78 @@ mod tests {
         assert_eq!(g.vertices.len(), 16 * 16 * 4);
         assert_eq!(g.normals.len(), g.vertices.len());
         assert_eq!(g.texcoords.len(), g.vertices.len());
+        assert_eq!(g.texcoords2.len(), g.vertices.len());
         assert_eq!(g.colors.len(), g.vertices.len());
         assert_eq!(g.indices.len(), 16 * 16 * 6);
-        // Chunk (0, 0) covers the northwest quarter of the 32x32 map: UVs in [0.0, 0.5]
+        // Chunk (0, 0) covers the northwest quarter of the 32x32 map: fog UVs in [0.0, 0.5]
         for uv in &g.texcoords {
             assert!(uv.x >= 0.0 && uv.x <= 0.5 + 1e-6);
             assert!(uv.y >= 0.0 && uv.y <= 0.5 + 1e-6);
         }
+        // Atlas UVs stay strictly inside the 64x64 atlas (inset by half a pixel)
+        for uv2 in &g.texcoords2 {
+            assert!(uv2.x > 0.0 && uv2.x < 1.0, "atlas u out of range: {}", uv2.x);
+            assert!(uv2.y > 0.0 && uv2.y < 1.0, "atlas v out of range: {}", uv2.y);
+        }
+    }
+
+    #[test]
+    fn atlas_rect_stays_inside_atlas_and_maps_each_kind_to_its_row() {
+        let kinds = [
+            (TerrainKind::Grass, 0),
+            (TerrainKind::Sand, 1),
+            (TerrainKind::Water, 2),
+            (TerrainKind::Rock, 3),
+        ];
+        let step = ATLAS_TILE / ATLAS_SIZE;
+        let half_px = 0.5 / ATLAS_SIZE;
+        let expected_span = step - 2.0 * half_px;
+
+        for (kind, expected_row) in kinds {
+            let mut seen_cols = [false; ATLAS_VARIANTS as usize];
+            for z in -8..16 {
+                for x in -8..16 {
+                    let (u0, v0, u1, v1) = atlas_rect(kind, TileCoord { x, z });
+                    assert!(u0 > 0.0 && u0 < u1 && u1 < 1.0);
+                    assert!(v0 > 0.0 && v0 < v1 && v1 < 1.0);
+                    assert!((u1 - u0 - expected_span).abs() < 1e-6);
+                    assert!((v1 - v0 - expected_span).abs() < 1e-6);
+
+                    let row_v0 = expected_row as f32 * step + half_px;
+                    let row_v1 = (expected_row + 1) as f32 * step - half_px;
+                    assert!((v0 - row_v0).abs() < 1e-6);
+                    assert!((v1 - row_v1).abs() < 1e-6);
+
+                    let col = ((u0 - half_px) / step).round() as usize;
+                    assert!(col < ATLAS_VARIANTS as usize);
+                    seen_cols[col] = true;
+                }
+            }
+            assert!(
+                seen_cols.iter().all(|&s| s),
+                "all {ATLAS_VARIANTS} variants should appear for {kind:?}, got {seen_cols:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn variant_hash_and_atlas_rect_are_deterministic() {
+        for z in -10..10 {
+            for x in -10..10 {
+                let h1 = variant_hash(x, z);
+                let h2 = variant_hash(x, z);
+                assert_eq!(h1, h2);
+                let tile = TileCoord { x, z };
+                assert_eq!(
+                    atlas_rect(TerrainKind::Grass, tile),
+                    atlas_rect(TerrainKind::Grass, tile)
+                );
+            }
+        }
+        let map = test_map();
+        let a = build_chunk(&map, 0, 0);
+        let b = build_chunk(&map, 0, 0);
+        assert_eq!(a.texcoords2, b.texcoords2);
     }
 
     #[test]

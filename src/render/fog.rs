@@ -9,16 +9,42 @@ const FOG_FADE_SPEED: f32 = 14.0;
 /// are unavailable and Raylib's default multiplicative shader is used instead.
 const FALLBACK_EXPLORED_SHADE: f32 = 0.38;
 
+/// Vertex shader applied to terrain chunk models.
+/// Passes through both `vertexTexCoord` (fog map UVs) and `vertexTexCoord2` (terrain atlas UVs).
+const FOG_VERTEX_SHADER: &str = r#"#version 330
+
+in vec3 vertexPosition;
+in vec2 vertexTexCoord;
+in vec2 vertexTexCoord2;
+in vec4 vertexColor;
+
+uniform mat4 mvp;
+
+out vec2 fragTexCoord;
+out vec2 fragTexCoord2;
+out vec4 fragColor;
+
+void main() {
+    fragTexCoord = vertexTexCoord;
+    fragTexCoord2 = vertexTexCoord2;
+    fragColor = vertexColor;
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
+}
+"#;
+
 /// Fragment shader applied to terrain chunk models.
-/// Samples the dynamic 2D fog texture where:
+/// Samples:
 /// - `texture0.r` (`explored` in `[0, 1]`): 0 = undiscovered black blanket, 1 = discovered
 /// - `texture0.g` (`visible` in `[0, 1]`): 0 = grey explored blanket, 1 = clear live vision
+/// - `texture1` at `fragTexCoord2`: pixel-art terrain atlas tile texture
 const FOG_FRAGMENT_SHADER: &str = r#"#version 330
 
 in vec2 fragTexCoord;
+in vec2 fragTexCoord2;
 in vec4 fragColor;
 
 uniform sampler2D texture0;
+uniform sampler2D texture1;
 uniform vec4 colDiffuse;
 
 out vec4 finalColor;
@@ -28,7 +54,8 @@ void main() {
     float explored = fog.r;
     float visible = fog.g;
 
-    vec3 base = fragColor.rgb * colDiffuse.rgb;
+    vec3 atlas = texture(texture1, fragTexCoord2).rgb;
+    vec3 base = atlas * fragColor.rgb * colDiffuse.rgb;
 
     // Phase 2 ("grey blanket"): desaturated, dimmed terrain so the map stays readable
     // while clearly distinct from actively visible areas.
@@ -156,7 +183,7 @@ impl FogGpu {
         texture.set_texture_wrap(thread, TextureWrap::TEXTURE_WRAP_CLAMP);
 
         let shader = rl
-            .load_shader_from_memory(thread, None, Some(FOG_FRAGMENT_SHADER))
+            .load_shader_from_memory(thread, Some(FOG_VERTEX_SHADER), Some(FOG_FRAGMENT_SHADER))
             .ok()
             .filter(|s| unsafe {
                 let raw = *s.as_ref();
