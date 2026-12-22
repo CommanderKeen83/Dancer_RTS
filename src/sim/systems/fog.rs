@@ -181,4 +181,73 @@ mod tests {
             "enemy behind mountain must stay hidden from Observation Tower"
         );
     }
+
+    #[test]
+    fn radar_detects_hidden_enemies_in_black_and_grey_fog_and_yields_to_direct_vision() {
+        use crate::sim::defs::BuildingKind;
+        use crate::sim::map::TileCoord;
+
+        let mut sim = empty_sim();
+        let radar_def = BuildingKind::Radar.def();
+        let obs_def = BuildingKind::ObservationTower.def();
+        assert!(
+            radar_def.vision_range < obs_def.vision_range && radar_def.vision_range <= 12.0,
+            "Radar should have a normal vision radius, not a large Observation Tower radius"
+        );
+
+        let enemy_pos = Position { x: 14.5, z: 8.5 };
+        let enemy = sim.world.spawn_unit(UnitKind::HeavyTank, enemy_pos, 1);
+
+        // 1. No Radar yet -> enemy in black fog is neither visible nor a radar blip
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Unexplored);
+        assert!(!sim.world.is_unit_visible_to_local(enemy));
+        assert!(!sim.world.is_radar_blip_for_local(enemy));
+
+        // 2. Radar under construction -> still no radar blips
+        let radar = sim
+            .world
+            .spawn_building(BuildingKind::Radar, TileCoord { x: 20, z: 35 }, LOCAL_PLAYER)
+            .expect("flat grass for radar");
+        update_fog(&mut sim.world);
+        assert!(!sim.world.is_radar_blip_for_local(enemy));
+
+        // 3. Radar completed -> enemy in black Unexplored fog appears as a radar blip!
+        //    Also confirm Radar's own view radius did NOT clear fog 20+ units away.
+        sim.world.construction.remove(radar);
+        update_fog(&mut sim.world);
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Unexplored);
+        assert!(!sim.world.is_unit_visible_to_local(enemy));
+        assert!(
+            sim.world.is_radar_blip_for_local(enemy),
+            "completed Radar should detect enemies through black fog as radar blips"
+        );
+        assert!(!sim.world.is_radar_blip_for_local(radar), "own structures are never radar blips");
+
+        // 4. Friendly Scout enters sight of the enemy -> enemy renders normally and radar blip disappears
+        let scout = sim
+            .world
+            .spawn_unit(UnitKind::Scout, Position { x: 8.5, z: 8.5 }, LOCAL_PLAYER);
+        update_fog(&mut sim.world);
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Visible);
+        assert!(sim.world.is_unit_visible_to_local(enemy));
+        assert!(
+            !sim.world.is_radar_blip_for_local(enemy),
+            "radar blip must disappear once enemy enters real unit/structure vision"
+        );
+
+        // 5. Scout leaves -> enemy is now in grey Explored fog and switches back to a radar blip
+        sim.world.despawn(scout);
+        update_fog(&mut sim.world);
+        assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Explored);
+        assert!(!sim.world.is_unit_visible_to_local(enemy));
+        assert!(
+            sim.world.is_radar_blip_for_local(enemy),
+            "enemy leaving view into grey fog must render as radar blip again"
+        );
+
+        // 6. Radar destroyed -> radar blips vanish
+        sim.world.despawn(radar);
+        update_fog(&mut sim.world);
+        assert!(!sim.world.is_radar_blip_for_local(enemy));
+    }
 }

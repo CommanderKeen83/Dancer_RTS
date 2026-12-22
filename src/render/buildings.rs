@@ -1,7 +1,7 @@
 use sola_raylib::prelude::*;
 
 use crate::config::TILE_SIZE;
-use crate::render::units::{owner_color_by_id, render_facing, Obb};
+use crate::render::units::{owner_color_by_id, render_facing, render_position, Obb};
 use crate::selection::Selection;
 use crate::sim::defs::{BuildingKind, BuildingUpgrade, EntityKind};
 use crate::sim::map::{Map, TileCoord};
@@ -516,8 +516,8 @@ pub fn draw_build_preview(
         draw_box_wires(d3, ground, part.center, part.size, part.pitch_deg, 0.02, wire_color);
     }
 
-    // 3. For long-range vision structures (Observation Tower, Radar), preview terrain-occluded sight boundary when valid
-    if preview.valid && matches!(preview.kind, BuildingKind::ObservationTower | BuildingKind::Radar) {
+    // 3. For Observation Tower, preview terrain-occluded sight boundary when valid
+    if preview.valid && preview.kind == BuildingKind::ObservationTower {
         draw_vision_preview_ring(
             d3,
             &world.map,
@@ -526,6 +526,29 @@ pub fn draw_build_preview(
             def.eye_height,
             Color::new(95, 235, 130, 190),
         );
+    }
+}
+
+/// Renders basic red radar blips through black or grey Fog of War for enemy units and buildings
+/// detected by a completed local-player Radar while outside direct line-of-sight.
+pub fn draw_radar_blips(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32) {
+    let fill = Color::new(225, 42, 42, 235);
+    let border = Color::new(255, 118, 118, 255);
+
+    for (e, _) in world.positions.iter() {
+        if !world.is_radar_blip_for_local(e) {
+            continue;
+        }
+        let at = render_position(world, e, alpha);
+        let y = world.map.height_at(at.x, at.z) + 0.16;
+        let (sx, sz) = if let Some(b) = world.buildings.get(e) {
+            (b.width as f32 * TILE_SIZE * 0.72, b.depth as f32 * TILE_SIZE * 0.72)
+        } else {
+            (0.72, 0.72)
+        };
+        let pos = Vector3::new(at.x, y, at.z);
+        d3.draw_cube(pos, sx, 0.14, sz, fill);
+        d3.draw_cube_wires(pos, sx + 0.04, 0.16, sz + 0.04, border);
     }
 }
 

@@ -209,6 +209,7 @@ pub struct BuildingDef {
     pub vision_range: f32,        // fog-of-war sight radius once completed
     pub construction_vision: f32, // smaller sight radius while under construction
     pub eye_height: f32,          // lookout height above terrain for 3D line-of-sight
+    pub radar_range: f32,         // enemy blip detection radius through fog (0 = none)
 }
 
 impl BuildingDef {
@@ -243,6 +244,7 @@ impl BuildingKind {
                 vision_range: 22.0,
                 construction_vision: 5.0,
                 eye_height: 2.4,
+                radar_range: 0.0,
             },
             BuildingKind::Barracks => &BuildingDef {
                 name: "Barracks",
@@ -252,6 +254,7 @@ impl BuildingKind {
                 vision_range: 10.0,
                 construction_vision: 5.0,
                 eye_height: 1.3,
+                radar_range: 0.0,
             },
             BuildingKind::Factory => &BuildingDef {
                 name: "Factory",
@@ -261,6 +264,7 @@ impl BuildingKind {
                 vision_range: 10.0,
                 construction_vision: 5.0,
                 eye_height: 1.6,
+                radar_range: 0.0,
             },
             BuildingKind::Turret => &BuildingDef {
                 name: "Turret",
@@ -270,6 +274,7 @@ impl BuildingKind {
                 vision_range: 12.0,
                 construction_vision: 4.0,
                 eye_height: 0.9,
+                radar_range: 0.0,
             },
             BuildingKind::Wall => &BuildingDef {
                 name: "Wall",
@@ -279,6 +284,7 @@ impl BuildingKind {
                 vision_range: 4.0,
                 construction_vision: 3.0,
                 eye_height: 1.0,
+                radar_range: 0.0,
             },
             BuildingKind::Depot => &BuildingDef {
                 name: "Depot",
@@ -288,15 +294,17 @@ impl BuildingKind {
                 vision_range: 9.0,
                 construction_vision: 5.0,
                 eye_height: 1.1,
+                radar_range: 0.0,
             },
             BuildingKind::Radar => &BuildingDef {
                 name: "Radar",
                 max_hp: 300,
                 footprint: (2, 2),
                 build_time: 70.0,
-                vision_range: 26.0,
+                vision_range: 10.0,
                 construction_vision: 5.0,
                 eye_height: 2.0,
+                radar_range: f32::INFINITY,
             },
         }
     }

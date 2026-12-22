@@ -426,6 +426,9 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
             } else {
                 rows.push(("Status", "Active".to_string()));
             }
+            if def.radar_range > 0.0 {
+                rows.push(("Radar", "Active".to_string()));
+            }
             rows.push(("Vision", format!("{:.0}", def.vision_range)));
         }
     }

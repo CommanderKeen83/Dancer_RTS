@@ -410,6 +410,56 @@ impl World {
     pub fn is_unit_visible_to_local(&self, e: Entity) -> bool {
         self.is_unit_visible_to(LOCAL_PLAYER, e)
     }
+
+    /// True if `viewer` owns at least one completed, alive building with radar coverage at `pos`.
+    pub fn has_radar_coverage_at(&self, viewer: u8, pos: Position) -> bool {
+        for (e, b) in self.buildings.iter() {
+            if !self.entities.is_alive(e)
+                || self.construction.get(e).is_some()
+                || self.owners.get(e).map(|o| o.0) != Some(viewer)
+                || self.healths.get(e).is_some_and(|h| h.current <= 0)
+            {
+                continue;
+            }
+            let range = b.kind.def().radar_range;
+            if range <= 0.0 {
+                continue;
+            }
+            if range.is_infinite() {
+                return true;
+            }
+            if let Some(&rpos) = self.positions.get(e) {
+                let dx = pos.x - rpos.x;
+                let dz = pos.z - rpos.z;
+                if dx * dx + dz * dz <= range * range {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// True if `e` is an alive enemy currently hidden from `viewer`'s direct sight
+    /// (in black or grey fog of war) but detected by `viewer`'s active Radar.
+    pub fn is_radar_blip_for(&self, viewer: u8, e: Entity) -> bool {
+        if !self.entities.is_alive(e) || self.healths.get(e).is_some_and(|h| h.current <= 0) {
+            return false;
+        }
+        if self.owners.get(e).map(|o| o.0) == Some(viewer) {
+            return false;
+        }
+        if self.is_unit_visible_to(viewer, e) {
+            return false;
+        }
+        self.positions
+            .get(e)
+            .is_some_and(|&pos| self.has_radar_coverage_at(viewer, pos))
+    }
+
+    /// Convenience helper for local-player radar blip rendering.
+    pub fn is_radar_blip_for_local(&self, e: Entity) -> bool {
+        self.is_radar_blip_for(LOCAL_PLAYER, e)
+    }
 }
 
 pub struct Sim {
