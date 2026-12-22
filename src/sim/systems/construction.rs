@@ -487,4 +487,96 @@ mod tests {
             "upgraded Observation Tower Machine Gun should auto-engage and destroy enemy scout in range"
         );
     }
+
+    #[test]
+    fn barracks_and_factory_collection_point_directs_produced_units() {
+        let mut sim = flat_sim(40, 40);
+
+        let barracks = sim
+            .world
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 8, z: 8 }, LOCAL_PLAYER)
+            .expect("barracks spawns");
+        let factory = sim
+            .world
+            .spawn_building(BuildingKind::Factory, TileCoord { x: 14, z: 8 }, LOCAL_PLAYER)
+            .expect("factory spawns");
+        let tower = sim
+            .world
+            .spawn_building(BuildingKind::ObservationTower, TileCoord { x: 20, z: 8 }, LOCAL_PLAYER)
+            .expect("tower spawns");
+
+        // Collection points can be set even while Barracks/Factory are still constructing,
+        // while non-production structures (Observation Tower) ignore SetRallyPoint.
+        let rally_a = Position { x: -4.5, z: 4.5 };
+        sim.push_command(Command::SetRallyPoint {
+            buildings: vec![barracks, factory, tower],
+            target: rally_a,
+        });
+        sim.tick();
+
+        assert!(sim.world.rally_points.get(barracks).is_some());
+        assert!(sim.world.rally_points.get(factory).is_some());
+        assert!(sim.world.rally_points.get(tower).is_none());
+
+        // Complete construction
+        sim.world.construction.remove(barracks);
+        sim.world.construction.remove(factory);
+
+        // Produced units spawn outside the buildings and automatically traverse to rally_a
+        let soldier = sim
+            .world
+            .spawn_produced_unit(barracks, UnitKind::Soldier)
+            .expect("barracks spawns soldier");
+        let tank = sim
+            .world
+            .spawn_produced_unit(factory, UnitKind::MediumTank)
+            .expect("factory spawns medium tank");
+
+        assert!(sim.world.move_targets.get(soldier).is_some());
+        assert!(sim.world.move_targets.get(tank).is_some());
+
+        for _ in 0..400 {
+            sim.tick();
+        }
+
+        let sp = *sim.world.positions.get(soldier).unwrap();
+        let tp = *sim.world.positions.get(tank).unwrap();
+        let s_dist = ((sp.x - rally_a.x).powi(2) + (sp.z - rally_a.z).powi(2)).sqrt();
+        let t_dist = ((tp.x - rally_a.x).powi(2) + (tp.z - rally_a.z).powi(2)).sqrt();
+        assert!(s_dist < 1.8, "soldier should reach collection point, got dist {s_dist}");
+        assert!(t_dist < 1.8, "tank should reach collection point, got dist {t_dist}");
+
+        // Moving the collection point sends newly produced units to the updated location
+        let rally_b = Position { x: 6.5, z: -2.5 };
+        sim.push_command(Command::SetRallyPoint {
+            buildings: vec![barracks],
+            target: rally_b,
+        });
+        sim.tick();
+
+        let scout = sim
+            .world
+            .spawn_produced_unit(barracks, UnitKind::Scout)
+            .expect("barracks spawns scout");
+        for _ in 0..400 {
+            sim.tick();
+        }
+        let sc_pos = *sim.world.positions.get(scout).unwrap();
+        let sc_dist = ((sc_pos.x - rally_b.x).powi(2) + (sc_pos.z - rally_b.z).powi(2)).sqrt();
+        assert!(sc_dist < 1.5, "scout should traverse to updated collection point, got dist {sc_dist}");
+
+        // Without a collection point, produced units spawn outside the exit and stay put
+        sim.world.rally_points.remove(factory);
+        let idle_tank = sim
+            .world
+            .spawn_produced_unit(factory, UnitKind::LightTank)
+            .expect("factory spawns light tank");
+        assert!(sim.world.move_targets.get(idle_tank).is_none());
+        let spawn_pos = *sim.world.positions.get(idle_tank).unwrap();
+        assert!(sim.world.map.is_passable(spawn_pos));
+
+        // Despawning a building cleans up its rally point
+        sim.world.despawn(barracks);
+        assert!(sim.world.rally_points.get(barracks).is_none());
+    }
 }

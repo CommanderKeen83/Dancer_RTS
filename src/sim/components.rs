@@ -274,6 +274,10 @@ impl ActiveUpgrade {
     }
 }
 
+/// Collection / rally point where newly produced units from a Barracks or Factory traverse.
+#[derive(Clone, Copy, Debug)]
+pub struct RallyPoint(pub Position);
+
 #[cfg(test)]
 mod tests {
     use super::*;

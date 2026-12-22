@@ -48,6 +48,7 @@ pub struct World {
     pub buildings: SparseSet<Building>,
     pub construction: SparseSet<Construction>,
     pub upgrades: SparseSet<ActiveUpgrade>,
+    pub rally_points: SparseSet<RallyPoint>,
     pub healths: SparseSet<Health>,
     pub radii: SparseSet<Radius>,
     pub formation_members: SparseSet<FormationId>,
@@ -83,6 +84,7 @@ impl World {
             buildings: SparseSet::new(),
             construction: SparseSet::new(),
             upgrades: SparseSet::new(),
+            rally_points: SparseSet::new(),
             healths: SparseSet::new(),
             radii: SparseSet::new(),
             formation_members: SparseSet::new(),
@@ -186,6 +188,120 @@ impl World {
         true
     }
 
+    /// Sets the collection (rally) point for a Barracks or Factory, snapping to the nearest
+    /// passable ground position so produced units can always path to it.
+    pub fn set_rally_point(&mut self, e: Entity, target: Position) -> bool {
+        if !self.entities.is_alive(e) || self.healths.get(e).is_some_and(|h| h.current <= 0) {
+            return false;
+        }
+        let Some(b) = self.buildings.get(e) else {
+            return false;
+        };
+        if !b.kind.supports_rally_point() {
+            return false;
+        }
+        let clamped = self.map.clamp(target, MAX_UNIT_RADIUS);
+        let Some(dest) = self.map.nearest_passable(clamped) else {
+            return false;
+        };
+        self.rally_points.insert(e, RallyPoint(dest));
+        true
+    }
+
+    /// Best passable spawn tile around a production building's footprint.
+    /// Prefers the perimeter tile closest to the building's collection point (if set),
+    /// or the south (+Z) doorway/exit bay center by default.
+    pub fn building_exit_position(&self, e: Entity) -> Option<Position> {
+        let b = *self.buildings.get(e)?;
+        let (min_x, max_x, _min_z, max_z) =
+            self.map.footprint_world_bounds(b.origin, b.width, b.depth);
+        let doorway = Position {
+            x: (min_x + max_x) * 0.5,
+            z: max_z + 0.5 * TILE_SIZE,
+        };
+        let rally = self.rally_points.get(e).map(|r| r.0);
+
+        let mut best: Option<(Position, f32)> = None;
+        for tz in (b.origin.z - 1)..=(b.origin.z + b.depth as i32) {
+            for tx in (b.origin.x - 1)..=(b.origin.x + b.width as i32) {
+                let inside = tx >= b.origin.x
+                    && tx < b.origin.x + b.width as i32
+                    && tz >= b.origin.z
+                    && tz < b.origin.z + b.depth as i32;
+                if inside {
+                    continue;
+                }
+                let t = TileCoord { x: tx, z: tz };
+                if !self.map.is_tile_passable(t) {
+                    continue;
+                }
+                let p = self.map.tile_center(t);
+                let door_dx = p.x - doorway.x;
+                let door_dz = p.z - doorway.z;
+                let door_d2 = door_dx * door_dx + door_dz * door_dz;
+                let score = match rally {
+                    Some(rp) => {
+                        let rdx = p.x - rp.x;
+                        let rdz = p.z - rp.z;
+                        // Primary: closest perimeter tile to the rally point; gentle tie-break toward south exit bay
+                        rdx * rdx + rdz * rdz + 0.05 * door_d2
+                    }
+                    None => door_d2,
+                };
+                if best.is_none_or(|(_, bscore)| score < bscore) {
+                    best = Some((p, score));
+                }
+            }
+        }
+
+        best.map(|(p, _)| p)
+            .or_else(|| self.map.nearest_passable(self.map.clamp(doorway, MAX_UNIT_RADIUS)))
+    }
+
+    /// Spawns a newly produced unit outside `producer` (a completed Barracks or Factory) and,
+    /// if a collection point is set, immediately dispatches the unit to traverse there.
+    #[allow(dead_code)]
+    pub fn spawn_produced_unit(&mut self, producer: Entity, kind: UnitKind) -> Option<Entity> {
+        if !self.entities.is_alive(producer)
+            || self.construction.get(producer).is_some()
+            || self.healths.get(producer).is_some_and(|h| h.current <= 0)
+        {
+            return None;
+        }
+        let b = *self.buildings.get(producer)?;
+        if !b.kind.supports_rally_point() {
+            return None;
+        }
+        let owner = self.owners.get(producer)?.0;
+        let spawn_pos = self.building_exit_position(producer)?;
+        let rally = self.rally_points.get(producer).map(|r| r.0);
+
+        let unit = self.spawn_unit(kind, spawn_pos, owner);
+
+        if let Some(rp) = rally {
+            let clamped = self.map.clamp(rp, MAX_UNIT_RADIUS);
+            if let Some(dest) = self.map.nearest_passable(clamped) {
+                let dx = dest.x - spawn_pos.x;
+                let dz = dest.z - spawn_pos.z;
+                if dx * dx + dz * dz > 0.15 * 0.15 {
+                    self.move_targets.insert(unit, MoveTarget(dest));
+                    if self.facings.get(unit).is_some() {
+                        let f = Facing::from_dir(dx, dz);
+                        self.facings.insert(unit, f);
+                        self.prev_facings.insert(unit, PrevFacing(f));
+                    }
+                }
+            }
+        } else if self.facings.get(unit).is_some() {
+            // Face outward from the south (+Z) exit bay by default
+            let f = Facing(0.0);
+            self.facings.insert(unit, f);
+            self.prev_facings.insert(unit, PrevFacing(f));
+        }
+
+        Some(unit)
+    }
+
     fn invalidate_paths_crossing(&mut self, origin: TileCoord, width: u32, depth: u32) {
         let in_rect = |p: Position, map: &Map| -> bool {
             let Some(t) = map.world_to_tile(p) else {
@@ -238,6 +354,7 @@ impl World {
             }
             self.construction.remove(e);
             self.upgrades.remove(e);
+            self.rally_points.remove(e);
             self.positions.remove(e);
             self.prev_positions.remove(e);
             self.facings.remove(e);

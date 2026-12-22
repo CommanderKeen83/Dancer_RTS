@@ -68,6 +68,7 @@ pub enum UiAction {
     ToggleFormation(FormationKind),
     Build(BuildingKind),
     Upgrade(BuildingUpgrade),
+    RallyPoint,
 }
 
 /// Active map-targeting mode armed from the command card or build menu (local client state).
@@ -76,6 +77,7 @@ pub enum PendingOrder {
     Move,
     Attack,
     Build(BuildingKind),
+    RallyPoint,
 }
 
 #[derive(Clone, Copy)]
@@ -212,10 +214,18 @@ const UPGRADE_MG_SLOT: ActionSlot = ActionSlot {
     accent: Color::new(235, 175, 65, 255),
 };
 
+const RALLY_SLOT: ActionSlot = ActionSlot {
+    action: UiAction::RallyPoint,
+    label: "RLY",
+    hotkey: "Y",
+    accent: Color::new(72, 225, 168, 255),
+};
+
 fn action_slots(
     show_formations: bool,
     show_anchor: bool,
     show_upgrade_mg: bool,
+    show_rally: bool,
     can_move: bool,
     can_attack: bool,
 ) -> [Option<ActionSlot>; 6] {
@@ -226,6 +236,9 @@ fn action_slots(
     }
     if !can_attack {
         slots[1] = None;
+    }
+    if show_rally {
+        slots[0] = Some(RALLY_SLOT);
     }
     if show_anchor {
         slots[3] = Some(ANCHOR_SLOTS[0]);
@@ -430,6 +443,13 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
                 rows.push(("Radar", "Active".to_string()));
             }
             rows.push(("Vision", format!("{:.0}", def.vision_range)));
+        }
+        if b.kind.supports_rally_point() {
+            let val = match world.rally_points.get(e) {
+                Some(rp) => format!("{:.0}, {:.0}", rp.0.x, rp.0.z),
+                None => "None".to_string(),
+            };
+            rows.push(("Rally", val));
         }
     }
     rows
@@ -655,6 +675,8 @@ pub struct Ui {
     show_anchor: bool,          // true when all selected units have Anchor capability (Artillery)
     anchor_active: Option<AnchorActive>,
     upgrade_mg: Option<UpgradeButtonState>, // Machine Gun upgrade state for selected Observation Tower(s)
+    show_rally: bool,           // true when all selected entities are Barracks / Factory
+    rally_active: bool,         // true when any selected Barracks / Factory has a collection point set
     can_move: bool,             // false when all selected entities are buildings or anchored
     can_attack: bool,           // false when all selected entities are unarmed buildings or unanchored Artillery
     attack_active: bool,        // true when any selected unit has an active AttackTarget
@@ -682,6 +704,8 @@ impl Ui {
             show_anchor: false,
             anchor_active: None,
             upgrade_mg: None,
+            show_rally: false,
+            rally_active: false,
             can_move: true,
             can_attack: true,
             attack_active: false,
@@ -904,11 +928,22 @@ impl Ui {
             } else {
                 None
             };
+            let all_rally_capable = selected.iter().all(|&e| {
+                world
+                    .buildings
+                    .get(e)
+                    .is_some_and(|b| b.kind.supports_rally_point())
+            });
+            self.show_rally = all_rally_capable;
+            self.rally_active = all_rally_capable
+                && selected.iter().any(|&e| world.rally_points.get(e).is_some());
+
             if self.stats.hint.is_none() {
                 self.stats.hint = match self.upgrade_mg {
                     Some(UpgradeButtonState::Locked) => Some("Finish tower to upgrade"),
                     Some(UpgradeButtonState::Available) => Some("U: Upgrade Machine Gun"),
                     Some(UpgradeButtonState::Installing) => Some("Installing Machine Gun..."),
+                    _ if self.show_rally => Some("Y: Set collection point"),
                     _ => None,
                 };
             }
@@ -1059,6 +1094,8 @@ impl Ui {
         if self.has_selection {
             if self.can_move && input.action_move_down {
                 self.pressed_action = Some(0);
+            } else if self.show_rally && input.action_rally_down {
+                self.pressed_action = Some(0);
             } else if self.can_attack && input.action_attack_down {
                 self.pressed_action = Some(1);
             } else if self.can_move && input.action_patrol_down {
@@ -1073,6 +1110,8 @@ impl Ui {
 
             if self.can_move && input.action_move_pressed {
                 action = Some(UiAction::Move);
+            } else if self.show_rally && input.action_rally_pressed {
+                action = Some(UiAction::RallyPoint);
             } else if self.can_attack && input.action_attack_pressed {
                 action = Some(if self.attack_active {
                     UiAction::CancelAttack
@@ -1115,6 +1154,7 @@ impl Ui {
                 self.show_formations,
                 self.show_anchor,
                 self.upgrade_mg.is_some(),
+                self.show_rally,
                 self.can_move,
                 self.can_attack,
             );
@@ -1189,6 +1229,8 @@ impl Ui {
             self.show_anchor,
             self.anchor_active,
             self.upgrade_mg,
+            self.show_rally,
+            self.rally_active,
             self.can_move,
             self.can_attack,
             self.attack_active,
@@ -1443,6 +1485,8 @@ fn draw_actions(
     show_anchor: bool,
     anchor_active: Option<AnchorActive>,
     upgrade_mg: Option<UpgradeButtonState>,
+    show_rally: bool,
+    rally_active: bool,
     can_move: bool,
     can_attack: bool,
     attack_active: bool,
@@ -1452,6 +1496,7 @@ fn draw_actions(
         show_formations,
         show_anchor,
         upgrade_mg.is_some(),
+        show_rally,
         can_move,
         can_attack,
     );
@@ -1478,6 +1523,7 @@ fn draw_actions(
             UiAction::Upgrade(BuildingUpgrade::MachineGun) => {
                 matches!(upgrade_mg, Some(UpgradeButtonState::Installing | UpgradeButtonState::Installed))
             }
+            UiAction::RallyPoint => rally_active,
             _ => false,
         };
         let accent = if is_locked {
@@ -1590,6 +1636,15 @@ fn draw_action_icon(
             d.draw_rectangle(cx + r + t, cy - t, t, t, color);
             d.draw_line(cx + r, cy - 2 * t, cx + r + t, cy - 3 * t, color);
             d.draw_line(cx + r, cy + t, cx + r + t, cy + 2 * t, color);
+        }
+        UiAction::RallyPoint => {
+            // Planted rally flag: ground base, vertical flagpole, and pennant waving right
+            let pole_x = cx - r / 2;
+            d.draw_rectangle(pole_x, cy - r, t, r * 2, color);
+            d.draw_rectangle(pole_x - t, cy + r - t, 3 * t, t, color);
+            d.draw_rectangle(pole_x + t, cy - r, r + t, r - t, color);
+            d.draw_line(pole_x + t + r + t, cy - r, pole_x + t + r - t, cy - r / 2, color);
+            d.draw_line(pole_x + t + r - t, cy - r / 2, pole_x + t + r + t, cy - t, color);
         }
         UiAction::SelectGroup { .. } => {}
     }
@@ -1802,6 +1857,9 @@ fn draw_order_cursor(
                 format!("BUILD: {name}")
             };
             (col, text)
+        }
+        (PendingOrder::RallyPoint, _) => {
+            (Color::new(72, 225, 168, 255), "COLLECTION POINT".to_string())
         }
     };
     let cx = mouse.x.round() as i32;
@@ -2997,5 +3055,90 @@ mod tests {
         w.construction.remove(barracks);
         ui.update(1.0 / 60.0, &[barracks], &w, false, None);
         assert_eq!(ui.upgrade_mg, None);
+    }
+
+    #[test]
+    fn barracks_and_factory_context_window_shows_collection_point_action() {
+        use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut w = World::new();
+        w.map = Map::from_tiles(24, 24, vec![TerrainKind::Grass; 24 * 24]);
+
+        let barracks = w
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 4, z: 4 }, 0)
+            .expect("barracks spawns");
+        let factory = w
+            .spawn_building(BuildingKind::Factory, TileCoord { x: 10, z: 4 }, 0)
+            .expect("factory spawns");
+        let radar = w
+            .spawn_building(BuildingKind::Radar, TileCoord { x: 16, z: 4 }, 0)
+            .expect("radar spawns");
+
+        let mut ui = Ui::new();
+        for _ in 0..30 {
+            ui.update(1.0 / 60.0, &[barracks], &w, false, None);
+        }
+
+        // 1. Barracks shows Rally action in slot 0 (clickable + Y hotkey) and Rally: None stat
+        assert!(ui.show_rally);
+        assert!(!ui.rally_active);
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Rally" && v == "None"));
+
+        let l = ui.layout(win);
+        let buttons = action_button_rects(l.actions, l.scale);
+        let rly_center = Vector2::new(
+            buttons[0].x + buttons[0].width * 0.5,
+            buttons[0].y + buttons[0].height * 0.5,
+        );
+        let mut click = FrameInput {
+            mouse_pos: rly_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click), Some(UiAction::RallyPoint));
+
+        let mut hk = FrameInput {
+            window_size: win,
+            action_rally_pressed: true,
+            action_rally_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut hk), Some(UiAction::RallyPoint));
+
+        // 2. After setting a collection point, button marks active and stats show coordinates
+        assert!(w.set_rally_point(barracks, Position { x: 3.5, z: -2.5 }));
+        ui.update(1.0 / 60.0, &[barracks], &w, false, None);
+        assert!(ui.show_rally && ui.rally_active);
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Rally" && v != "None"));
+
+        // 3. Factory alone and Barracks + Factory together both show the collection point action
+        ui.update(1.0 / 60.0, &[factory], &w, false, None);
+        assert!(ui.show_rally && !ui.rally_active);
+        let mut click_fac = FrameInput {
+            mouse_pos: rly_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_fac), Some(UiAction::RallyPoint));
+
+        ui.update(1.0 / 60.0, &[barracks, factory], &w, false, None);
+        assert!(ui.show_rally && ui.rally_active);
+
+        // 4. Non-production buildings (e.g. Radar) do NOT show the collection point button
+        ui.update(1.0 / 60.0, &[radar], &w, false, None);
+        assert!(!ui.show_rally);
+        let mut click_radar = FrameInput {
+            mouse_pos: rly_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_radar), None);
     }
 }

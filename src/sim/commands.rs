@@ -21,6 +21,7 @@ pub enum Command {
     ClearFormation { units: Vec<Entity> },
     PlaceBuilding { kind: BuildingKind, origin: TileCoord, owner: u8 },
     UpgradeBuilding { units: Vec<Entity>, upgrade: BuildingUpgrade },
+    SetRallyPoint { buildings: Vec<Entity>, target: Position },
     DebugDamage { units: Vec<Entity>, amount: i32 },
 }
 
@@ -41,6 +42,11 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
             Command::UpgradeBuilding { units, upgrade } => {
                 for e in units {
                     w.start_upgrade(e, upgrade);
+                }
+            }
+            Command::SetRallyPoint { buildings, target } => {
+                for e in buildings {
+                    w.set_rally_point(e, target);
                 }
             }
             Command::DebugDamage { units, amount } => apply_debug_damage(w, &units, amount),

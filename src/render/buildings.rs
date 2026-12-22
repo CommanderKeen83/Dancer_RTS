@@ -1,8 +1,11 @@
 use sola_raylib::prelude::*;
 
 use crate::config::TILE_SIZE;
-use crate::render::units::{owner_color_by_id, render_facing, render_position, Obb};
+use crate::render::units::{
+    draw_ground_line, owner_color_by_id, render_facing, render_position, Obb,
+};
 use crate::selection::Selection;
+use crate::sim::components::Position;
 use crate::sim::defs::{BuildingKind, BuildingUpgrade, EntityKind};
 use crate::sim::map::{Map, TileCoord};
 use crate::sim::systems::construction::is_tile_buildable;
@@ -550,6 +553,82 @@ pub fn draw_radar_blips(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32) {
         d3.draw_cube(pos, sx, 0.14, sz, fill);
         d3.draw_cube_wires(pos, sx + 0.04, 0.16, sz + 0.04, border);
     }
+}
+
+/// Renders collection (rally) point lines and 3D flag markers for selected Barracks and Factories,
+/// plus a live preview line/flag while the player is placing a new collection point.
+pub fn draw_rally_points(
+    d3: &mut impl RaylibDraw3D,
+    world: &World,
+    selection: &Selection,
+    preview: Option<Position>,
+) {
+    let active_color = if preview.is_some() {
+        Color::new(72, 225, 168, 130)
+    } else {
+        Color::new(72, 225, 168, 255)
+    };
+    let preview_color = Color::new(110, 245, 195, 255);
+    let pole_color = Color::new(210, 220, 232, 255);
+    let map = &world.map;
+
+    let mut any_selected_producer = false;
+    for (e, b) in world.buildings.iter() {
+        if !selection.contains(e) || !b.kind.supports_rally_point() {
+            continue;
+        }
+        any_selected_producer = true;
+        let Some(&bpos) = world.positions.get(e) else {
+            continue;
+        };
+
+        if let Some(rp) = world.rally_points.get(e) {
+            draw_ground_line(d3, map, (bpos.x, bpos.z), (rp.0.x, rp.0.z), 0.09, active_color);
+            draw_rally_flag(d3, map, rp.0, active_color, pole_color);
+        }
+
+        if let Some(pv) = preview {
+            draw_ground_line(d3, map, (bpos.x, bpos.z), (pv.x, pv.z), 0.10, preview_color);
+        }
+    }
+
+    if any_selected_producer {
+        if let Some(pv) = preview {
+            draw_rally_flag(d3, map, pv, preview_color, pole_color);
+        }
+    }
+}
+
+fn draw_rally_flag(
+    d3: &mut impl RaylibDraw3D,
+    map: &Map,
+    pos: Position,
+    flag_color: Color,
+    pole_color: Color,
+) {
+    let y = map.height_at(pos.x, pos.z);
+    // Ground diamond marker
+    let r = 0.42;
+    let y_ring = 0.09;
+    let n = Vector3::new(pos.x, map.height_at(pos.x, pos.z - r) + y_ring, pos.z - r);
+    let e = Vector3::new(pos.x + r, map.height_at(pos.x + r, pos.z) + y_ring, pos.z);
+    let s = Vector3::new(pos.x, map.height_at(pos.x, pos.z + r) + y_ring, pos.z + r);
+    let w = Vector3::new(pos.x - r, map.height_at(pos.x - r, pos.z) + y_ring, pos.z);
+    d3.draw_line_3D(n, e, flag_color);
+    d3.draw_line_3D(e, s, flag_color);
+    d3.draw_line_3D(s, w, flag_color);
+    d3.draw_line_3D(w, n, flag_color);
+
+    // Base plinth, vertical flagpole, and pennant banner
+    d3.draw_cube(Vector3::new(pos.x, y + 0.06, pos.z), 0.24, 0.10, 0.24, flag_color);
+    d3.draw_cube(Vector3::new(pos.x, y + 0.65, pos.z), 0.07, 1.25, 0.07, pole_color);
+    d3.draw_cube(
+        Vector3::new(pos.x + 0.28, y + 1.08, pos.z),
+        0.52,
+        0.30,
+        0.07,
+        flag_color,
+    );
 }
 
 fn draw_footprint_outline(

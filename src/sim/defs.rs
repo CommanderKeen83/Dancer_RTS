@@ -210,6 +210,7 @@ pub struct BuildingDef {
     pub construction_vision: f32, // smaller sight radius while under construction
     pub eye_height: f32,          // lookout height above terrain for 3D line-of-sight
     pub radar_range: f32,         // enemy blip detection radius through fog (0 = none)
+    pub can_produce: bool,        // true for production buildings supporting collection/rally points
 }
 
 impl BuildingDef {
@@ -234,6 +235,11 @@ impl BuildingKind {
         self.def().name
     }
 
+    /// True if this building produces units and supports selecting a collection (rally) point.
+    pub fn supports_rally_point(self) -> bool {
+        self.def().can_produce
+    }
+
     pub fn def(self) -> &'static BuildingDef {
         match self {
             BuildingKind::ObservationTower => &BuildingDef {
@@ -245,6 +251,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 2.4,
                 radar_range: 0.0,
+                can_produce: false,
             },
             BuildingKind::Barracks => &BuildingDef {
                 name: "Barracks",
@@ -255,6 +262,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 1.3,
                 radar_range: 0.0,
+                can_produce: true,
             },
             BuildingKind::Factory => &BuildingDef {
                 name: "Factory",
@@ -265,6 +273,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 1.6,
                 radar_range: 0.0,
+                can_produce: true,
             },
             BuildingKind::Turret => &BuildingDef {
                 name: "Turret",
@@ -275,6 +284,7 @@ impl BuildingKind {
                 construction_vision: 4.0,
                 eye_height: 0.9,
                 radar_range: 0.0,
+                can_produce: false,
             },
             BuildingKind::Wall => &BuildingDef {
                 name: "Wall",
@@ -285,6 +295,7 @@ impl BuildingKind {
                 construction_vision: 3.0,
                 eye_height: 1.0,
                 radar_range: 0.0,
+                can_produce: false,
             },
             BuildingKind::Depot => &BuildingDef {
                 name: "Depot",
@@ -295,6 +306,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 1.1,
                 radar_range: 0.0,
+                can_produce: false,
             },
             BuildingKind::Radar => &BuildingDef {
                 name: "Radar",
@@ -305,6 +317,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 2.0,
                 radar_range: f32::INFINITY,
+                can_produce: false,
             },
         }
     }

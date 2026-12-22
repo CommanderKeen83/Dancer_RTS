@@ -412,7 +412,7 @@ fn draw_unit_outline(
 }
 
 /// Draws a terrain-hugging line between `(ax, az)` and `(bx, bz)` slightly above the surface.
-fn draw_ground_line(
+pub(crate) fn draw_ground_line(
     d3: &mut impl RaylibDraw3D,
     map: &crate::sim::map::Map,
     a: (f32, f32),

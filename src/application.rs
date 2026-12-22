@@ -7,7 +7,7 @@ use crate::{
     sim::{
         commands::Command,
         components::Position,
-        defs::BuildingKind,
+        defs::{BuildingKind, MAX_UNIT_RADIUS},
         formation::selection_formation,
         Sim,
     },
@@ -20,6 +20,7 @@ pub struct Application {
     selection: Selection,
     pending_order: Option<PendingOrder>,
     build_preview: Option<BuildPreview>,
+    rally_preview: Option<Position>,
     order_queued_any: bool,
     sim: Sim,
     accumulator: f32,
@@ -49,6 +50,7 @@ impl Application {
             ui: Ui::new(),
             pending_order: None,
             build_preview: None,
+            rally_preview: None,
             order_queued_any: false,
             accumulator: 0.0,
             selection: Selection::new(),
@@ -137,6 +139,12 @@ impl Application {
                     self.sim.push_command(Command::UpgradeBuilding { units, upgrade });
                 }
             }
+            UiAction::RallyPoint => {
+                if !self.selection.sorted().is_empty() {
+                    self.pending_order = Some(PendingOrder::RallyPoint);
+                    self.order_queued_any = false;
+                }
+            }
         }
     }
 
@@ -160,6 +168,20 @@ impl Application {
         Some(BuildPreview { kind, origin, valid })
     }
 
+    fn compute_rally_preview(
+        &self,
+        mouse_pos: Vector2,
+        window_size: Vector2,
+    ) -> Option<Position> {
+        let ground = self.renderer.window_to_ground(mouse_pos, window_size, &self.sim.world.map)?;
+        let clamped = self
+            .sim
+            .world
+            .map
+            .clamp(Position { x: ground.x, z: ground.z }, MAX_UNIT_RADIUS);
+        self.sim.world.map.nearest_passable(clamped)
+    }
+
     /// Consumes map clicks while a command-card or build placement order is armed, before Selection sees them.
     /// Holding Shift queues multiple Move waypoints or places multiple buildings in a row.
     fn handle_pending_order(&mut self, input: &mut FrameInput) {
@@ -171,6 +193,7 @@ impl Application {
         if input.right_pressed || input.escape_pressed {
             self.pending_order = None;
             self.build_preview = None;
+            self.rally_preview = None;
             self.order_queued_any = false;
             input.right_pressed = false;
             input.escape_pressed = false;
@@ -182,6 +205,7 @@ impl Application {
         if self.order_queued_any && !input.shift_down {
             self.pending_order = None;
             self.build_preview = None;
+            self.rally_preview = None;
             self.order_queued_any = false;
             return;
         }
@@ -208,6 +232,24 @@ impl Application {
                                 self.order_queued_any = false;
                             }
                         }
+                    }
+                }
+                PendingOrder::RallyPoint => {
+                    let buildings = self.selection.sorted();
+                    if buildings.is_empty() {
+                        self.pending_order = None;
+                        self.rally_preview = None;
+                        self.order_queued_any = false;
+                        return;
+                    }
+                    if let Some(target) =
+                        self.compute_rally_preview(input.mouse_pos, input.window_size)
+                    {
+                        self.sim
+                            .push_command(Command::SetRallyPoint { buildings, target });
+                        self.pending_order = None;
+                        self.rally_preview = None;
+                        self.order_queued_any = false;
                     }
                 }
                 PendingOrder::Move => {
@@ -316,6 +358,8 @@ impl Application {
             action_detach_down: self.rl.is_key_down(KeyboardKey::KEY_R),
             action_upgrade_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_U),
             action_upgrade_down: self.rl.is_key_down(KeyboardKey::KEY_U),
+            action_rally_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_Y),
+            action_rally_down: self.rl.is_key_down(KeyboardKey::KEY_Y),
             build_hotkey_pressed: build_keys.iter().position(|&k| self.rl.is_key_pressed(k)),
             build_hotkey_down: build_keys.iter().position(|&k| self.rl.is_key_down(k)),
             escape_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),
@@ -350,6 +394,7 @@ impl Application {
         let selected = self.selection.sorted();
         if selected.is_empty() && !matches!(self.pending_order, Some(PendingOrder::Build(_))) {
             self.pending_order = None;
+            self.rally_preview = None;
             self.order_queued_any = false;
         }
 
@@ -359,11 +404,31 @@ impl Application {
             }
             _ => None,
         };
+        self.rally_preview = match self.pending_order {
+            Some(PendingOrder::RallyPoint) => {
+                self.compute_rally_preview(input.mouse_pos, input.window_size)
+            }
+            _ => None,
+        };
         self.ui.set_build_preview_valid(self.build_preview.map(|p| p.valid));
         self.ui.update(dt, &selected, &self.sim.world, false, self.pending_order);
 
         if input.right_pressed && !selected.is_empty() {
-            if let Some(enemy) = pick_enemy_at(
+            let all_rally_buildings = selected.iter().all(|&e| {
+                self.sim
+                    .world
+                    .buildings
+                    .get(e)
+                    .is_some_and(|b| b.kind.supports_rally_point())
+            });
+            if all_rally_buildings {
+                if let Some(target) = self.compute_rally_preview(input.mouse_pos, input.window_size) {
+                    self.sim.push_command(Command::SetRallyPoint {
+                        buildings: selected.clone(),
+                        target,
+                    });
+                }
+            } else if let Some(enemy) = pick_enemy_at(
                 &self.sim.world,
                 &self.renderer.camera,
                 input.window_size,
@@ -402,6 +467,7 @@ impl Application {
             &self.selection,
             &self.ui,
             self.build_preview,
+            self.rally_preview,
         );
     }
 }

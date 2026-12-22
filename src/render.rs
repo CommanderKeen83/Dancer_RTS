@@ -11,10 +11,12 @@ use sola_raylib::prelude::*;
 
 use crate::config::*;
 use crate::selection::Selection;
-use crate::sim::{fog::FogGrid, map::Map, Sim};
+use crate::sim::{components::Position, fog::FogGrid, map::Map, Sim};
 use crate::ui::{PendingOrder, Ui};
 
-use buildings::{draw_build_preview, draw_buildings, draw_radar_blips, BuildPreview};
+use buildings::{
+    draw_build_preview, draw_buildings, draw_radar_blips, draw_rally_points, BuildPreview,
+};
 use camera::{GameCamera, PickRay};
 use portrait::PortraitSet;
 use projectiles::draw_projectiles;
@@ -97,6 +99,7 @@ impl Renderer {
         selection: &Selection,
         ui: &Ui,
         build_preview: Option<BuildPreview>,
+        rally_preview: Option<Position>,
     ) {
         let rl_w = rl.get_screen_width();
         let rl_h = rl.get_screen_height();
@@ -122,6 +125,7 @@ impl Renderer {
             draw_buildings(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_radar_blips(&mut d3, &sim.world, alpha);
             draw_paths(&mut d3, &sim.world, alpha, selection);
+            draw_rally_points(&mut d3, &sim.world, selection, rally_preview);
             if ui.pending_order() == Some(PendingOrder::Attack) {
                 draw_attack_ranges(&mut d3, &sim.world, alpha, selection);
             }
