@@ -10,10 +10,11 @@ pub enum UnitKind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ProjectileKind {
-    LightShell,     // black shell with yellowish-beige trail
-    MediumShell,    // black shell with orange trail
-    HeavyShell,     // fat slow black shell with red trail
-    ArtilleryShell, // heavy high-arc black shell with bold red trail
+    MachineGunBullet, // rapid flat tracer bullet from upgraded Observation Tower
+    LightShell,       // black shell with yellowish-beige trail
+    MediumShell,      // black shell with orange trail
+    HeavyShell,       // fat slow black shell with red trail
+    ArtilleryShell,   // heavy high-arc black shell with bold red trail
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -297,6 +298,54 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 2.0,
             },
+        }
+    }
+}
+
+/// Upgrades that can be installed onto completed structures via the Context Window Menu.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum BuildingUpgrade {
+    MachineGun,
+}
+
+pub struct UpgradeDef {
+    pub name: &'static str,
+    pub short_name: &'static str,
+    pub build_time: f32, // seconds to install
+    pub turn_speed: Option<f32>,
+    pub weapon: Option<WeaponDef>,
+}
+
+impl BuildingUpgrade {
+    pub fn def(self) -> &'static UpgradeDef {
+        match self {
+            BuildingUpgrade::MachineGun => &UpgradeDef {
+                name: "Machine Gun",
+                short_name: "MG",
+                build_time: 20.0,
+                turn_speed: Some(10.0),
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::MachineGunBullet,
+                    damage: 12,
+                    range: 13.0,
+                    cooldown: 0.25,
+                    projectile_speed: 26.0,
+                    splash_radius: 0.0,
+                    gravity: 1.5,
+                    min_arc_height: 0.0,
+                    max_arc_height: f32::INFINITY,
+                    indirect_fire: false,
+                    hit_radius: 0.10,
+                    muzzle_height: 2.75,
+                    muzzle_forward: 0.85,
+                }),
+            },
+        }
+    }
+
+    pub fn supports(self, kind: BuildingKind) -> bool {
+        match self {
+            BuildingUpgrade::MachineGun => kind == BuildingKind::ObservationTower,
         }
     }
 }

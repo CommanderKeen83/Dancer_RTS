@@ -542,7 +542,7 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
 }
 
 /// Draws weapon-range indicator circles on the ground around selected anchored units
-/// (e.g. Artillery) while Attack targeting mode is active.
+/// (e.g. Artillery) and armed buildings (e.g. upgraded Observation Tower) while Attack mode is active.
 pub fn draw_attack_ranges(
     d3: &mut impl RaylibDraw3D,
     world: &World,
@@ -556,13 +556,18 @@ pub fn draw_attack_ranges(
     let min_z = world.map.min_z();
     let max_z = world.map.max_z();
 
-    for (e, anchor) in world.anchors.iter() {
-        if anchor.phase != AnchorPhase::Anchored || !selection.contains(e) {
+    for (e, weapon) in world.weapons.iter() {
+        if !selection.contains(e) {
             continue;
         }
-        let Some(weapon) = world.weapons.get(e) else {
+        let show = world
+            .anchors
+            .get(e)
+            .is_some_and(|a| a.phase == AnchorPhase::Anchored)
+            || world.buildings.get(e).is_some();
+        if !show {
             continue;
-        };
+        }
         let at = render_position(world, e, alpha);
         let r = weapon.def.range;
 

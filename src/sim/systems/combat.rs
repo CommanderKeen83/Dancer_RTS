@@ -170,7 +170,8 @@ pub fn update_combat(w: &mut World) {
                 }
             }
             None => {
-                if !can_fire || !retaliating {
+                let auto_engage = retaliating || w.buildings.get(e).is_some();
+                if !can_fire || !auto_engage {
                     continue;
                 }
                 if !w.is_unit_moving(e) {
@@ -281,7 +282,11 @@ fn fire_projectile(
     let forward = weapon_def.muzzle_forward.min((d - 0.15).max(0.0));
     let mx = pos.x + fx * forward;
     let mz = pos.z + fz * forward;
-    let muzzle_ground = w.map.height_at(mx, mz);
+    let muzzle_ground = if w.buildings.get(shooter).is_some() {
+        w.map.height_at(pos.x, pos.z)
+    } else {
+        w.map.height_at(mx, mz)
+    };
     let muzzle = Vec3::new(mx, muzzle_ground + weapon_def.muzzle_height, mz);
     let target_ground = w.map.height_at(tpos.x, tpos.z);
     let aim_point = Vec3::new(tpos.x, target_ground + aim_y, tpos.z);

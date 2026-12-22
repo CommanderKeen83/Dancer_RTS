@@ -6,7 +6,7 @@ use crate::render::units::owner_color_by_id;
 use crate::selection::DRAG_THRESHOLD;
 use crate::sim::{
     components::AnchorPhase,
-    defs::EntityKind,
+    defs::{BuildingUpgrade, EntityKind},
     ecs::Entity,
     formation::{selection_formation, FormationKind},
     World,
@@ -67,6 +67,7 @@ pub enum UiAction {
     Detach,
     ToggleFormation(FormationKind),
     Build(BuildingKind),
+    Upgrade(BuildingUpgrade),
 }
 
 /// Active map-targeting mode armed from the command card or build menu (local client state).
@@ -204,9 +205,17 @@ const FORMATION_SLOTS: [ActionSlot; 3] = [
     },
 ];
 
+const UPGRADE_MG_SLOT: ActionSlot = ActionSlot {
+    action: UiAction::Upgrade(BuildingUpgrade::MachineGun),
+    label: "MG",
+    hotkey: "U",
+    accent: Color::new(235, 175, 65, 255),
+};
+
 fn action_slots(
     show_formations: bool,
     show_anchor: bool,
+    show_upgrade_mg: bool,
     can_move: bool,
     can_attack: bool,
 ) -> [Option<ActionSlot>; 6] {
@@ -225,6 +234,8 @@ fn action_slots(
         slots[3] = Some(FORMATION_SLOTS[0]);
         slots[4] = Some(FORMATION_SLOTS[1]);
         slots[5] = Some(FORMATION_SLOTS[2]);
+    } else if show_upgrade_mg {
+        slots[3] = Some(UPGRADE_MG_SLOT);
     }
     slots
 }
@@ -379,7 +390,12 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
     }
     if let Some(wpn) = world.weapons.get(e) {
         rows.push(("Damage", wpn.def.damage.to_string()));
-        rows.push(("Reload", format!("{:.0}s", wpn.def.cooldown)));
+        let reload = if wpn.def.cooldown < 1.0 {
+            format!("{:.2}s", wpn.def.cooldown)
+        } else {
+            format!("{:.0}s", wpn.def.cooldown)
+        };
+        rows.push(("Reload", reload));
     }
     if let Some(anchor) = world.anchors.get(e) {
         let mode = match anchor.phase {
@@ -401,7 +417,15 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
             let rem = c.remaining_secs().ceil() as i32;
             rows.push(("Build", format!("{pct}% ({rem}s)")));
         } else {
-            rows.push(("Status", "Active".to_string()));
+            if let Some(up) = world.upgrades.get(e) {
+                let pct = (up.progress() * 100.0).floor() as i32;
+                let rem = up.remaining_secs().ceil() as i32;
+                rows.push(("Upgrade", format!("{} {pct}% ({rem}s)", up.upgrade.def().short_name)));
+            } else if b.has_upgrade(BuildingUpgrade::MachineGun) {
+                rows.push(("Upgrade", BuildingUpgrade::MachineGun.def().name.to_string()));
+            } else {
+                rows.push(("Status", "Active".to_string()));
+            }
             rows.push(("Vision", format!("{:.0}", def.vision_range)));
         }
     }
@@ -594,6 +618,14 @@ enum AnchorActive {
     Mobile,   // detached / mobile (highlights DET slot)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UpgradeButtonState {
+    Locked,     // tower still under initial construction (visible but dimmed/non-clickable)
+    Available,  // completed tower eligible to install Machine Gun
+    Installing, // upgrade currently being installed
+    Installed,  // upgrade already equipped
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MapHold {
     origin: Vector2,
@@ -619,6 +651,7 @@ pub struct Ui {
     active_formation: Option<FormationKind>, // active formation shared by selected units
     show_anchor: bool,          // true when all selected units have Anchor capability (Artillery)
     anchor_active: Option<AnchorActive>,
+    upgrade_mg: Option<UpgradeButtonState>, // Machine Gun upgrade state for selected Observation Tower(s)
     can_move: bool,             // false when all selected entities are buildings or anchored
     can_attack: bool,           // false when all selected entities are unarmed buildings or unanchored Artillery
     attack_active: bool,        // true when any selected unit has an active AttackTarget
@@ -645,6 +678,7 @@ impl Ui {
             active_formation: None,
             show_anchor: false,
             anchor_active: None,
+            upgrade_mg: None,
             can_move: true,
             can_attack: true,
             attack_active: false,
@@ -834,6 +868,47 @@ impl Ui {
                 && !self.show_anchor
                 && selected.iter().all(|&e| world.buildings.get(e).is_none());
             self.active_formation = selection_formation(selected, world);
+
+            let all_obs_towers = selected.iter().all(|&e| {
+                world
+                    .buildings
+                    .get(e)
+                    .is_some_and(|b| b.kind == BuildingKind::ObservationTower)
+            });
+            self.upgrade_mg = if all_obs_towers {
+                if selected
+                    .iter()
+                    .any(|&e| world.can_start_upgrade(e, BuildingUpgrade::MachineGun))
+                {
+                    Some(UpgradeButtonState::Available)
+                } else if selected.iter().any(|&e| {
+                    world
+                        .upgrades
+                        .get(e)
+                        .is_some_and(|u| u.upgrade == BuildingUpgrade::MachineGun)
+                }) {
+                    Some(UpgradeButtonState::Installing)
+                } else if selected.iter().all(|&e| {
+                    world
+                        .buildings
+                        .get(e)
+                        .is_some_and(|b| b.has_upgrade(BuildingUpgrade::MachineGun))
+                }) {
+                    Some(UpgradeButtonState::Installed)
+                } else {
+                    Some(UpgradeButtonState::Locked)
+                }
+            } else {
+                None
+            };
+            if self.stats.hint.is_none() {
+                self.stats.hint = match self.upgrade_mg {
+                    Some(UpgradeButtonState::Locked) => Some("Finish tower to upgrade"),
+                    Some(UpgradeButtonState::Available) => Some("U: Upgrade Machine Gun"),
+                    Some(UpgradeButtonState::Installing) => Some("Installing Machine Gun..."),
+                    _ => None,
+                };
+            }
             if !groups.is_empty() {
                 self.groups = groups;
             }
@@ -977,6 +1052,7 @@ impl Ui {
         }
 
         let mut action = None;
+        let can_click_upgrade_mg = self.upgrade_mg == Some(UpgradeButtonState::Available);
         if self.has_selection {
             if self.can_move && input.action_move_down {
                 self.pressed_action = Some(0);
@@ -988,6 +1064,8 @@ impl Ui {
                 self.pressed_action = Some(3);
             } else if self.show_anchor && input.action_detach_down {
                 self.pressed_action = Some(4);
+            } else if can_click_upgrade_mg && input.action_upgrade_down {
+                self.pressed_action = Some(3);
             }
 
             if self.can_move && input.action_move_pressed {
@@ -1004,6 +1082,8 @@ impl Ui {
                 action = Some(UiAction::Anchor);
             } else if self.show_anchor && input.action_detach_pressed {
                 action = Some(UiAction::Detach);
+            } else if can_click_upgrade_mg && input.action_upgrade_pressed {
+                action = Some(UiAction::Upgrade(BuildingUpgrade::MachineGun));
             }
         }
 
@@ -1028,18 +1108,30 @@ impl Ui {
             // 2. Action buttons (3x2 command card)
             let l = self.layout(win);
             let buttons = action_button_rects(l.actions, l.scale);
-            let slots = action_slots(self.show_formations, self.show_anchor, self.can_move, self.can_attack);
+            let slots = action_slots(
+                self.show_formations,
+                self.show_anchor,
+                self.upgrade_mg.is_some(),
+                self.can_move,
+                self.can_attack,
+            );
             if let Some(i) = tile_hit(&buttons, input.mouse_pos) {
                 if let Some(slot) = slots[i] {
-                    self.hover_action = Some(i);
-                    if input.left_down {
-                        self.pressed_action = Some(i);
-                    }
-                    if input.left_pressed {
-                        action = Some(match slot.action {
-                            UiAction::Attack if self.attack_active => UiAction::CancelAttack,
-                            other => other,
-                        });
+                    let enabled = match slot.action {
+                        UiAction::Upgrade(BuildingUpgrade::MachineGun) => can_click_upgrade_mg,
+                        _ => true,
+                    };
+                    if enabled {
+                        self.hover_action = Some(i);
+                        if input.left_down {
+                            self.pressed_action = Some(i);
+                        }
+                        if input.left_pressed {
+                            action = Some(match slot.action {
+                                UiAction::Attack if self.attack_active => UiAction::CancelAttack,
+                                other => other,
+                            });
+                        }
                     }
                 }
             }
@@ -1093,6 +1185,7 @@ impl Ui {
             self.active_formation,
             self.show_anchor,
             self.anchor_active,
+            self.upgrade_mg,
             self.can_move,
             self.can_attack,
             self.attack_active,
@@ -1346,12 +1439,19 @@ fn draw_actions(
     active_formation: Option<FormationKind>,
     show_anchor: bool,
     anchor_active: Option<AnchorActive>,
+    upgrade_mg: Option<UpgradeButtonState>,
     can_move: bool,
     can_attack: bool,
     attack_active: bool,
 ) {
     let buttons = action_button_rects(zone, scale);
-    let slots = action_slots(show_formations, show_anchor, can_move, can_attack);
+    let slots = action_slots(
+        show_formations,
+        show_anchor,
+        upgrade_mg.is_some(),
+        can_move,
+        can_attack,
+    );
 
     for (i, (&rect, slot)) in buttons.iter().zip(slots.iter()).enumerate() {
         let Some(slot) = slot else {
@@ -1362,12 +1462,25 @@ fn draw_actions(
             continue;
         };
 
+        let is_locked = matches!(
+            slot.action,
+            UiAction::Upgrade(BuildingUpgrade::MachineGun)
+                if upgrade_mg == Some(UpgradeButtonState::Locked)
+        );
         let is_active = match slot.action {
             UiAction::Attack => attack_active,
             UiAction::ToggleFormation(k) => active_formation == Some(k),
             UiAction::Anchor => anchor_active == Some(AnchorActive::Anchored),
             UiAction::Detach => anchor_active == Some(AnchorActive::Mobile),
+            UiAction::Upgrade(BuildingUpgrade::MachineGun) => {
+                matches!(upgrade_mg, Some(UpgradeButtonState::Installing | UpgradeButtonState::Installed))
+            }
             _ => false,
+        };
+        let accent = if is_locked {
+            Color::new(92, 98, 110, 255)
+        } else {
+            slot.accent
         };
         draw_command_button(
             d,
@@ -1375,9 +1488,9 @@ fn draw_actions(
             scale,
             slot.hotkey,
             slot.label,
-            slot.accent,
-            hover == Some(i),
-            pressed == Some(i),
+            accent,
+            !is_locked && hover == Some(i),
+            !is_locked && pressed == Some(i),
             is_active,
             |d, cx, cy, s, color| draw_action_icon(d, slot.action, cx, cy, s, color),
         );
@@ -1462,6 +1575,19 @@ fn draw_action_icon(
             }
         }
         UiAction::Build(kind) => draw_building_icon(d, kind, cx, cy, scale, color),
+        UiAction::Upgrade(BuildingUpgrade::MachineGun) => {
+            // Mounted heavy machine gun silhouette: receiver, long barrel, ammo box, tripod, muzzle bursts
+            d.draw_rectangle(cx - r + t, cy - 2 * t, r, 3 * t, color);
+            d.draw_rectangle(cx + t, cy - t, r, t, color);
+            d.draw_rectangle(cx - r / 2, cy + t, 2 * t, 2 * t, color);
+            // Tripod legs
+            d.draw_line(cx - t, cy + t, cx - r + t, cy + r, color);
+            d.draw_line(cx + t, cy + t, cx + r / 2, cy + r, color);
+            // Muzzle burst dashes
+            d.draw_rectangle(cx + r + t, cy - t, t, t, color);
+            d.draw_line(cx + r, cy - 2 * t, cx + r + t, cy - 3 * t, color);
+            d.draw_line(cx + r, cy + t, cx + r + t, cy + 2 * t, color);
+        }
         UiAction::SelectGroup { .. } => {}
     }
 }
@@ -2773,5 +2899,100 @@ mod tests {
         ui.update(0.1, &[tower], &w, false, None);
         assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Status" && v == "Active"));
         assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Vision" && v == "22"));
+    }
+
+    #[test]
+    fn observation_tower_context_window_shows_machine_gun_upgrade_option() {
+        use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut w = World::new();
+        w.map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
+        let tower = w
+            .spawn_building(BuildingKind::ObservationTower, TileCoord { x: 4, z: 4 }, 0)
+            .expect("tower spawns");
+
+        let mut ui = Ui::new();
+        for _ in 0..30 {
+            ui.update(1.0 / 60.0, &[tower], &w, false, None);
+        }
+
+        // 1. While under initial construction: MG slot is visible but locked (not clickable)
+        assert_eq!(ui.upgrade_mg, Some(UpgradeButtonState::Locked));
+        let l = ui.layout(win);
+        let buttons = action_button_rects(l.actions, l.scale);
+        let mg_center = Vector2::new(
+            buttons[3].x + buttons[3].width * 0.5,
+            buttons[3].y + buttons[3].height * 0.5,
+        );
+        let mut click = FrameInput {
+            mouse_pos: mg_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click), None);
+
+        // 2. Once tower completes: MG button is available and clickable (or triggered via U hotkey)
+        w.construction.remove(tower);
+        ui.update(1.0 / 60.0, &[tower], &w, false, None);
+        assert_eq!(ui.upgrade_mg, Some(UpgradeButtonState::Available));
+
+        let mut click_ready = FrameInput {
+            mouse_pos: mg_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(
+            ui.handle_input(&mut click_ready),
+            Some(UiAction::Upgrade(BuildingUpgrade::MachineGun))
+        );
+
+        let mut hk = FrameInput {
+            window_size: win,
+            action_upgrade_pressed: true,
+            action_upgrade_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(
+            ui.handle_input(&mut hk),
+            Some(UiAction::Upgrade(BuildingUpgrade::MachineGun))
+        );
+
+        // 3. While installing: Installing state, stats show Upgrade progress, not re-clickable
+        assert!(w.start_upgrade(tower, BuildingUpgrade::MachineGun));
+        ui.update(1.0 / 60.0, &[tower], &w, false, None);
+        assert_eq!(ui.upgrade_mg, Some(UpgradeButtonState::Installing));
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Upgrade" && v.contains("MG")));
+        let mut click_during = FrameInput {
+            mouse_pos: mg_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_during), None);
+
+        // 4. Once installed: Installed state, Attack action enabled, stats show MG weapon
+        for _ in 0..400 {
+            crate::sim::systems::construction::update_construction(&mut w);
+        }
+        ui.update(1.0 / 60.0, &[tower], &w, false, None);
+        assert_eq!(ui.upgrade_mg, Some(UpgradeButtonState::Installed));
+        assert!(ui.can_attack && !ui.can_move);
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Damage" && v == "12"));
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Reload" && v == "0.25s"));
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Upgrade" && v == "Machine Gun"));
+
+        // 5. Other buildings (e.g. Barracks) do not show the MG upgrade option
+        let barracks = w
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 10, z: 10 }, 0)
+            .expect("barracks spawns");
+        w.construction.remove(barracks);
+        ui.update(1.0 / 60.0, &[barracks], &w, false, None);
+        assert_eq!(ui.upgrade_mg, None);
     }
 }

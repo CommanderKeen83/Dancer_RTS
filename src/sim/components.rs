@@ -193,6 +193,21 @@ pub struct Building {
     pub origin: TileCoord,
     pub width: u32,
     pub depth: u32,
+    pub machine_gun: bool,
+}
+
+impl Building {
+    pub fn has_upgrade(&self, upgrade: crate::sim::defs::BuildingUpgrade) -> bool {
+        match upgrade {
+            crate::sim::defs::BuildingUpgrade::MachineGun => self.machine_gun,
+        }
+    }
+
+    pub fn apply_upgrade(&mut self, upgrade: crate::sim::defs::BuildingUpgrade) {
+        match upgrade {
+            crate::sim::defs::BuildingUpgrade::MachineGun => self.machine_gun = true,
+        }
+    }
 }
 
 /// Active construction progress on an unfinished building. Removed once complete.
@@ -225,6 +240,33 @@ impl Construction {
         let clamped = ticks.min(self.total_ticks) as i64;
         let span = (max_hp - self.start_hp).max(0) as i64;
         self.start_hp + ((span * clamped) / self.total_ticks.max(1) as i64) as i32
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.elapsed_ticks >= self.total_ticks
+    }
+}
+
+/// Active upgrade being installed on a completed building. Removed once complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveUpgrade {
+    pub upgrade: crate::sim::defs::BuildingUpgrade,
+    pub elapsed_ticks: u32,
+    pub total_ticks: u32,
+}
+
+impl ActiveUpgrade {
+    pub fn new(upgrade: crate::sim::defs::BuildingUpgrade) -> Self {
+        let total_ticks = (upgrade.def().build_time * TICK_RATE).round().max(1.0) as u32;
+        Self { upgrade, elapsed_ticks: 0, total_ticks }
+    }
+
+    pub fn progress(&self) -> f32 {
+        (self.elapsed_ticks as f32 / self.total_ticks.max(1) as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn remaining_secs(&self) -> f32 {
+        self.total_ticks.saturating_sub(self.elapsed_ticks) as f32 * TICK_DURATION
     }
 
     pub fn is_complete(&self) -> bool {

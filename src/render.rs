@@ -119,7 +119,7 @@ impl Renderer {
             let mut d3 = t.begin_mode3D(cam);
             self.terrain.draw(&mut d3);
             draw_units(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
-            draw_buildings(&mut d3, &sim.world, selection, ui.hovered_group());
+            draw_buildings(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_paths(&mut d3, &sim.world, alpha, selection);
             if ui.pending_order() == Some(PendingOrder::Attack) {
                 draw_attack_ranges(&mut d3, &sim.world, alpha, selection);

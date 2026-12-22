@@ -1,4 +1,7 @@
-use crate::sim::defs::{BuildingKind, MAX_UNIT_RADIUS};
+use std::f32::consts::FRAC_PI_2;
+
+use crate::sim::components::{Facing, PrevFacing, TurnSpeed, Weapon};
+use crate::sim::defs::{BuildingKind, BuildingUpgrade, MAX_UNIT_RADIUS};
 use crate::sim::ecs::Entity;
 use crate::sim::map::{Map, TileCoord};
 use crate::sim::World;
@@ -81,9 +84,9 @@ pub fn can_place_building(
     true
 }
 
-/// Advances construction progress by one tick on all unfinished buildings.
-/// Health grows proportionally with construction; completed buildings lose their
-/// `Construction` component and become fully operational.
+/// Advances construction progress by one tick on all unfinished buildings and advances
+/// in-progress structure upgrades. Health grows proportionally with construction; completed
+/// upgrades attach their equipment (e.g. roof-mounted Machine Gun on Observation Tower).
 pub fn update_construction(w: &mut World) {
     let mut completed: Vec<Entity> = Vec::new();
     let entities: Vec<Entity> = w.construction.iter().map(|(e, _)| e).collect();
@@ -118,6 +121,40 @@ pub fn update_construction(w: &mut World) {
 
     for e in completed {
         w.construction.remove(e);
+    }
+
+    // Advance active building upgrades
+    let mut finished_upgrades: Vec<(Entity, BuildingUpgrade)> = Vec::new();
+    let upgrading: Vec<Entity> = w.upgrades.iter().map(|(e, _)| e).collect();
+    for e in upgrading {
+        if !w.entities.is_alive(e) || w.healths.get(e).is_some_and(|h| h.current <= 0) {
+            continue;
+        }
+        let Some(up) = w.upgrades.get_mut(e) else {
+            continue;
+        };
+        up.elapsed_ticks = (up.elapsed_ticks + 1).min(up.total_ticks);
+        if up.is_complete() {
+            finished_upgrades.push((e, up.upgrade));
+        }
+    }
+
+    for (e, upgrade) in finished_upgrades {
+        w.upgrades.remove(e);
+        if let Some(b) = w.buildings.get_mut(e) {
+            b.apply_upgrade(upgrade);
+        }
+        let def = upgrade.def();
+        if let Some(weapon_def) = def.weapon {
+            w.weapons.insert(e, Weapon::new(weapon_def));
+        }
+        if let Some(turn_speed) = def.turn_speed {
+            let owner = w.owners.get(e).map_or(0, |o| o.0);
+            let initial = Facing(if owner == 1 { -FRAC_PI_2 } else { FRAC_PI_2 });
+            w.facings.insert(e, initial);
+            w.prev_facings.insert(e, PrevFacing(initial));
+            w.turn_speeds.insert(e, TurnSpeed(turn_speed));
+        }
     }
 }
 
@@ -390,5 +427,64 @@ mod tests {
                 kind
             );
         }
+    }
+
+    #[test]
+    fn observation_tower_machine_gun_upgrade_installs_and_engages_visible_enemies() {
+        let mut sim = flat_sim(30, 30);
+        let origin = TileCoord { x: 14, z: 14 };
+        let tower = sim
+            .world
+            .spawn_building(BuildingKind::ObservationTower, origin, LOCAL_PLAYER)
+            .expect("tower spawns");
+        let barracks = sim
+            .world
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 4, z: 4 }, LOCAL_PLAYER)
+            .expect("barracks spawns");
+
+        // Cannot upgrade unfinished tower or unsupported buildings
+        assert!(!sim.world.can_start_upgrade(tower, BuildingUpgrade::MachineGun));
+        sim.world.construction.remove(barracks);
+        assert!(!sim.world.can_start_upgrade(barracks, BuildingUpgrade::MachineGun));
+
+        // Finish tower construction -> Machine Gun upgrade becomes eligible
+        sim.world.construction.remove(tower);
+        assert!(sim.world.can_start_upgrade(tower, BuildingUpgrade::MachineGun));
+
+        sim.push_command(Command::UpgradeBuilding {
+            units: vec![tower],
+            upgrade: BuildingUpgrade::MachineGun,
+        });
+        sim.tick();
+
+        // Installing over 20s (400 ticks at 20 Hz)
+        let up = sim.world.upgrades.get(tower).expect("upgrade should be in progress");
+        assert_eq!(up.total_ticks, 400);
+        assert_eq!(up.elapsed_ticks, 1);
+        assert!(sim.world.weapons.get(tower).is_none());
+
+        for _ in 1..400 {
+            sim.tick();
+        }
+
+        // Complete: weapon + rotating turret mount installed
+        assert!(sim.world.upgrades.get(tower).is_none());
+        assert!(sim.world.buildings.get(tower).unwrap().has_upgrade(BuildingUpgrade::MachineGun));
+        assert!(sim.world.weapons.get(tower).is_some());
+        assert!(sim.world.facings.get(tower).is_some());
+        assert!(!sim.world.can_start_upgrade(tower, BuildingUpgrade::MachineGun));
+
+        // Enemy scout enters MG range (8 units east, < 13.0 range) -> tower auto-engages and destroys it
+        let tpos = *sim.world.positions.get(tower).unwrap();
+        let enemy = sim
+            .world
+            .spawn_unit(UnitKind::Scout, Position { x: tpos.x + 8.0, z: tpos.z }, 1);
+        for _ in 0..80 {
+            sim.tick();
+        }
+        assert!(
+            !sim.world.entities.is_alive(enemy),
+            "upgraded Observation Tower Machine Gun should auto-engage and destroy enemy scout in range"
+        );
     }
 }

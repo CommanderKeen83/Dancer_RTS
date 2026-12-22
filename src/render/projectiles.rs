@@ -23,6 +23,13 @@ struct ShellStyle {
 
 fn style(kind: ProjectileKind) -> ShellStyle {
     match kind {
+        ProjectileKind::MachineGunBullet => ShellStyle {
+            core: (0.06, 0.06, 0.16),
+            trail_hot: (255, 240, 125),  // bright tracer gold-yellow
+            trail_tail: (225, 168, 48),
+            trail_length: 1.4,
+            trail_width: 0.055,
+        },
         ProjectileKind::LightShell => ShellStyle {
             core: (0.11, 0.11, 0.16),
             trail_hot: (238, 222, 145),  // yellowish-beige

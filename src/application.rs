@@ -131,6 +131,12 @@ impl Application {
                 self.pending_order = Some(PendingOrder::Build(kind));
                 self.order_queued_any = false;
             }
+            UiAction::Upgrade(upgrade) => {
+                let units = self.selection.sorted();
+                if !units.is_empty() {
+                    self.sim.push_command(Command::UpgradeBuilding { units, upgrade });
+                }
+            }
         }
     }
 
@@ -308,6 +314,8 @@ impl Application {
             action_anchor_down: self.rl.is_key_down(KeyboardKey::KEY_E),
             action_detach_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_R),
             action_detach_down: self.rl.is_key_down(KeyboardKey::KEY_R),
+            action_upgrade_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_U),
+            action_upgrade_down: self.rl.is_key_down(KeyboardKey::KEY_U),
             build_hotkey_pressed: build_keys.iter().position(|&k| self.rl.is_key_pressed(k)),
             build_hotkey_down: build_keys.iter().position(|&k| self.rl.is_key_down(k)),
             escape_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),

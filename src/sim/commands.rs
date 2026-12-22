@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::components::{AnchorPhase, AttackTarget, MoveQueue, MoveTarget, Position};
-use super::defs::{BuildingKind, MAX_UNIT_RADIUS};
+use super::defs::{BuildingKind, BuildingUpgrade, MAX_UNIT_RADIUS};
 use super::ecs::Entity;
 use super::formation::{
     compute_centroid, normalize_heading, order_members_for_formation, selection_formation,
@@ -20,6 +20,7 @@ pub enum Command {
     SetFormation { units: Vec<Entity>, kind: FormationKind },
     ClearFormation { units: Vec<Entity> },
     PlaceBuilding { kind: BuildingKind, origin: TileCoord, owner: u8 },
+    UpgradeBuilding { units: Vec<Entity>, upgrade: BuildingUpgrade },
     DebugDamage { units: Vec<Entity>, amount: i32 },
 }
 
@@ -36,6 +37,11 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
             Command::ClearFormation { units } => clear_formation(w, &units),
             Command::PlaceBuilding { kind, origin, owner } => {
                 w.spawn_building(kind, origin, owner);
+            }
+            Command::UpgradeBuilding { units, upgrade } => {
+                for e in units {
+                    w.start_upgrade(e, upgrade);
+                }
             }
             Command::DebugDamage { units, amount } => apply_debug_damage(w, &units, amount),
         }

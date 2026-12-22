@@ -126,6 +126,7 @@ impl ImpactEffect {
             ProjectileKind::HeavyShell => 0.36,
             ProjectileKind::MediumShell => 0.28,
             ProjectileKind::LightShell => 0.22,
+            ProjectileKind::MachineGunBullet => 0.12,
         };
         Self { kind, pos, splash_radius, age: 0.0, prev_age: 0.0, duration }
     }

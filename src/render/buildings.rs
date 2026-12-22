@@ -1,9 +1,9 @@
 use sola_raylib::prelude::*;
 
 use crate::config::TILE_SIZE;
-use crate::render::units::{owner_color_by_id, Obb};
+use crate::render::units::{owner_color_by_id, render_facing, Obb};
 use crate::selection::Selection;
-use crate::sim::defs::{BuildingKind, EntityKind};
+use crate::sim::defs::{BuildingKind, BuildingUpgrade, EntityKind};
 use crate::sim::map::{Map, TileCoord};
 use crate::sim::systems::construction::is_tile_buildable;
 use crate::sim::World;
@@ -352,10 +352,79 @@ fn draw_building_outline(d3: &mut impl RaylibDraw3D, kind: BuildingKind, ground:
     }
 }
 
+fn draw_floating_bar(
+    d3: &mut impl RaylibDraw3D,
+    ground: Vector3,
+    y_offset: f32,
+    total_w: f32,
+    progress: f32,
+    fill_color: Color,
+) {
+    let bar_y = ground.y + y_offset;
+    let filled_w = (total_w * progress.clamp(0.0, 1.0)).max(0.05);
+    d3.draw_cube(
+        Vector3::new(ground.x, bar_y, ground.z),
+        total_w + 0.08,
+        0.12,
+        0.12,
+        Color::new(20, 24, 32, 230),
+    );
+    let fill_x = ground.x - (total_w - filled_w) * 0.5;
+    d3.draw_cube(
+        Vector3::new(fill_x, bar_y + 0.01, ground.z),
+        filled_w,
+        0.09,
+        0.14,
+        fill_color,
+    );
+}
+
+/// Draws the roof-mounted rotating Machine Gun nest atop an upgraded Observation Tower.
+fn draw_observation_tower_mg(
+    d3: &mut impl RaylibDraw3D,
+    ground: Vector3,
+    yaw: f32,
+    team_color: Color,
+    wireframe_only: bool,
+) {
+    use sola_raylib::ffi;
+    // Roof top of Observation Tower sits at y = 2.63
+    let mount_y = ground.y + 2.63;
+    unsafe {
+        ffi::rlPushMatrix();
+        ffi::rlTranslatef(ground.x, mount_y, ground.z);
+        ffi::rlRotatef(yaw.to_degrees(), 0.0, 1.0, 0.0);
+    }
+    if wireframe_only {
+        let wire = Color::new(235, 185, 70, 220);
+        d3.draw_cube_wires(Vector3::new(0.0, 0.12, 0.0), 0.44, 0.24, 0.44, wire);
+        d3.draw_cube_wires(Vector3::new(0.0, 0.24, 0.10), 0.24, 0.20, 0.46, wire);
+        d3.draw_cube_wires(Vector3::new(0.0, 0.26, 0.58), 0.12, 0.12, 0.68, wire);
+    } else {
+        let steel = Color::new(82, 90, 102, 255);
+        let gun_metal = Color::new(34, 38, 46, 255);
+        let brass = Color::new(196, 162, 68, 255);
+        // Swivel turret base
+        d3.draw_cube(Vector3::new(0.0, 0.09, 0.0), 0.44, 0.18, 0.44, steel);
+        // Armored gun shield facing forward (+Z)
+        d3.draw_cube(Vector3::new(0.0, 0.24, 0.26), 0.56, 0.26, 0.10, shade_part(PartTone::Secondary, team_color));
+        // Heavy MG receiver body
+        d3.draw_cube(Vector3::new(0.0, 0.24, 0.06), 0.22, 0.20, 0.44, gun_metal);
+        // Side ammo box
+        d3.draw_cube(Vector3::new(0.18, 0.22, 0.04), 0.14, 0.16, 0.18, brass);
+        // Extended heavy barrel + cooling jacket
+        d3.draw_cube(Vector3::new(0.0, 0.26, 0.58), 0.10, 0.10, 0.68, gun_metal);
+    }
+    unsafe {
+        ffi::rlPopMatrix();
+    }
+}
+
 /// Draws all placed buildings visible to the local player.
 pub fn draw_buildings(
     d3: &mut impl RaylibDraw3D,
     world: &World,
+    alpha: f32,
     selection: &Selection,
     hovered: Option<(EntityKind, u8)>,
 ) {
@@ -379,6 +448,24 @@ pub fn draw_buildings(
             draw_building_under_construction(d3, b.kind, ground, team_color, c.progress());
         } else {
             draw_building_model(d3, b.kind, ground, team_color);
+            if b.kind == BuildingKind::ObservationTower {
+                if b.has_upgrade(BuildingUpgrade::MachineGun) {
+                    let yaw = render_facing(world, e, alpha);
+                    draw_observation_tower_mg(d3, ground, yaw, team_color, false);
+                } else if let Some(up) = world.upgrades.get(e) {
+                    if up.upgrade == BuildingUpgrade::MachineGun {
+                        draw_observation_tower_mg(d3, ground, 0.0, team_color, true);
+                        draw_floating_bar(
+                            d3,
+                            ground,
+                            building_model_height(b.kind) + 0.45,
+                            1.5,
+                            up.progress(),
+                            Color::new(235, 175, 65, 255),
+                        );
+                    }
+                }
+            }
         }
 
         if is_selected {

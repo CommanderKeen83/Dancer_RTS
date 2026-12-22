@@ -16,7 +16,7 @@ use std::f32::consts::FRAC_PI_2;
 use crate::config::{LOCAL_PLAYER, TILE_SIZE};
 use commands::Command;
 use components::*;
-use defs::{BuildingKind, EntityKind, UnitKind, MAX_UNIT_RADIUS};
+use defs::{BuildingKind, BuildingUpgrade, EntityKind, UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
 use fog::FogOfWar;
 use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
@@ -47,6 +47,7 @@ pub struct World {
     pub kinds: SparseSet<UnitKind>,
     pub buildings: SparseSet<Building>,
     pub construction: SparseSet<Construction>,
+    pub upgrades: SparseSet<ActiveUpgrade>,
     pub healths: SparseSet<Health>,
     pub radii: SparseSet<Radius>,
     pub formation_members: SparseSet<FormationId>,
@@ -81,6 +82,7 @@ impl World {
             kinds: SparseSet::new(),
             buildings: SparseSet::new(),
             construction: SparseSet::new(),
+            upgrades: SparseSet::new(),
             healths: SparseSet::new(),
             radii: SparseSet::new(),
             formation_members: SparseSet::new(),
@@ -147,7 +149,10 @@ impl World {
         self.positions.insert(e, pos);
         self.prev_positions.insert(e, PrevPosition(pos));
         self.owners.insert(e, Owner(owner));
-        self.buildings.insert(e, Building { kind, origin, width: fw, depth: fd });
+        self.buildings.insert(
+            e,
+            Building { kind, origin, width: fw, depth: fd, machine_gun: false },
+        );
         self.construction.insert(e, c);
         self.healths.insert(e, Health { current: c.start_hp, max: def.max_hp });
         self.radii.insert(e, Radius(radius));
@@ -156,6 +161,29 @@ impl World {
         self.invalidate_paths_crossing(origin, fw, fd);
         self.fog.reveal_for(owner, &self.map, pos, def.construction_vision);
         Some(e)
+    }
+
+    /// True if `e` is a completed, alive building eligible to start installing `upgrade`.
+    pub fn can_start_upgrade(&self, e: Entity, upgrade: BuildingUpgrade) -> bool {
+        if !self.entities.is_alive(e)
+            || self.construction.get(e).is_some()
+            || self.upgrades.get(e).is_some()
+        {
+            return false;
+        }
+        let Some(b) = self.buildings.get(e) else {
+            return false;
+        };
+        upgrade.supports(b.kind) && !b.has_upgrade(upgrade)
+    }
+
+    /// Begins installing `upgrade` on `e` if eligible.
+    pub fn start_upgrade(&mut self, e: Entity, upgrade: BuildingUpgrade) -> bool {
+        if !self.can_start_upgrade(e, upgrade) {
+            return false;
+        }
+        self.upgrades.insert(e, ActiveUpgrade::new(upgrade));
+        true
     }
 
     fn invalidate_paths_crossing(&mut self, origin: TileCoord, width: u32, depth: u32) {
@@ -209,6 +237,7 @@ impl World {
                 self.map.unblock_rect(b.origin, b.width, b.depth);
             }
             self.construction.remove(e);
+            self.upgrades.remove(e);
             self.positions.remove(e);
             self.prev_positions.remove(e);
             self.facings.remove(e);
