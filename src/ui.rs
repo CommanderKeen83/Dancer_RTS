@@ -1,6 +1,6 @@
 use sola_raylib::prelude::*;
 
-use crate::config::TICK_DURATION;
+use crate::config::{LOCAL_PLAYER, TICK_DURATION};
 use crate::input::FrameInput;
 use crate::render::units::owner_color_by_id;
 use crate::selection::DRAG_THRESHOLD;
@@ -8,6 +8,7 @@ use crate::sim::{
     components::{AnchorPhase, Weapon},
     defs::{BuildingUpgrade, EntityKind},
     ecs::Entity,
+    export_zone::HelicopterPhase,
     formation::{selection_formation, FormationKind},
     World,
 };
@@ -682,6 +683,13 @@ struct BuildMenuState {
     pressed: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CargoHudStatus {
+    Countdown(u32),
+    Inbound(u32),
+    Pickup,
+}
+
 pub struct Ui {
     slide: f32,                 // 0..1 linear progress
     hide_timer: f32,
@@ -707,6 +715,9 @@ pub struct Ui {
     pressed_action: Option<usize>,
     map_hold: Option<MapHold>,
     build_menu: Option<BuildMenuState>,
+    local_credits: u32,
+    recent_payout: Option<u32>,
+    cargo_status: Option<CargoHudStatus>,
 }
 
 impl Ui {
@@ -736,6 +747,9 @@ impl Ui {
             pressed_action: None,
             map_hold: None,
             build_menu: None,
+            local_credits: 0,
+            recent_payout: None,
+            cargo_status: None,
         }
     }
 
@@ -868,6 +882,16 @@ impl Ui {
     ) {
         let suppressed = pending_order.is_some();
         self.pending_order = pending_order;
+        self.local_credits = world.credits(LOCAL_PLAYER);
+        self.recent_payout = world.cargo_helicopter.last_local_payout.map(|(amt, _)| amt);
+        self.cargo_status = world.export_zone.map(|_| {
+            let secs = world.cargo_helicopter.secs_until_pickup().ceil() as u32;
+            match world.cargo_helicopter.active.map(|h| h.phase) {
+                Some(HelicopterPhase::Inbound { .. }) => CargoHudStatus::Inbound(secs),
+                Some(HelicopterPhase::Hovering { .. }) => CargoHudStatus::Pickup,
+                Some(HelicopterPhase::Outbound { .. }) | None => CargoHudStatus::Countdown(secs),
+            }
+        });
         if suppressed {
             self.map_hold = None;
             self.build_menu = None;
@@ -1216,9 +1240,18 @@ impl Ui {
     }
 
     pub fn draw(&self, d: &mut RaylibDrawHandle, win: Vector2, mouse: Vector2) {
+        let hud_scale = (win.y as i32 / REF_HEIGHT).max(1);
+        draw_economy_hud(
+            d,
+            win,
+            hud_scale,
+            self.local_credits,
+            self.recent_payout,
+            self.cargo_status,
+        );
+
         if let Some(order) = self.pending_order {
-            let scale = (win.y as i32 / REF_HEIGHT).max(1);
-            draw_order_cursor(d, mouse, scale, order, self.shift_queuing, self.build_preview_valid);
+            draw_order_cursor(d, mouse, hud_scale, order, self.shift_queuing, self.build_preview_valid);
         }
 
         if self.slide <= 0.0 {
@@ -1905,6 +1938,86 @@ fn draw_order_cursor(
     let ly = cy - fs / 2;
     d.draw_text(&label, lx + scale, ly + scale, fs, Color::new(10, 12, 16, 200));
     d.draw_text(&label, lx, ly, fs, color);
+}
+
+fn format_mm_ss(total_secs: u32) -> String {
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins}:{secs:02}")
+}
+
+fn draw_economy_hud(
+    d: &mut RaylibDrawHandle,
+    win: Vector2,
+    scale: i32,
+    credits: u32,
+    recent_payout: Option<u32>,
+    cargo_status: Option<CargoHudStatus>,
+) {
+    let margin = 6 * scale;
+    let pad_x = 6 * scale;
+    let pad_y = 4 * scale;
+    let fs_main = 8 * scale;
+    let fs_sub = 6 * scale;
+    let row_gap = 3 * scale;
+
+    let credits_text = format!("$ {credits}");
+    let payout_text = recent_payout.map(|amt| format!("+{amt}"));
+    let (cargo_text, cargo_color) = match cargo_status {
+        Some(CargoHudStatus::Countdown(secs)) => (
+            Some(format!("CARGO {}", format_mm_ss(secs))),
+            Color::new(190, 202, 218, 255),
+        ),
+        Some(CargoHudStatus::Inbound(secs)) => (
+            Some(format!("CARGO INBOUND {}", format_mm_ss(secs))),
+            Color::new(248, 198, 52, 255),
+        ),
+        Some(CargoHudStatus::Pickup) => (
+            Some("CARGO PICKUP".to_string()),
+            Color::new(255, 232, 110, 255),
+        ),
+        None => (None, Color::WHITE),
+    };
+
+    let credits_w = d.measure_text(&credits_text, fs_main);
+    let payout_w = payout_text
+        .as_deref()
+        .map_or(0, |t| 4 * scale + d.measure_text(t, fs_sub));
+    let row1_w = credits_w + payout_w;
+    let row2_w = cargo_text
+        .as_deref()
+        .map_or(0, |t| d.measure_text(t, fs_sub));
+
+    let box_w = row1_w.max(row2_w).max(66 * scale) + pad_x * 2;
+    let box_h = if cargo_text.is_some() {
+        pad_y * 2 + fs_main + row_gap + fs_sub
+    } else {
+        pad_y * 2 + fs_main
+    };
+
+    let x = (win.x as i32 - margin - box_w).max(margin);
+    let y = margin;
+
+    d.draw_rectangle(x, y, box_w, box_h, Color::new(24, 28, 36, 232));
+    d.draw_rectangle(x, y, box_w, scale, Color::new(245, 190, 44, 235));
+    d.draw_rectangle_lines(x, y, box_w, box_h, Color::new(70, 80, 96, 255));
+
+    let tx = x + pad_x;
+    let ty = y + pad_y;
+    d.draw_text(&credits_text, tx, ty, fs_main, Color::new(248, 204, 68, 255));
+    if let Some(ref pt) = payout_text {
+        d.draw_text(
+            pt,
+            tx + credits_w + 4 * scale,
+            ty + (fs_main - fs_sub) / 2,
+            fs_sub,
+            Color::new(118, 240, 145, 255),
+        );
+    }
+
+    if let Some(ref ct) = cargo_text {
+        d.draw_text(ct, tx, ty + fs_main + row_gap, fs_sub, cargo_color);
+    }
 }
 
 #[cfg(test)]
@@ -3351,6 +3464,42 @@ mod tests {
             ..FrameInput::default()
         };
         assert_eq!(ui.handle_input(&mut a_press2), Some(UiAction::Attack));
+    }
+
+    #[test]
+    fn economy_hud_tracks_credits_payout_and_cargo_helicopter_phases() {
+        use crate::sim::export_zone::{
+            HELICOPTER_INTERVAL_TICKS, HELICOPTER_LAUNCH_LEAD_TICKS,
+        };
+        use crate::sim::Sim;
+
+        let mut sim = Sim::new();
+        let zone = sim.world.export_zone.expect("default ExportZone exists");
+        sim.world.spawn_unit(UnitKind::MediumTank, zone.center, LOCAL_PLAYER);
+
+        let mut ui = Ui::new();
+        ui.update(1.0 / 60.0, &[], &sim.world, false, None);
+        assert_eq!(ui.local_credits, 0);
+        assert_eq!(ui.recent_payout, None);
+        assert_eq!(ui.cargo_status, Some(CargoHudStatus::Countdown(60)));
+
+        // Advance to inbound launch
+        let launch_tick = HELICOPTER_INTERVAL_TICKS - HELICOPTER_LAUNCH_LEAD_TICKS;
+        for _ in 0..launch_tick {
+            sim.tick();
+        }
+        ui.update(1.0 / 60.0, &[], &sim.world, false, None);
+        assert!(matches!(ui.cargo_status, Some(CargoHudStatus::Inbound(_))));
+
+        // Advance to pickup tick (1 minute)
+        for _ in launch_tick..HELICOPTER_INTERVAL_TICKS {
+            sim.tick();
+        }
+        ui.update(1.0 / 60.0, &[], &sim.world, false, None);
+        let expected = UnitKind::MediumTank.def().export_value;
+        assert_eq!(ui.local_credits, expected);
+        assert_eq!(ui.recent_payout, Some(expected));
+        assert_eq!(ui.cargo_status, Some(CargoHudStatus::Pickup));
     }
 }
 

@@ -20,7 +20,7 @@ use buildings::{
     draw_build_preview, draw_buildings, draw_radar_blips, draw_rally_points, BuildPreview,
 };
 use camera::{GameCamera, PickRay};
-use export_zone::draw_export_zone;
+use export_zone::{draw_cargo_helicopter, draw_export_zone};
 use portrait::PortraitSet;
 use projectiles::draw_projectiles;
 use target::{LowResTarget, Viewport};
@@ -140,6 +140,7 @@ impl Renderer {
                 draw_attack_ranges(&mut d3, &sim.world, alpha, selection);
             }
             draw_projectiles(&mut d3, &sim.world, alpha);
+            draw_cargo_helicopter(&mut d3, &sim.world, alpha);
             if let Some(preview) = build_preview {
                 draw_build_preview(&mut d3, &sim.world, preview);
             }

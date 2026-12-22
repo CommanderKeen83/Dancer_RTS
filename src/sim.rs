@@ -19,7 +19,7 @@ use commands::Command;
 use components::*;
 use defs::{BuildingKind, BuildingUpgrade, EntityKind, UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
-use export_zone::ExportZone;
+use export_zone::{CargoHelicopterState, ExportZone};
 use fog::FogOfWar;
 use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
 use map::{Map, TileCoord};
@@ -33,6 +33,8 @@ pub struct World {
     pub map: Map,
     pub fog: FogOfWar,
     pub export_zone: Option<ExportZone>,
+    pub cargo_helicopter: CargoHelicopterState,
+    pub credits: BTreeMap<u8, u32>,
     pub entities: Entities,
     pub positions: SparseSet<Position>,
     pub prev_positions: SparseSet<PrevPosition>,
@@ -71,6 +73,8 @@ impl World {
             map,
             fog,
             export_zone,
+            cargo_helicopter: CargoHelicopterState::new(),
+            credits: BTreeMap::new(),
             entities: Entities::new(),
             positions: SparseSet::new(),
             prev_positions: SparseSet::new(),
@@ -394,6 +398,20 @@ impl World {
             && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Mobile)
     }
 
+    /// Current credit balance for `player` (defaults to 0).
+    pub fn credits(&self, player: u8) -> u32 {
+        self.credits.get(&player).copied().unwrap_or(0)
+    }
+
+    /// Credits `amount` to `player`'s balance.
+    pub fn add_credits(&mut self, player: u8, amount: u32) {
+        if amount == 0 {
+            return;
+        }
+        let entry = self.credits.entry(player).or_insert(0);
+        *entry = entry.saturating_add(amount);
+    }
+
     /// True if `pos` lies inside the shared Export Zone.
     #[allow(dead_code)]
     pub fn is_in_export_zone(&self, pos: Position) -> bool {
@@ -695,6 +713,7 @@ impl Sim {
         movement::snapshot_facings(&mut self.world);
         formation_sys::snapshot_anchors(&mut self.world);
         combat::snapshot_projectiles(&mut self.world);
+        export_zone::snapshot_helicopter(&mut self.world);
         construction::update_construction(&mut self.world);
         combat::update_combat(&mut self.world);
         routing::assign_paths(&mut self.world);
@@ -703,6 +722,7 @@ impl Sim {
         separation::separation(&mut self.world);
         combat::update_projectiles(&mut self.world);
         cleanup::cleanup(&mut self.world);
+        export_zone::update_helicopter(&mut self.world);
         fog_sys::update_fog(&mut self.world);
 
         self.tick_count += 1;

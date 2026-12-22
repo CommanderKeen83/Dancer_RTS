@@ -46,6 +46,7 @@ pub struct UnitDef {
     pub vision_range: f32,       // fog-of-war sight radius in world units
     pub turn_speed: Option<f32>, // radians per second; None for agile units that don't rotate
     pub anchor_time: Option<f32>,// seconds to deploy ground anchors before firing; None if mobile-firing
+    pub export_value: u32,       // credits earned when collected by the cargo helicopter in the Export Zone
     pub weapon: Option<WeaponDef>,
 }
 
@@ -82,6 +83,7 @@ impl UnitKind {
                 vision_range: 15.0,
                 turn_speed: None,
                 anchor_time: None,
+                export_value: 75,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::MachineGunBullet,
                     damage: 1,
@@ -108,6 +110,7 @@ impl UnitKind {
                 vision_range: 11.0,
                 turn_speed: Some(7.0),
                 anchor_time: None,
+                export_value: 180,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::Rocket,
                     damage: 35,
@@ -134,6 +137,7 @@ impl UnitKind {
                 vision_range: 10.0,
                 turn_speed: None,
                 anchor_time: None,
+                export_value: 100,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::MachineGunBullet,
                     damage: 2,
@@ -160,6 +164,7 @@ impl UnitKind {
                 vision_range: 11.0,
                 turn_speed: Some(8.0),
                 anchor_time: None,
+                export_value: 200,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::LightShell,
                     damage: 35,
@@ -186,6 +191,7 @@ impl UnitKind {
                 vision_range: 10.0,
                 turn_speed: Some(2.5),
                 anchor_time: Some(5.0),
+                export_value: 400,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::ArtilleryShell,
                     damage: 150,
@@ -212,6 +218,7 @@ impl UnitKind {
                 vision_range: 11.5,
                 turn_speed: Some(5.5),
                 anchor_time: None,
+                export_value: 320,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::MediumShell,
                     damage: 65,
@@ -238,6 +245,7 @@ impl UnitKind {
                 vision_range: 12.0,
                 turn_speed: Some(4.0),
                 anchor_time: None,
+                export_value: 550,
                 weapon: Some(WeaponDef {
                     projectile: ProjectileKind::HeavyShell,
                     damage: 120,
@@ -522,6 +530,7 @@ mod tests {
                 d.name
             );
             assert!(d.max_hp > 0 && d.speed > 0.0 && d.vision_range > 0.0, "{}", d.name);
+            assert!(d.export_value > 0, "{}", d.name);
             assert!(d.turn_speed.is_none_or(|ts| ts > 0.0), "{}", d.name);
             assert!(d.anchor_time.is_none_or(|t| t > 0.0), "{}", d.name);
             if let Some(w) = d.weapon {
