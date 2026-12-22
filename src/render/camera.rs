@@ -6,11 +6,12 @@ use crate::sim::map::Map;
 
 const PITCH_DEG: f32 = 58.0;   // angle down from horizontal, TA-like steep view
 const FOV_Y: f32 = 45.0;
-const MIN_DIST: f32 = 8.0;
-const MAX_DIST: f32 = 60.0;
+const MIN_DIST: f32 = 4.0;
+const BASE_MAX_DIST: f32 = 180.0;
 const PAN_SPEED: f32 = 1.2;    // world units per second, per unit of distance
-const ZOOM_STEP: f32 = 3.0;    // distance change per scroll notch
+const ZOOM_FACTOR: f32 = 1.15; // distance multiplier per scroll notch (~15% per notch)
 const ZOOM_SMOOTH: f32 = 10.0; // higher = snappier
+const MIN_TERRAIN_CLEARANCE: f32 = 1.5; // keep camera above hills behind focus when zoomed in
 // How far from screen center (in NDC, 0..1) a map edge may stop at the pan limit.
 // 0.65 leaves 17.5% of the viewport showing the map on both top and bottom edges.
 const MAX_EDGE_NDC: f32 = 0.65;
@@ -32,10 +33,30 @@ impl GameCamera {
         }
     }
 
+    /// Maximum zoom-out distance for `map`: at least `BASE_MAX_DIST`, expanding on
+    /// larger maps so the camera can pull back far enough to survey the whole map.
+    pub fn max_dist_for_map(map: &Map) -> f32 {
+        let fit_depth = map.world_depth() * 1.25;
+        let fit_width = map.world_width() * 0.9;
+        BASE_MAX_DIST.max(fit_depth).max(fit_width)
+    }
+
+    /// Returns `(near, far)` clip plane distances tailored to the current zoom level.
+    /// Raising `near` when zoomed far out preserves depth-buffer precision (avoiding
+    /// z-fighting on ground overlays), while raising `far` prevents clipping huge maps.
+    pub fn clip_planes(&self) -> (f64, f64) {
+        let near = (self.distance * 0.05).clamp(0.1, 20.0) as f64;
+        let far = (self.distance * 3.0).max(1000.0) as f64;
+        (near, far)
+    }
+
     pub fn update(&mut self, dt: f32, input: &FrameInput, map: &Map) {
-        // Zoom: scroll changes the target, the actual distance eases toward it
-        self.target_distance = (self.target_distance - input.scroll * ZOOM_STEP)
-            .clamp(MIN_DIST, MAX_DIST);
+        // Zoom: proportional per scroll notch so close-up control is fine and far zoom-out is fast
+        let max_dist = Self::max_dist_for_map(map);
+        if input.scroll != 0.0 {
+            self.target_distance *= ZOOM_FACTOR.powf(-input.scroll);
+        }
+        self.target_distance = self.target_distance.clamp(MIN_DIST, max_dist);
         let t = 1.0 - (-ZOOM_SMOOTH * dt).exp(); // frame-rate independent easing
         self.distance += (self.target_distance - self.distance) * t;
 
@@ -48,7 +69,15 @@ impl GameCamera {
         self.focus.z += dz * speed;
 
         self.clamp_to_map(map);
-        let target_y = map.height_at(self.focus.x, self.focus.z);
+
+        let pitch = PITCH_DEG.to_radians();
+        let cam_horizontal = self.distance * pitch.cos();
+        let cam_height = self.distance * pitch.sin();
+        let cam_x = self.focus.x + sin_y * cam_horizontal;
+        let cam_z = self.focus.z + cos_y * cam_horizontal;
+        let ground_at_focus = map.height_at(self.focus.x, self.focus.z);
+        let ground_under_cam = map.height_at(cam_x, cam_z);
+        let target_y = ground_at_focus.max(ground_under_cam + MIN_TERRAIN_CLEARANCE - cam_height);
         self.focus.y += (target_y - self.focus.y) * t;
     }
 
@@ -184,12 +213,13 @@ fn normalize(a: Vector3) -> Vector3 {
 mod tests {
     use super::*;
     use crate::sim::map::generate::test_map;
+    use crate::sim::map::terrain::TerrainKind;
 
     #[test]
     fn ray_and_project_are_inverses() {
         let w = INTERNAL_WIDTH as f32;
         let h = INTERNAL_HEIGHT as f32;
-        for dist in [MIN_DIST, 30.0, MAX_DIST] {
+        for dist in [MIN_DIST, 30.0, BASE_MAX_DIST] {
             let mut cam = GameCamera::new();
             cam.set_view(Vector3::new(3.0, 0.0, -4.0), dist);
             for px in [
@@ -225,7 +255,7 @@ mod tests {
         let h = INTERNAL_HEIGHT as f32;
         let expected_px = (1.0 - MAX_EDGE_NDC) * 0.5 * h;
 
-        for dist in [MIN_DIST, 30.0, MAX_DIST] {
+        for dist in [MIN_DIST, 30.0, BASE_MAX_DIST] {
             // Pan far north (up)
             let mut cam_north = GameCamera::new();
             cam_north.distance = dist;
@@ -270,7 +300,7 @@ mod tests {
             (Vector3::new(10_000.0, 0.0, 10_000.0), Vector3::new(map.max_x(), 0.0, map.max_z())),
         ];
 
-        for dist in [MIN_DIST, 30.0, MAX_DIST] {
+        for dist in [MIN_DIST, 30.0, BASE_MAX_DIST] {
             for (extreme_focus, map_corner) in corners {
                 let mut cam = GameCamera::new();
                 cam.distance = dist;
@@ -287,5 +317,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn zoom_reaches_closer_min_and_expanded_max_for_large_maps() {
+        let small = test_map();
+        let large = Map::from_tiles(256, 256, vec![TerrainKind::Grass; 256 * 256]);
+        let large_max = GameCamera::max_dist_for_map(&large);
+        assert!(large_max > BASE_MAX_DIST, "large maps should allow zooming out beyond BASE_MAX_DIST");
+
+        let mut cam = GameCamera::new();
+        let mut scroll_in = FrameInput::default();
+        scroll_in.scroll = 1.0;
+        for _ in 0..40 {
+            cam.update(0.1, &scroll_in, &small);
+        }
+        assert!((cam.target_distance - MIN_DIST).abs() < 1e-4);
+        assert!((cam.distance - MIN_DIST).abs() < 0.1);
+
+        let mut scroll_out = FrameInput::default();
+        scroll_out.scroll = -1.0;
+        for _ in 0..60 {
+            cam.update(0.1, &scroll_out, &large);
+        }
+        assert!((cam.target_distance - large_max).abs() < 1e-3);
+        assert!((cam.distance - large_max).abs() < 1.0);
+    }
+
+    #[test]
+    fn zoom_steps_scale_proportionally_with_distance() {
+        let map = test_map();
+        let mut near_cam = GameCamera::new();
+        near_cam.set_view(Vector3::zero(), 6.0);
+        let mut far_cam = GameCamera::new();
+        far_cam.set_view(Vector3::zero(), 100.0);
+
+        let mut scroll_out = FrameInput::default();
+        scroll_out.scroll = -1.0;
+        near_cam.update(0.016, &scroll_out, &map);
+        far_cam.update(0.016, &scroll_out, &map);
+
+        let near_delta = near_cam.target_distance - 6.0;
+        let far_delta = far_cam.target_distance - 100.0;
+        assert!(near_delta < 1.5, "close-up scroll notch should be fine-grained, got {near_delta}");
+        assert!(far_delta > 10.0, "far scroll notch should cover ground quickly, got {far_delta}");
+    }
+
+    #[test]
+    fn close_zoom_keeps_camera_above_tall_hill_south_of_focus() {
+        // 16x16 map where the southern half (z >= 8) is a tall 8-unit plateau
+        let size = 16u32;
+        let mut heights = vec![0.0_f32; (size * size) as usize];
+        for z in 8..size {
+            for x in 0..size {
+                heights[(z * size + x) as usize] = 8.0;
+            }
+        }
+        let map = Map::from_tiles_and_heights(
+            size,
+            size,
+            vec![TerrainKind::Grass; (size * size) as usize],
+            heights,
+        );
+
+        let mut cam = GameCamera::new();
+        // Focus just north of the cliff so the camera eye sits over the 8-unit plateau
+        cam.set_view(Vector3::new(0.0, 0.0, -0.5), MIN_DIST);
+        let idle = FrameInput::default();
+        for _ in 0..40 {
+            cam.update(0.05, &idle, &map);
+        }
+
+        let raylib_cam = cam.to_raylib();
+        let terrain_under_eye = map.height_at(raylib_cam.position.x, raylib_cam.position.z);
+        assert!(
+            raylib_cam.position.y >= terrain_under_eye + MIN_TERRAIN_CLEARANCE - 0.1,
+            "camera eye y={} dipped too close to terrain height={} under eye",
+            raylib_cam.position.y,
+            terrain_under_eye
+        );
+    }
+
+    #[test]
+    fn clip_planes_scale_with_zoom_distance() {
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::zero(), MIN_DIST);
+        let (near_close, far_close) = cam.clip_planes();
+        assert!(near_close >= 0.1 && near_close < 1.0);
+        assert!(far_close >= 1000.0);
+
+        cam.set_view(Vector3::zero(), 500.0);
+        let (near_far, far_far) = cam.clip_planes();
+        assert!(near_far > near_close);
+        assert!(far_far >= 1500.0);
     }
 }

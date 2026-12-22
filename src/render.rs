@@ -7,6 +7,7 @@ pub mod target;
 pub mod terrain;
 pub mod units;
 
+use sola_raylib::ffi;
 use sola_raylib::prelude::*;
 
 use crate::config::*;
@@ -116,6 +117,12 @@ impl Renderer {
         let mut d = rl.begin_drawing(thread);
 
         // Pass 1: 3D scene into the low-res texture
+        let (clip_near, clip_far) = self.camera.clip_planes();
+        let (prev_near, prev_far) = unsafe {
+            let prev = (ffi::rlGetCullDistanceNear(), ffi::rlGetCullDistanceFar());
+            ffi::rlSetClipPlanes(clip_near, clip_far);
+            prev
+        };
         {
             let mut t = d.begin_texture_mode(thread, &mut self.target.texture);
             t.clear_background(Color::new(20, 24, 32, 255));
@@ -133,6 +140,9 @@ impl Renderer {
             if let Some(preview) = build_preview {
                 draw_build_preview(&mut d3, &sim.world, preview);
             }
+        }
+        unsafe {
+            ffi::rlSetClipPlanes(prev_near, prev_far);
         }
 
         // Pass 1b: portrait textures, only while the panel is on screen
