@@ -25,10 +25,10 @@ fn style(kind: ProjectileKind) -> ShellStyle {
     match kind {
         ProjectileKind::MachineGunBullet => ShellStyle {
             core: (0.06, 0.06, 0.16),
-            trail_hot: (255, 240, 125),  // bright tracer gold-yellow
-            trail_tail: (225, 168, 48),
+            trail_hot: (255, 240, 80),   // bright tracer yellow (low damage)
+            trail_tail: (235, 190, 36),
             trail_length: 1.4,
-            trail_width: 0.055,
+            trail_width: 0.07,
         },
         ProjectileKind::Rocket => ShellStyle {
             core: (0.09, 0.09, 0.28),    // slender dark barrage rocket

@@ -160,7 +160,7 @@ pub fn update_combat(w: &mut World) {
                     w.attack_targets.remove(e);
                     w.move_targets.remove(e);
                     w.paths.remove(e);
-                    if can_fire && retaliating {
+                    if can_fire && (retaliating || w.buildings.get(e).is_some()) {
                         try_idle_engage(w, e, pos, owner, weapon_def, ready);
                     }
                     continue;
@@ -754,8 +754,9 @@ mod tests {
         let far_enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -4.5 }, 1);
         let nearby_ally = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -5.5, z: -9.7 }, 0);
         let far_ally = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -12.5 }, 0);
-        // Disarm the enemy HeavyTank and ally MediumTank so only our player HeavyTank shoots
+        // Disarm the other nearby units so only our player HeavyTank shoots
         sim.world.weapons.remove(primary);
+        sim.world.weapons.remove(nearby_enemy);
         sim.world.weapons.remove(nearby_ally);
 
         let primary_hp0 = sim.world.healths.get(primary).unwrap().current;
@@ -1531,6 +1532,211 @@ mod tests {
         assert!(
             !sim.world.entities.is_alive(mlrs),
             "fragile RocketLauncher (80 HP) should be destroyed by a single Heavy Tank shell (120 dmg)"
+        );
+    }
+
+    #[test]
+    fn soldiers_and_scouts_chase_into_short_range_and_fire_machine_gun_bullets() {
+        for kind in [UnitKind::Soldier, UnitKind::Scout] {
+            let mut sim = empty_sim();
+            let wpn = kind.def().weapon.expect("infantry machine gun");
+            let start = Position { x: -13.5, z: -8.5 };
+            // 7.5 units east: inside LightTank range (8.0), but outside Soldier/Scout short range
+            let enemy_pos = Position { x: -6.0, z: -8.5 };
+            let unit = sim.world.spawn_unit(kind, start, 0);
+            let enemy = sim.world.spawn_unit(UnitKind::HeavyTank, enemy_pos, 1);
+            sim.world.weapons.remove(enemy);
+            let enemy_hp0 = sim.world.healths.get(enemy).unwrap().current;
+
+            sim.push_command(Command::AttackUnit { units: vec![unit], target: enemy });
+
+            // First tick: still out of short range, so must chase instead of firing
+            sim.tick();
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "{kind:?} should not fire from 7.5 units away (range={})",
+                wpn.range
+            );
+            assert!(
+                sim.world.move_targets.get(unit).is_some(),
+                "{kind:?} should chase out-of-range enemy"
+            );
+
+            // Advance until first shot is fired
+            let mut first_proj_kind = None;
+            let mut fire_dist = 0.0;
+            for _ in 0..80 {
+                sim.tick();
+                if let Some(p) = sim.world.projectiles.first() {
+                    first_proj_kind = Some(p.kind);
+                    fire_dist = dist(*sim.world.positions.get(unit).unwrap(), enemy_pos);
+                    break;
+                }
+            }
+            assert_eq!(
+                first_proj_kind,
+                Some(ProjectileKind::MachineGunBullet),
+                "{kind:?} should fire MachineGunBullet once within short range"
+            );
+            assert!(
+                fire_dist <= wpn.range,
+                "{kind:?} fired from {fire_dist}, outside its short range {}",
+                wpn.range
+            );
+            assert!(
+                sim.world.move_targets.get(unit).is_none(),
+                "{kind:?} should stop advancing once within weapon range"
+            );
+
+            // Run a few more ticks so multiple low-damage bullets land
+            for _ in 0..25 {
+                sim.tick();
+            }
+            let dmg_dealt = enemy_hp0 - sim.world.healths.get(enemy).unwrap().current;
+            assert!(
+                dmg_dealt >= wpn.damage * 2 && dmg_dealt < 35,
+                "{kind:?} should deal low cumulative machine gun damage over ~1.25s (dealt {dmg_dealt})"
+            );
+        }
+    }
+
+    #[test]
+    fn soldiers_and_scouts_can_attack_ground_and_retaliate_when_damaged() {
+        for kind in [UnitKind::Soldier, UnitKind::Scout] {
+            let mut sim = empty_sim();
+            let start = Position { x: -10.5, z: -8.5 };
+            let enemy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -7.5, z: -8.5 }, 1);
+            sim.world.weapons.remove(enemy);
+            let unit = sim.world.spawn_unit(kind, start, 0);
+
+            // 1. Holds fire by default even when enemy is inside short range (3.0 units)
+            for _ in 0..15 {
+                sim.tick();
+                assert!(
+                    sim.world.projectiles.is_empty(),
+                    "{kind:?} should hold fire until commanded or damaged"
+                );
+            }
+
+            // 2. Taking damage triggers retaliatory machine-gun fire
+            sim.push_command(Command::DebugDamage { units: vec![unit], amount: 1 });
+            sim.tick();
+            assert_eq!(sim.world.projectiles.len(), 1, "{kind:?} should retaliate when damaged");
+            assert_eq!(sim.world.projectiles[0].kind, ProjectileKind::MachineGunBullet);
+
+            // 3. Explicit AttackGround fires MachineGunBullet at a ground position in range
+            let mut sim2 = empty_sim();
+            let unit2 = sim2.world.spawn_unit(kind, start, 0);
+            let ground = Position { x: -7.5, z: -8.5 };
+            sim2.push_command(Command::AttackGround { units: vec![unit2], target: ground });
+            sim2.tick();
+            assert_eq!(sim2.world.projectiles.len(), 1, "{kind:?} should fire on AttackGround");
+            assert_eq!(sim2.world.projectiles[0].kind, ProjectileKind::MachineGunBullet);
+        }
+    }
+
+    #[test]
+    fn turret_auto_fires_when_completed_and_respects_manual_target_orders() {
+        use crate::sim::map::TileCoord;
+
+        let mut sim = empty_sim();
+        sim.world.map = Map::from_tiles(30, 30, vec![TerrainKind::Grass; 900]);
+        sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
+
+        let turret = sim
+            .world
+            .spawn_building(BuildingKind::Turret, TileCoord { x: 14, z: 14 }, 0)
+            .expect("turret spawns");
+        let tpos = *sim.world.positions.get(turret).unwrap();
+
+        // Near enemy 4 units east (aligned with initial facing), far enemy 8 units north
+        let near_enemy = sim.world.spawn_unit(
+            UnitKind::HeavyTank,
+            Position { x: tpos.x + 4.0, z: tpos.z },
+            1,
+        );
+        let far_enemy = sim.world.spawn_unit(
+            UnitKind::HeavyTank,
+            Position { x: tpos.x, z: tpos.z - 8.0 },
+            1,
+        );
+        sim.world.weapons.remove(near_enemy);
+        sim.world.weapons.remove(far_enemy);
+
+        // 1. While under construction: turret cannot fire or accept manual Attack commands
+        assert!(!sim.world.can_fire(turret));
+        sim.push_command(Command::AttackUnit { units: vec![turret], target: far_enemy });
+        for _ in 0..10 {
+            sim.tick();
+            assert!(sim.world.projectiles.is_empty(), "unfinished Turret must not fire");
+        }
+        assert!(sim.world.attack_targets.get(turret).is_none());
+
+        // 2. Once completed: turret automatically fires at the nearest visible enemy in range (near_enemy)
+        sim.world.construction.remove(turret);
+        assert!(sim.world.can_fire(turret));
+        let near_hp0 = sim.world.healths.get(near_enemy).unwrap().current;
+        let far_hp0 = sim.world.healths.get(far_enemy).unwrap().current;
+
+        for _ in 0..20 {
+            sim.tick();
+        }
+        assert!(
+            sim.world.healths.get(near_enemy).unwrap().current < near_hp0,
+            "completed Turret should automatically fire at nearest enemy in range"
+        );
+        assert_eq!(
+            sim.world.healths.get(far_enemy).unwrap().current,
+            far_hp0,
+            "auto-fire should engage the closer enemy first"
+        );
+
+        // 3. Manual AttackUnit order overrides auto-fire and rotates to engage the chosen enemy (far_enemy)
+        sim.world.weapons.get_mut(turret).unwrap().cooldown_ticks = 0;
+        let near_hp_before_manual = sim.world.healths.get(near_enemy).unwrap().current;
+        sim.push_command(Command::AttackUnit { units: vec![turret], target: far_enemy });
+        for _ in 0..30 {
+            sim.tick();
+        }
+        assert!(
+            sim.world.healths.get(far_enemy).unwrap().current < far_hp0,
+            "Turret should rotate and fire at the manually chosen enemy"
+        );
+        assert_eq!(
+            sim.world.healths.get(near_enemy).unwrap().current,
+            near_hp_before_manual,
+            "Turret should stay focused on the manually chosen enemy rather than near_enemy"
+        );
+
+        // 4. CancelAttack clears the manual order and immediately returns to auto-firing at near_enemy
+        sim.push_command(Command::CancelAttack { units: vec![turret] });
+        sim.world.weapons.get_mut(turret).unwrap().cooldown_ticks = 0;
+        for _ in 0..30 {
+            sim.tick();
+        }
+        assert!(sim.world.attack_targets.get(turret).is_none());
+        assert!(
+            sim.world.healths.get(near_enemy).unwrap().current < near_hp_before_manual,
+            "after CancelAttack, Turret should resume auto-firing at nearest enemy"
+        );
+
+        // 5. Destroying a manually targeted enemy also returns the Turret to auto-firing seamlessly
+        sim.world.healths.get_mut(far_enemy).unwrap().current = 1;
+        sim.world.weapons.get_mut(turret).unwrap().cooldown_ticks = 0;
+        sim.push_command(Command::AttackUnit { units: vec![turret], target: far_enemy });
+        for _ in 0..30 {
+            sim.tick();
+        }
+        assert!(!sim.world.entities.is_alive(far_enemy), "manual target should be destroyed");
+        assert!(sim.world.attack_targets.get(turret).is_none());
+        let near_hp_after_kill = sim.world.healths.get(near_enemy).unwrap().current;
+        sim.world.weapons.get_mut(turret).unwrap().cooldown_ticks = 0;
+        for _ in 0..30 {
+            sim.tick();
+        }
+        assert!(
+            sim.world.healths.get(near_enemy).unwrap().current < near_hp_after_kill,
+            "Turret should automatically resume firing at remaining enemies after manual target dies"
         );
     }
 }

@@ -150,6 +150,15 @@ impl World {
         let e = self.entities.create();
         self.positions.insert(e, pos);
         self.prev_positions.insert(e, PrevPosition(pos));
+        if let Some(turn_speed) = def.turn_speed {
+            let initial = Facing(if owner == 1 { -FRAC_PI_2 } else { FRAC_PI_2 });
+            self.facings.insert(e, initial);
+            self.prev_facings.insert(e, PrevFacing(initial));
+            self.turn_speeds.insert(e, TurnSpeed(turn_speed));
+        }
+        if let Some(weapon_def) = def.weapon {
+            self.weapons.insert(e, Weapon::new(weapon_def));
+        }
         self.owners.insert(e, Owner(owner));
         self.buildings.insert(
             e,
@@ -380,9 +389,11 @@ impl World {
             && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Mobile)
     }
 
-    /// True if `e` has a weapon with remaining ammunition and (if deployable) is currently anchored.
+    /// True if `e` is not under construction, has a weapon with remaining ammunition, and
+    /// (if deployable) is currently anchored.
     pub fn can_fire(&self, e: Entity) -> bool {
-        self.weapons.get(e).is_some_and(Weapon::has_ammo)
+        self.construction.get(e).is_none()
+            && self.weapons.get(e).is_some_and(Weapon::has_ammo)
             && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
     }
 
@@ -817,15 +828,21 @@ mod tests {
         );
         assert_eq!(w.radii.get(e).unwrap().0, def.radius);
 
-        // Agile units (Scout, Soldier) do not get facing/turn/weapon components
+        // Agile units (Scout, Soldier) do not get facing/turn components, and spawn with machine guns
         let scout = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
         let soldier = w.spawn_unit(UnitKind::Soldier, Position { x: -8.5, z: -6.5 }, 0);
         assert!(w.facings.get(scout).is_none());
         assert!(w.turn_speeds.get(scout).is_none());
-        assert!(w.weapons.get(scout).is_none());
+        assert_eq!(
+            w.weapons.get(scout).unwrap().def.projectile,
+            defs::ProjectileKind::MachineGunBullet
+        );
         assert!(w.facings.get(soldier).is_none());
         assert!(w.turn_speeds.get(soldier).is_none());
-        assert!(w.weapons.get(soldier).is_none());
+        assert_eq!(
+            w.weapons.get(soldier).unwrap().def.projectile,
+            defs::ProjectileKind::MachineGunBullet
+        );
     }
 
     #[test]

@@ -670,7 +670,7 @@ pub fn draw_attack_ranges(
     let max_z = world.map.max_z();
 
     for (e, weapon) in world.weapons.iter() {
-        if !selection.contains(e) || !weapon.has_ammo() {
+        if !selection.contains(e) || !weapon.has_ammo() || world.construction.get(e).is_some() {
             continue;
         }
         let show = world

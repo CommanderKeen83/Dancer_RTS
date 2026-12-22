@@ -348,10 +348,63 @@ fn draw_building_under_construction(
     );
 }
 
-fn draw_building_outline(d3: &mut impl RaylibDraw3D, kind: BuildingKind, ground: Vector3, color: Color) {
+fn draw_building_outline(
+    d3: &mut impl RaylibDraw3D,
+    kind: BuildingKind,
+    ground: Vector3,
+    yaw: f32,
+    color: Color,
+) {
     const PAD: f32 = 0.08;
+    if kind == BuildingKind::Turret && yaw.abs() > 1e-4 {
+        draw_box_wires(
+            d3,
+            ground,
+            TURRET_PARTS[0].center,
+            TURRET_PARTS[0].size,
+            TURRET_PARTS[0].pitch_deg,
+            PAD,
+            color,
+        );
+        use sola_raylib::ffi;
+        unsafe {
+            ffi::rlPushMatrix();
+            ffi::rlTranslatef(ground.x, ground.y, ground.z);
+            ffi::rlRotatef(yaw.to_degrees(), 0.0, 1.0, 0.0);
+        }
+        for &part in &TURRET_PARTS[1..] {
+            draw_box_wires(d3, Vector3::zero(), part.center, part.size, part.pitch_deg, PAD, color);
+        }
+        unsafe {
+            ffi::rlPopMatrix();
+        }
+        return;
+    }
     for &part in parts(kind) {
         draw_box_wires(d3, ground, part.center, part.size, part.pitch_deg, PAD, color);
+    }
+}
+
+/// Draws a completed Turret with a stationary base plinth and a rotating gun head/barrel.
+fn draw_turret_model_with_yaw(
+    d3: &mut impl RaylibDraw3D,
+    ground: Vector3,
+    yaw: f32,
+    team_color: Color,
+) {
+    let base = TURRET_PARTS[0];
+    draw_box(d3, ground, base.center, base.size, base.pitch_deg, shade_part(base.tone, team_color));
+    use sola_raylib::ffi;
+    unsafe {
+        ffi::rlPushMatrix();
+        ffi::rlTranslatef(ground.x, ground.y, ground.z);
+        ffi::rlRotatef(yaw.to_degrees(), 0.0, 1.0, 0.0);
+    }
+    for &p in &TURRET_PARTS[1..] {
+        draw_box(d3, Vector3::zero(), p.center, p.size, p.pitch_deg, shade_part(p.tone, team_color));
+    }
+    unsafe {
+        ffi::rlPopMatrix();
     }
 }
 
@@ -446,14 +499,20 @@ pub fn draw_buildings(
             owner.map_or(Color::LIGHTGRAY, owner_color_by_id)
         };
         let ground = Vector3::new(pos.x, world.map.height_at(pos.x, pos.z), pos.z);
+        let yaw = if world.construction.get(e).is_none() {
+            render_facing(world, e, alpha)
+        } else {
+            0.0
+        };
 
         if let Some(c) = world.construction.get(e) {
             draw_building_under_construction(d3, b.kind, ground, team_color, c.progress());
+        } else if b.kind == BuildingKind::Turret {
+            draw_turret_model_with_yaw(d3, ground, yaw, team_color);
         } else {
             draw_building_model(d3, b.kind, ground, team_color);
             if b.kind == BuildingKind::ObservationTower {
                 if b.has_upgrade(BuildingUpgrade::MachineGun) {
-                    let yaw = render_facing(world, e, alpha);
                     draw_observation_tower_mg(d3, ground, yaw, team_color, false);
                 } else if let Some(up) = world.upgrades.get(e) {
                     if up.upgrade == BuildingUpgrade::MachineGun {
@@ -486,7 +545,7 @@ pub fn draw_buildings(
                 }
             }
             if hovered == owner.map(|o| (EntityKind::Building(b.kind), o)) {
-                draw_building_outline(d3, b.kind, ground, Color::YELLOW);
+                draw_building_outline(d3, b.kind, ground, yaw, Color::YELLOW);
             }
         }
     }
@@ -531,7 +590,7 @@ pub fn draw_build_preview(
         draw_box_wires(d3, ground, part.center, part.size, part.pitch_deg, 0.02, wire_color);
     }
 
-    // 3. For Observation Tower, preview terrain-occluded sight boundary; for Depot, preview resupply radius
+    // 3. Preview building coverage rings: Observation Tower vision, Depot resupply, or Turret weapon range
     if preview.valid && preview.kind == BuildingKind::ObservationTower {
         draw_vision_preview_ring(
             d3,
@@ -549,6 +608,16 @@ pub fn draw_build_preview(
             def.resupply_range,
             Color::new(235, 195, 75, 200),
         );
+    } else if preview.valid {
+        if let Some(wpn) = def.weapon {
+            draw_ground_circle(
+                d3,
+                &world.map,
+                center,
+                wpn.range,
+                Color::new(235, 78, 78, 200),
+            );
+        }
     }
 }
 

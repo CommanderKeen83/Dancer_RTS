@@ -11,7 +11,7 @@ pub enum UnitKind {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ProjectileKind {
-    MachineGunBullet, // rapid flat tracer bullet from upgraded Observation Tower
+    MachineGunBullet, // rapid flat yellow-tracer bullet (Soldiers, Scouts, upgraded Observation Tower)
     Rocket,           // rapid-fire imprecise barrage rocket with fiery smoke trail
     LightShell,       // black shell with yellowish-beige trail
     MediumShell,      // black shell with orange trail
@@ -82,7 +82,23 @@ impl UnitKind {
                 vision_range: 15.0,
                 turn_speed: None,
                 anchor_time: None,
-                weapon: None,
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::MachineGunBullet,
+                    damage: 1,
+                    range: 4.0,
+                    cooldown: 0.25,
+                    projectile_speed: 22.0,
+                    splash_radius: 0.0,
+                    gravity: 1.5,
+                    min_arc_height: 0.0,
+                    max_arc_height: f32::INFINITY,
+                    indirect_fire: false,
+                    hit_radius: 0.10,
+                    muzzle_height: 0.38,
+                    muzzle_forward: 0.28,
+                    spread: 0.0,
+                    max_ammo: None,
+                }),
             },
             UnitKind::RocketLauncher => &UnitDef {
                 name: "Rocket Launcher",
@@ -118,7 +134,23 @@ impl UnitKind {
                 vision_range: 10.0,
                 turn_speed: None,
                 anchor_time: None,
-                weapon: None,
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::MachineGunBullet,
+                    damage: 2,
+                    range: 4.5,
+                    cooldown: 0.25,
+                    projectile_speed: 22.0,
+                    splash_radius: 0.0,
+                    gravity: 1.5,
+                    min_arc_height: 0.0,
+                    max_arc_height: f32::INFINITY,
+                    indirect_fire: false,
+                    hit_radius: 0.10,
+                    muzzle_height: 0.50,
+                    muzzle_forward: 0.30,
+                    spread: 0.0,
+                    max_ammo: None,
+                }),
             },
             UnitKind::LightTank => &UnitDef {
                 name: "Light Tank",
@@ -251,6 +283,8 @@ pub struct BuildingDef {
     pub radar_range: f32,         // enemy blip detection radius through fog (0 = none)
     pub resupply_range: f32,      // radius within which friendly finite-ammo units refill (0 = none)
     pub can_produce: bool,        // true for production buildings supporting collection/rally points
+    pub turn_speed: Option<f32>,  // radians per second for rotating turret head (None if static)
+    pub weapon: Option<WeaponDef>,// built-in defensive weapon active once construction completes
 }
 
 impl BuildingDef {
@@ -293,6 +327,8 @@ impl BuildingKind {
                 radar_range: 0.0,
                 resupply_range: 0.0,
                 can_produce: false,
+                turn_speed: None,
+                weapon: None,
             },
             BuildingKind::Barracks => &BuildingDef {
                 name: "Barracks",
@@ -305,6 +341,8 @@ impl BuildingKind {
                 radar_range: 0.0,
                 resupply_range: 0.0,
                 can_produce: true,
+                turn_speed: None,
+                weapon: None,
             },
             BuildingKind::Factory => &BuildingDef {
                 name: "Factory",
@@ -317,6 +355,8 @@ impl BuildingKind {
                 radar_range: 0.0,
                 resupply_range: 0.0,
                 can_produce: true,
+                turn_speed: None,
+                weapon: None,
             },
             BuildingKind::Turret => &BuildingDef {
                 name: "Turret",
@@ -329,6 +369,24 @@ impl BuildingKind {
                 radar_range: 0.0,
                 resupply_range: 0.0,
                 can_produce: false,
+                turn_speed: Some(7.0),
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::MediumShell,
+                    damage: 50,
+                    range: 11.0,
+                    cooldown: 3.0,
+                    projectile_speed: 12.0,
+                    splash_radius: 1.1,
+                    gravity: 6.0,
+                    min_arc_height: 0.0,
+                    max_arc_height: f32::INFINITY,
+                    indirect_fire: false,
+                    hit_radius: 0.16,
+                    muzzle_height: 0.56,
+                    muzzle_forward: 0.73,
+                    spread: 0.0,
+                    max_ammo: None,
+                }),
             },
             BuildingKind::Wall => &BuildingDef {
                 name: "Wall",
@@ -341,6 +399,8 @@ impl BuildingKind {
                 radar_range: 0.0,
                 resupply_range: 0.0,
                 can_produce: false,
+                turn_speed: None,
+                weapon: None,
             },
             BuildingKind::Depot => &BuildingDef {
                 name: "Depot",
@@ -353,6 +413,8 @@ impl BuildingKind {
                 radar_range: 0.0,
                 resupply_range: 4.5,
                 can_produce: false,
+                turn_speed: None,
+                weapon: None,
             },
             BuildingKind::Radar => &BuildingDef {
                 name: "Radar",
@@ -365,6 +427,8 @@ impl BuildingKind {
                 radar_range: f32::INFINITY,
                 resupply_range: 0.0,
                 can_produce: false,
+                turn_speed: None,
+                weapon: None,
             },
         }
     }
@@ -578,6 +642,43 @@ mod tests {
             assert!(d.build_time > 0.0, "{}", d.name);
             assert!(d.vision_range >= d.construction_vision && d.construction_vision > 0.0, "{}", d.name);
             assert!(d.resupply_range >= 0.0, "{}", d.name);
+            assert!(d.turn_speed.is_none_or(|ts| ts > 0.0), "{}", d.name);
+            if let Some(w) = d.weapon {
+                assert!(w.damage > 0 && w.range > 0.0 && w.cooldown > 0.0, "{}", d.name);
+                assert!(w.projectile_speed > 0.0 && w.gravity > 0.0, "{}", d.name);
+                assert!(w.splash_radius >= 0.0 && w.hit_radius > 0.0, "{}", d.name);
+            }
+        }
+        let turret = BuildingKind::Turret.def();
+        assert!(turret.weapon.is_some(), "Turret should have a built-in weapon");
+        assert!(turret.turn_speed.is_some(), "Turret should rotate to aim at targets");
+    }
+
+    #[test]
+    fn soldiers_and_scouts_have_short_range_low_damage_machine_guns() {
+        let light = UnitKind::LightTank.def().weapon.expect("light tank weapon");
+        let tower_mg = BuildingUpgrade::MachineGun.def().weapon.expect("tower mg");
+
+        for kind in [UnitKind::Soldier, UnitKind::Scout] {
+            let def = kind.def();
+            let w = def.weapon.unwrap_or_else(|| panic!("{kind:?} should have a machine gun"));
+            assert_eq!(w.projectile, ProjectileKind::MachineGunBullet);
+            assert!(w.cooldown <= 0.35, "{kind:?} machine gun should fire rapidly");
+            assert!(
+                w.damage < tower_mg.damage && w.damage < light.damage,
+                "{kind:?} machine gun should have low damage (got {})",
+                w.damage
+            );
+            assert!(
+                w.range <= 5.0 && w.range < light.range && w.range < def.vision_range,
+                "{kind:?} fire range ({}) should be small compared to LightTank ({}) and vision ({})",
+                w.range,
+                light.range,
+                def.vision_range
+            );
+            assert_eq!(w.splash_radius, 0.0);
+            assert!(!w.indirect_fire);
+            assert!(w.max_ammo.is_none());
         }
     }
 }

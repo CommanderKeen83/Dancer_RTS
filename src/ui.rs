@@ -401,25 +401,27 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
     if let Some(speed) = world.speeds.get(e) {
         rows.push(("Speed", format!("{:.1}", speed.0)));
     }
-    if let Some(wpn) = world.weapons.get(e) {
-        if let (Some(cur), Some(max)) = (wpn.ammo, wpn.def.max_ammo) {
-            let ammo_text = if wpn.resupplying {
-                format!("{cur} / {max} (Refill)")
-            } else if cur == 0 {
-                format!("0 / {max} (Empty)")
+    if world.construction.get(e).is_none() {
+        if let Some(wpn) = world.weapons.get(e) {
+            if let (Some(cur), Some(max)) = (wpn.ammo, wpn.def.max_ammo) {
+                let ammo_text = if wpn.resupplying {
+                    format!("{cur} / {max} (Refill)")
+                } else if cur == 0 {
+                    format!("0 / {max} (Empty)")
+                } else {
+                    format!("{cur} / {max}")
+                };
+                rows.push(("Rockets", ammo_text));
+                rows.push(("Damage", wpn.def.damage.to_string()));
             } else {
-                format!("{cur} / {max}")
-            };
-            rows.push(("Rockets", ammo_text));
-            rows.push(("Damage", wpn.def.damage.to_string()));
-        } else {
-            rows.push(("Damage", wpn.def.damage.to_string()));
-            let reload = if wpn.def.cooldown < 1.0 {
-                format!("{:.2}s", wpn.def.cooldown)
-            } else {
-                format!("{:.0}s", wpn.def.cooldown)
-            };
-            rows.push(("Reload", reload));
+                rows.push(("Damage", wpn.def.damage.to_string()));
+                let reload = if wpn.def.cooldown < 1.0 {
+                    format!("{:.2}s", wpn.def.cooldown)
+                } else {
+                    format!("{:.0}s", wpn.def.cooldown)
+                };
+                rows.push(("Reload", reload));
+            }
         }
     }
     if let Some(anchor) = world.anchors.get(e) {
@@ -878,7 +880,8 @@ impl Ui {
             self.stats = build_stats(selected, world, &groups, hovered);
             self.can_move = selected.iter().any(|&e| world.can_move(e));
             self.can_attack = selected.iter().any(|&e| {
-                world.buildings.get(e).is_none_or(|_| world.weapons.get(e).is_some())
+                world.construction.get(e).is_none()
+                    && world.buildings.get(e).is_none_or(|_| world.weapons.get(e).is_some())
                     && world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
                     && world.weapons.get(e).is_none_or(Weapon::has_ammo)
             });
@@ -1940,6 +1943,7 @@ mod tests {
         let e = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
         w.healths.remove(e);
         w.speeds.remove(e);
+        w.weapons.remove(e);
 
         let groups = group_selection(&[e], &w);
         let stats = build_stats(&[e], &w, &groups, None);
@@ -1974,7 +1978,15 @@ mod tests {
         assert_eq!(scout_preview.title, "Scout x2");
         assert!(scout_preview.hovered);
         assert_eq!(scout_preview.health, Some((40 + 60, 60 + 60)));
-        assert_eq!(scout_preview.rows, vec![("Speed", "5.0".to_string())]);
+        let scout_wpn = UnitKind::Scout.def().weapon.unwrap();
+        assert_eq!(
+            scout_preview.rows,
+            vec![
+                ("Speed", "5.0".to_string()),
+                ("Damage", scout_wpn.damage.to_string()),
+                ("Reload", format!("{:.2}s", scout_wpn.cooldown)),
+            ]
+        );
     }
 
     #[test]
@@ -3079,6 +3091,77 @@ mod tests {
         w.construction.remove(barracks);
         ui.update(1.0 / 60.0, &[barracks], &w, false, None);
         assert_eq!(ui.upgrade_mg, None);
+    }
+
+    #[test]
+    fn turret_context_window_shows_attack_button_once_completed_and_toggles_cancel() {
+        use crate::sim::commands::Command;
+        use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut sim = crate::sim::Sim::new();
+        let all: Vec<_> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+        sim.world.map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
+        let turret = sim
+            .world
+            .spawn_building(BuildingKind::Turret, TileCoord { x: 8, z: 8 }, 0)
+            .expect("turret spawns");
+        let enemy = sim
+            .world
+            .spawn_unit(UnitKind::HeavyTank, Position { x: 4.5, z: -1.5 }, 1);
+
+        let mut ui = Ui::new();
+        for _ in 0..30 {
+            ui.update(1.0 / 60.0, &[turret], &sim.world, false, None);
+        }
+
+        // 1. Under construction: no Attack button, no Damage/Reload rows yet, shows Build progress
+        assert!(!ui.can_attack && !ui.can_move && !ui.show_formations);
+        assert!(ui.stats.rows.iter().any(|(k, _)| *k == "Build"));
+        assert!(!ui.stats.rows.iter().any(|(k, _)| *k == "Damage"));
+
+        let l = ui.layout(win);
+        let buttons = action_button_rects(l.actions, l.scale);
+        let atk_center = Vector2::new(
+            buttons[1].x + buttons[1].width * 0.5,
+            buttons[1].y + buttons[1].height * 0.5,
+        );
+        let make_click = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), None);
+
+        // 2. Once completed: Attack button is enabled (clicking or pressing A arms Attack)
+        sim.world.construction.remove(turret);
+        ui.update(1.0 / 60.0, &[turret], &sim.world, false, None);
+        assert!(ui.can_attack && !ui.can_move && !ui.attack_active);
+        let turret_wpn = BuildingKind::Turret.def().weapon.expect("turret weapon");
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Damage" && *v == turret_wpn.damage.to_string()));
+        assert!(ui.stats.rows.iter().any(|(k, _)| *k == "Reload"));
+
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::Attack));
+        let mut a_press = FrameInput {
+            window_size: win,
+            action_attack_pressed: true,
+            action_attack_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::Attack));
+
+        // 3. With a manual target assigned: Attack button highlights active and clicking cancels it
+        sim.push_command(Command::AttackUnit { units: vec![turret], target: enemy });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[turret], &sim.world, false, None);
+        assert!(ui.attack_active);
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::CancelAttack));
+        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::CancelAttack));
     }
 
     #[test]
