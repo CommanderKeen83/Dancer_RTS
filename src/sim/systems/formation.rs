@@ -589,7 +589,7 @@ mod tests {
                 .filter(|(_, o)| o.0 == 0)
                 .map(|(e, _)| e)
                 .collect();
-            assert_eq!(player_units.len(), 10);
+            assert_eq!(player_units.len(), 11);
 
             sim.push_command(Command::SetFormation { units: player_units.clone(), kind });
             let goal = Position { x: 8.5, z: 5.5 };

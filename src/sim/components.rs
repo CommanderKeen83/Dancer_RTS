@@ -74,6 +74,9 @@ pub struct TurnSpeed(pub f32);
 /// before returning to normal command-only attack behavior.
 pub const RETALIATE_DURATION_SECS: f32 = 10.0;
 
+/// Seconds required near a friendly completed Depot to refill one round of finite ammunition.
+pub const RESUPPLY_INTERVAL_SECS: f32 = 0.5;
+
 /// Mounted weapon state on an armed unit.
 #[derive(Clone, Copy, Debug)]
 pub struct Weapon {
@@ -84,11 +87,28 @@ pub struct Weapon {
     pub engaged: bool,
     /// Ticks remaining in retaliatory auto-fire mode (triggered by taking damage; `0` = command-only).
     pub retaliate_ticks: u32,
+    /// Remaining ammunition for finite-ammo weapons (`None` = unlimited).
+    pub ammo: Option<u32>,
+    /// Monotonic counter of shots fired (drives deterministic spread and launcher tube cycling).
+    pub shots_fired: u32,
+    /// Ticks accumulated toward refilling the next round near a friendly completed Depot.
+    pub resupply_ticks: u32,
+    /// True while actively refilling near a friendly completed Depot.
+    pub resupplying: bool,
 }
 
 impl Weapon {
     pub fn new(def: WeaponDef) -> Self {
-        Self { def, cooldown_ticks: 0, engaged: false, retaliate_ticks: 0 }
+        Self {
+            def,
+            cooldown_ticks: 0,
+            engaged: false,
+            retaliate_ticks: 0,
+            ammo: def.max_ammo,
+            shots_fired: 0,
+            resupply_ticks: 0,
+            resupplying: false,
+        }
     }
 
     /// Cooldown duration in whole simulation ticks (exact, drift-free).
@@ -99,6 +119,26 @@ impl Weapon {
     /// Duration of retaliatory auto-fire mode in whole simulation ticks.
     pub fn retaliation_ticks() -> u32 {
         (RETALIATE_DURATION_SECS * TICK_RATE).round().max(1.0) as u32
+    }
+
+    /// Simulation ticks required near a friendly Depot to refill one round.
+    pub fn resupply_interval_ticks() -> u32 {
+        (RESUPPLY_INTERVAL_SECS * TICK_RATE).round().max(1.0) as u32
+    }
+
+    /// True if this weapon has unlimited ammo or at least one round remaining.
+    pub fn has_ammo(&self) -> bool {
+        self.ammo.is_none_or(|a| a > 0)
+    }
+
+    /// True if this weapon uses finite ammo and is currently completely empty (`0` rounds left).
+    pub fn is_empty(&self) -> bool {
+        self.ammo == Some(0)
+    }
+
+    /// True if this weapon uses finite ammo and is below maximum capacity.
+    pub fn needs_ammo(&self) -> bool {
+        matches!((self.ammo, self.def.max_ammo), (Some(cur), Some(max)) if cur < max)
     }
 
     /// Activates or refreshes retaliatory auto-fire mode after taking damage.

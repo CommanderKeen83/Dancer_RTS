@@ -1,6 +1,7 @@
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum UnitKind {
     Scout,
+    RocketLauncher,
     Soldier,
     LightTank,
     Artillery,
@@ -11,6 +12,7 @@ pub enum UnitKind {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ProjectileKind {
     MachineGunBullet, // rapid flat tracer bullet from upgraded Observation Tower
+    Rocket,           // rapid-fire imprecise barrage rocket with fiery smoke trail
     LightShell,       // black shell with yellowish-beige trail
     MediumShell,      // black shell with orange trail
     HeavyShell,       // fat slow black shell with red trail
@@ -28,10 +30,12 @@ pub struct WeaponDef {
     pub gravity: f32,          // downward acceleration for ballistic arc
     pub min_arc_height: f32,   // minimum ballistic apex lift above launch/target (0 for flat tank fire)
     pub max_arc_height: f32,   // maximum ballistic apex lift so high-arc shells stay in view
-    pub indirect_fire: bool,   // true for high-arc artillery that can lob over rock ridges
+    pub indirect_fire: bool,   // true for high-arc artillery/rockets that can lob over rock ridges
     pub hit_radius: f32,       // projectile collision radius
-    pub muzzle_height: f32,    // Y height of barrel tip
-    pub muzzle_forward: f32,   // +Z local offset of barrel tip
+    pub muzzle_height: f32,    // Y height of barrel/launcher tip
+    pub muzzle_forward: f32,   // +Z local offset of barrel/launcher tip
+    pub spread: f32,           // inaccuracy scatter radius at target in world units (0 = pinpoint)
+    pub max_ammo: Option<u32>, // finite ammo capacity (None = unlimited); refills nearby a friendly Depot
 }
 
 pub struct UnitDef {
@@ -58,8 +62,9 @@ pub const MAX_UNIT_RADIUS: f32 = 0.5;
 impl UnitKind {
     /// Every kind, for tests and for iterating (spawn menus, build lists) later.
     #[allow(dead_code)]
-    pub const ALL: [UnitKind; 6] = [
+    pub const ALL: [UnitKind; 7] = [
         UnitKind::Scout,
+        UnitKind::RocketLauncher,
         UnitKind::Soldier,
         UnitKind::LightTank,
         UnitKind::Artillery,
@@ -78,6 +83,32 @@ impl UnitKind {
                 turn_speed: None,
                 anchor_time: None,
                 weapon: None,
+            },
+            UnitKind::RocketLauncher => &UnitDef {
+                name: "Rocket Launcher",
+                max_hp: 80,
+                speed: 3.8,
+                radius: 0.45,
+                vision_range: 11.0,
+                turn_speed: Some(7.0),
+                anchor_time: None,
+                weapon: Some(WeaponDef {
+                    projectile: ProjectileKind::Rocket,
+                    damage: 35,
+                    range: 16.0,
+                    cooldown: 0.25,
+                    projectile_speed: 11.5,
+                    splash_radius: 1.4,
+                    gravity: 6.5,
+                    min_arc_height: 2.0,
+                    max_arc_height: 4.8,
+                    indirect_fire: true,
+                    hit_radius: 0.14,
+                    muzzle_height: 0.90,
+                    muzzle_forward: 0.30,
+                    spread: 2.8,
+                    max_ammo: Some(12),
+                }),
             },
             UnitKind::Soldier => &UnitDef {
                 name: "Soldier",
@@ -111,6 +142,8 @@ impl UnitKind {
                     hit_radius: 0.12,
                     muzzle_height: 0.46,
                     muzzle_forward: 0.63,
+                    spread: 0.0,
+                    max_ammo: None,
                 }),
             },
             UnitKind::Artillery => &UnitDef {
@@ -135,6 +168,8 @@ impl UnitKind {
                     hit_radius: 0.26,
                     muzzle_height: 0.96,
                     muzzle_forward: 0.72,
+                    spread: 0.0,
+                    max_ammo: None,
                 }),
             },
             UnitKind::MediumTank => &UnitDef {
@@ -159,6 +194,8 @@ impl UnitKind {
                     hit_radius: 0.16,
                     muzzle_height: 0.59,
                     muzzle_forward: 0.72,
+                    spread: 0.0,
+                    max_ammo: None,
                 }),
             },
             UnitKind::HeavyTank => &UnitDef {
@@ -183,6 +220,8 @@ impl UnitKind {
                     hit_radius: 0.24,
                     muzzle_height: 0.79,
                     muzzle_forward: 0.85,
+                    spread: 0.0,
+                    max_ammo: None,
                 }),
             },
         }
@@ -210,6 +249,7 @@ pub struct BuildingDef {
     pub construction_vision: f32, // smaller sight radius while under construction
     pub eye_height: f32,          // lookout height above terrain for 3D line-of-sight
     pub radar_range: f32,         // enemy blip detection radius through fog (0 = none)
+    pub resupply_range: f32,      // radius within which friendly finite-ammo units refill (0 = none)
     pub can_produce: bool,        // true for production buildings supporting collection/rally points
 }
 
@@ -251,6 +291,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 2.4,
                 radar_range: 0.0,
+                resupply_range: 0.0,
                 can_produce: false,
             },
             BuildingKind::Barracks => &BuildingDef {
@@ -262,6 +303,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 1.3,
                 radar_range: 0.0,
+                resupply_range: 0.0,
                 can_produce: true,
             },
             BuildingKind::Factory => &BuildingDef {
@@ -273,6 +315,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 1.6,
                 radar_range: 0.0,
+                resupply_range: 0.0,
                 can_produce: true,
             },
             BuildingKind::Turret => &BuildingDef {
@@ -284,6 +327,7 @@ impl BuildingKind {
                 construction_vision: 4.0,
                 eye_height: 0.9,
                 radar_range: 0.0,
+                resupply_range: 0.0,
                 can_produce: false,
             },
             BuildingKind::Wall => &BuildingDef {
@@ -295,6 +339,7 @@ impl BuildingKind {
                 construction_vision: 3.0,
                 eye_height: 1.0,
                 radar_range: 0.0,
+                resupply_range: 0.0,
                 can_produce: false,
             },
             BuildingKind::Depot => &BuildingDef {
@@ -306,6 +351,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 1.1,
                 radar_range: 0.0,
+                resupply_range: 4.5,
                 can_produce: false,
             },
             BuildingKind::Radar => &BuildingDef {
@@ -317,6 +363,7 @@ impl BuildingKind {
                 construction_vision: 5.0,
                 eye_height: 2.0,
                 radar_range: f32::INFINITY,
+                resupply_range: 0.0,
                 can_produce: false,
             },
         }
@@ -359,6 +406,8 @@ impl BuildingUpgrade {
                     hit_radius: 0.10,
                     muzzle_height: 2.75,
                     muzzle_forward: 0.85,
+                    spread: 0.0,
+                    max_ammo: None,
                 }),
             },
         }
@@ -416,6 +465,8 @@ mod tests {
                 assert!(w.projectile_speed > 0.0 && w.gravity > 0.0, "{}", d.name);
                 assert!(w.splash_radius >= 0.0 && w.hit_radius > 0.0, "{}", d.name);
                 assert!(w.min_arc_height >= 0.0 && w.max_arc_height >= w.min_arc_height);
+                assert!(w.spread >= 0.0, "{}", d.name);
+                assert!(w.max_ammo.is_none_or(|a| a > 0), "{}", d.name);
             }
         }
         assert!(SEPARATION_CELL >= 2.0 * MAX_UNIT_RADIUS);
@@ -474,6 +525,30 @@ mod tests {
     }
 
     #[test]
+    fn rocket_launcher_is_fast_fragile_long_range_imprecise_and_holds_12_rockets() {
+        let rl = UnitKind::RocketLauncher.def();
+        let light = UnitKind::LightTank.def();
+        let medium = UnitKind::MediumTank.def();
+        let heavy = UnitKind::HeavyTank.def();
+        let soldier = UnitKind::Soldier.def();
+
+        // Low health: fragile compared to frontline units
+        assert!(rl.max_hp < soldier.max_hp && rl.max_hp < light.max_hp);
+        // Fast similar to a light tank
+        assert!((rl.speed - light.speed).abs() <= 0.5 && rl.speed > medium.speed);
+        assert!(rl.anchor_time.is_none());
+
+        let w = rl.weapon.expect("rocket launcher weapon");
+        let hw = heavy.weapon.expect("heavy tank weapon");
+        assert_eq!(w.projectile, ProjectileKind::Rocket);
+        assert_eq!(w.max_ammo, Some(12));
+        assert!(w.cooldown <= 0.35, "rockets should fire rapidly");
+        assert!(w.range > hw.range, "rocket launcher should have high range");
+        assert!(w.spread >= 2.0, "rocket launcher should be imprecise and spray the target area");
+        assert!(BuildingKind::Depot.def().resupply_range > 0.0);
+    }
+
+    #[test]
     fn every_kind_has_a_distinct_name() {
         let mut names: Vec<_> = UnitKind::ALL.iter().map(|k| k.def().name).collect();
         names.sort();
@@ -502,6 +577,7 @@ mod tests {
             assert!(d.footprint.0 >= 1 && d.footprint.1 >= 1, "{}", d.name);
             assert!(d.build_time > 0.0, "{}", d.name);
             assert!(d.vision_range >= d.construction_vision && d.construction_vision > 0.0, "{}", d.name);
+            assert!(d.resupply_range >= 0.0, "{}", d.name);
         }
     }
 }

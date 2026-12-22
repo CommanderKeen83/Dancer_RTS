@@ -30,6 +30,13 @@ fn style(kind: ProjectileKind) -> ShellStyle {
             trail_length: 1.4,
             trail_width: 0.055,
         },
+        ProjectileKind::Rocket => ShellStyle {
+            core: (0.09, 0.09, 0.28),    // slender dark barrage rocket
+            trail_hot: (255, 206, 78),   // bright rocket motor flame
+            trail_tail: (210, 128, 86),  // warm smoky exhaust tail
+            trail_length: 2.8,
+            trail_width: 0.12,
+        },
         ProjectileKind::LightShell => ShellStyle {
             core: (0.11, 0.11, 0.16),
             trail_hot: (238, 222, 145),  // yellowish-beige

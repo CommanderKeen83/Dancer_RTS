@@ -1,6 +1,6 @@
 use crate::config::TICK_DURATION;
-use crate::sim::components::{AnchorPhase, AttackTarget, Facing, MoveTarget, Position};
-use crate::sim::defs::{BuildingKind, UnitKind, MAX_UNIT_RADIUS};
+use crate::sim::components::{AnchorPhase, AttackTarget, Facing, MoveTarget, Position, Weapon};
+use crate::sim::defs::{BuildingKind, ProjectileKind, UnitKind, MAX_UNIT_RADIUS};
 use crate::sim::ecs::Entity;
 use crate::sim::map::{terrain::TerrainKind, Map};
 use crate::sim::projectile::{ImpactEffect, Projectile, Vec3};
@@ -57,9 +57,9 @@ fn has_fire_los(map: &Map, from: Position, to: Position, indirect_fire: bool) ->
     indirect_fire || weapon_line_of_sight(map, from, to)
 }
 
-/// Advances ground-anchor deployment timers, ticks weapon cooldowns, acquires targets
-/// (explicit Attack orders + idle auto-fire), rotates to aim, chases out-of-range targets,
-/// and launches projectiles.
+/// Advances ground-anchor deployment timers, ticks weapon cooldowns, refills finite-ammo units
+/// near friendly completed Depots, acquires targets (explicit Attack orders + retaliatory
+/// auto-fire), rotates to aim, chases out-of-range targets, and launches projectiles.
 pub fn update_combat(w: &mut World) {
     // 0. Advance ground-anchor deployment and retraction timers (e.g. Artillery 5s anchor/detach)
     for (_, anchor) in w.anchors.iter_mut() {
@@ -89,6 +89,7 @@ pub fn update_combat(w: &mut World) {
     }
 
     let armed: Vec<Entity> = w.weapons.iter().map(|(e, _)| e).collect();
+    let resupply_interval = Weapon::resupply_interval_ticks();
 
     for e in armed {
         if !w.entities.is_alive(e) {
@@ -101,8 +102,29 @@ pub fn update_combat(w: &mut World) {
             continue;
         };
 
+        // 0b. Refill finite-ammo units when nearby a friendly completed Depot
+        let needs_ammo = w.weapons.get(e).is_some_and(Weapon::needs_ammo);
+        if needs_ammo && w.is_near_friendly_depot(owner, pos) {
+            if let Some(wpn) = w.weapons.get_mut(e) {
+                wpn.resupplying = true;
+                wpn.resupply_ticks += 1;
+                if wpn.resupply_ticks >= resupply_interval {
+                    wpn.resupply_ticks = 0;
+                    if let (Some(ammo), Some(max_ammo)) = (wpn.ammo.as_mut(), wpn.def.max_ammo) {
+                        *ammo = (*ammo + 1).min(max_ammo);
+                        if *ammo >= max_ammo {
+                            wpn.resupplying = false;
+                        }
+                    }
+                }
+            }
+        } else if let Some(wpn) = w.weapons.get_mut(e) {
+            wpn.resupplying = false;
+            wpn.resupply_ticks = 0;
+        }
+
         // 1. Tick down reload cooldown and retaliatory auto-fire timer; clear previous tick's engaged flag
-        let (weapon_def, cooldown_ready, retaliating) = {
+        let (weapon_def, cooldown_ready, retaliating, is_empty) = {
             let Some(wpn) = w.weapons.get_mut(e) else {
                 continue;
             };
@@ -114,8 +136,17 @@ pub fn update_combat(w: &mut World) {
                 wpn.retaliate_ticks -= 1;
             }
             wpn.engaged = false;
-            (wpn.def, wpn.cooldown_ticks == 0, was_retaliating)
+            (wpn.def, wpn.cooldown_ticks == 0, was_retaliating, wpn.is_empty())
         };
+
+        // Empty finite-ammo units drop active attack orders so they don't chase enemies unarmed
+        if is_empty {
+            if w.attack_targets.remove(e).is_some() {
+                w.move_targets.remove(e);
+                w.paths.remove(e);
+            }
+            continue;
+        }
 
         let can_fire = w.can_fire(e);
         let can_move = w.can_move(e);
@@ -260,6 +291,35 @@ fn chase_position(w: &mut World, e: Entity, tpos: Position) {
     }
 }
 
+/// Deterministic 64-bit mixing hash (SplitMix64) for reproducible weapon scatter.
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Computes a deterministic 2D scatter offset inside a disk of radius `spread` so a 12-rocket
+/// salvo sprays evenly across the target area instead of hitting one exact spot.
+fn scatter_offset(shooter: Entity, shot_index: u32, spread: f32) -> (f32, f32) {
+    const GOLDEN_ANGLE: f32 = 2.399_963_2; // radians (~137.5°)
+    let seed = ((shooter.index as u64) << 32)
+        ^ ((shooter.generation as u64) << 16)
+        ^ (shot_index as u64);
+    let h1 = splitmix64(seed);
+    let h2 = splitmix64(seed ^ 0xA076_1D64_78BD_642F);
+    let unit_seed = splitmix64(((shooter.index as u64) << 32) | (shooter.generation as u64));
+
+    let u_r = ((h1 >> 40) as f32) / ((1u32 << 24) as f32); // [0, 1)
+    let u_jitter = ((h2 >> 40) as f32) / ((1u32 << 24) as f32) - 0.5; // [-0.5, 0.5)
+    let base_phase = (((unit_seed >> 40) as f32) / ((1u32 << 24) as f32)) * std::f32::consts::TAU;
+
+    let angle = base_phase + (shot_index as f32) * GOLDEN_ANGLE + u_jitter * 0.7;
+    // Biased slightly outward from dead-center so salvos visibly spray the area
+    let radius = spread * (0.22 + 0.78 * u_r.sqrt());
+    (angle.cos() * radius, angle.sin() * radius)
+}
+
 fn fire_projectile(
     w: &mut World,
     shooter: Entity,
@@ -269,6 +329,8 @@ fn fire_projectile(
     aim_y: f32,
     weapon_def: crate::sim::defs::WeaponDef,
 ) {
+    let shot_index = w.weapons.get(shooter).map_or(0, |wpn| wpn.shots_fired);
+
     let d = dist(pos, tpos);
     let (fx, fz) = if let Some(&facing) = w.facings.get(shooter) {
         facing.dir()
@@ -280,22 +342,54 @@ fn fire_projectile(
 
     // Keep muzzle in front of turret without spawning behind a point-blank target
     let forward = weapon_def.muzzle_forward.min((d - 0.15).max(0.0));
-    let mx = pos.x + fx * forward;
-    let mz = pos.z + fz * forward;
+    // Cycle across the 4x3 launcher rack tubes for multi-rocket barrages
+    let (lat_off, vert_off) = if weapon_def.projectile == ProjectileKind::Rocket {
+        let tube = (shot_index % 12) as i32;
+        let col = (tube % 4) as f32 - 1.5; // -1.5, -0.5, +0.5, +1.5
+        let row = (tube / 4) as f32 - 1.0; // -1.0, 0.0, +1.0
+        (col * 0.13, row * 0.08)
+    } else {
+        (0.0, 0.0)
+    };
+    // Right vector perpendicular to (fx, fz) in right-handed XZ (matches local +X)
+    let (rx, rz) = (fz, -fx);
+    let mx = pos.x + fx * forward + rx * lat_off;
+    let mz = pos.z + fz * forward + rz * lat_off;
     let muzzle_ground = if w.buildings.get(shooter).is_some() {
         w.map.height_at(pos.x, pos.z)
     } else {
         w.map.height_at(mx, mz)
     };
-    let muzzle = Vec3::new(mx, muzzle_ground + weapon_def.muzzle_height, mz);
-    let target_ground = w.map.height_at(tpos.x, tpos.z);
-    let aim_point = Vec3::new(tpos.x, target_ground + aim_y, tpos.z);
+    let muzzle = Vec3::new(mx, muzzle_ground + weapon_def.muzzle_height + vert_off, mz);
+
+    let aim_point = if weapon_def.spread > 0.0 {
+        let (ox, oz) = scatter_offset(shooter, shot_index, weapon_def.spread);
+        let scattered = w.map.clamp(Position { x: tpos.x + ox, z: tpos.z + oz }, 0.1);
+        let target_ground = w.map.height_at(scattered.x, scattered.z);
+        Vec3::new(scattered.x, target_ground, scattered.z)
+    } else {
+        let target_ground = w.map.height_at(tpos.x, tpos.z);
+        Vec3::new(tpos.x, target_ground + aim_y, tpos.z)
+    };
 
     let proj = Projectile::launch(owner, Some(shooter), weapon_def, muzzle, aim_point);
     w.projectiles.push(proj);
 
-    if let Some(wpn) = w.weapons.get_mut(shooter) {
+    let depleted = if let Some(wpn) = w.weapons.get_mut(shooter) {
         wpn.cooldown_ticks = wpn.reload_ticks();
+        wpn.shots_fired = wpn.shots_fired.wrapping_add(1);
+        wpn.resupply_ticks = 0;
+        wpn.resupplying = false;
+        if let Some(ammo) = wpn.ammo.as_mut() {
+            *ammo = ammo.saturating_sub(1);
+        }
+        wpn.is_empty()
+    } else {
+        false
+    };
+
+    if depleted {
+        w.attack_targets.remove(shooter);
     }
 }
 
@@ -557,6 +651,7 @@ fn building_hit_height(kind: BuildingKind) -> f32 {
 fn target_aim_height(kind: UnitKind) -> f32 {
     match kind {
         UnitKind::Scout => 0.30,
+        UnitKind::RocketLauncher => 0.38,
         UnitKind::Soldier => 0.40,
         UnitKind::LightTank => 0.28,
         UnitKind::Artillery => 0.42,
@@ -568,6 +663,7 @@ fn target_aim_height(kind: UnitKind) -> f32 {
 fn unit_hit_height(kind: UnitKind) -> f32 {
     match kind {
         UnitKind::Scout => 0.60,
+        UnitKind::RocketLauncher => 0.85,
         UnitKind::Soldier => 0.80,
         UnitKind::LightTank => 0.55,
         UnitKind::Artillery => 0.95,
@@ -1232,4 +1328,210 @@ mod tests {
             "CancelAttack must not disturb a unit on a normal Move order"
         );
     }
+
+    #[test]
+    fn rocket_launcher_fires_12_rockets_rapidly_sprays_target_area_and_becomes_empty() {
+        let mut sim = empty_sim();
+        let w = 40;
+        let d = 40;
+        sim.world.map = Map::from_tiles(w, d, vec![TerrainKind::Grass; (w * d) as usize]);
+        sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
+
+        let start = Position { x: -8.5, z: 0.5 };
+        let target = Position { x: 4.5, z: 0.5 }; // 13 units East (within 16.0 range, already facing East!)
+        let mlrs = sim.world.spawn_unit(UnitKind::RocketLauncher, start, 0);
+        let spread = UnitKind::RocketLauncher.def().weapon.unwrap().spread;
+
+        assert_eq!(sim.world.weapons.get(mlrs).unwrap().ammo, Some(12));
+        assert!(sim.world.can_fire(mlrs));
+
+        sim.push_command(Command::AttackGround { units: vec![mlrs], target });
+
+        let mut launch_ticks = Vec::new();
+        let mut impact_positions = Vec::new();
+
+        for tick in 1..=140 {
+            sim.tick();
+            // Detect newly spawned rockets (age_ticks == 0 before update_projectiles -> age_ticks == 1 after)
+            let newly_launched = sim.world.projectiles.iter().filter(|p| p.age_ticks == 1).count();
+            for _ in 0..newly_launched {
+                launch_ticks.push(tick);
+            }
+            for imp in &sim.world.impacts {
+                if imp.age == 0.0 {
+                    impact_positions.push(Position { x: imp.pos.x, z: imp.pos.z });
+                }
+            }
+        }
+
+        // 1. Exactly 12 rockets launched in rapid succession (0.25s = 5 ticks apart)
+        assert_eq!(launch_ticks.len(), 12, "RocketLauncher should fire exactly 12 rockets");
+        for pair in launch_ticks.windows(2) {
+            assert_eq!(pair[1] - pair[0], 5, "rockets should launch rapidly every 5 ticks (0.25s)");
+        }
+        assert_eq!(sim.world.weapons.get(mlrs).unwrap().ammo, Some(0));
+        assert!(sim.world.weapons.get(mlrs).unwrap().is_empty());
+        assert!(!sim.world.can_fire(mlrs));
+        assert!(sim.world.attack_targets.get(mlrs).is_none(), "empty launcher should drop attack order");
+
+        // 2. Impacts spray imprecisely across the target area within spread radius
+        assert_eq!(impact_positions.len(), 12, "all 12 rockets should impact the ground");
+        let mut dists_from_center = Vec::new();
+        for p in &impact_positions {
+            let d_center = dist(*p, target);
+            assert!(
+                d_center <= spread + 0.35,
+                "rocket impact ({}, {}) landed outside spread radius {spread} (dist={d_center})",
+                p.x,
+                p.z
+            );
+            dists_from_center.push(d_center);
+        }
+        let mean_dist: f32 = dists_from_center.iter().sum::<f32>() / dists_from_center.len() as f32;
+        assert!(
+            mean_dist > 0.8,
+            "rockets should be imprecise and spread around target area (mean_dist={mean_dist})"
+        );
+        // Check angular coverage: impacts should span both sides of X and Z around target
+        assert!(impact_positions.iter().any(|p| p.x < target.x - 0.5));
+        assert!(impact_positions.iter().any(|p| p.x > target.x + 0.5));
+        assert!(impact_positions.iter().any(|p| p.z < target.z - 0.5));
+        assert!(impact_positions.iter().any(|p| p.z > target.z + 0.5));
+
+        // 3. Stays empty forever without a Depot even if re-ordered to attack or damaged
+        let enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -3.5, z: 0.5 }, 1);
+        sim.push_command(Command::AttackUnit { units: vec![mlrs], target: enemy });
+        sim.push_command(Command::AttackGround { units: vec![mlrs], target });
+        sim.push_command(Command::DebugDamage { units: vec![mlrs], amount: 1 });
+        for _ in 0..100 {
+            sim.tick();
+            assert!(
+                sim.world.projectiles.is_empty(),
+                "empty RocketLauncher must not fire or self-reload away from a Depot"
+            );
+        }
+        assert_eq!(sim.world.weapons.get(mlrs).unwrap().ammo, Some(0));
+    }
+
+    #[test]
+    fn rocket_launcher_refills_only_near_completed_friendly_depot() {
+        use crate::sim::map::TileCoord;
+
+        let mut sim = empty_sim();
+        let w = 40;
+        let d = 40;
+        sim.world.map = Map::from_tiles(w, d, vec![TerrainKind::Grass; (w * d) as usize]);
+        sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
+
+        // Place friendly Depot (owner 0) at tile (18, 18) -> center at (-1.0, -1.0)
+        let friendly_depot = sim
+            .world
+            .spawn_building(BuildingKind::Depot, TileCoord { x: 18, z: 18 }, 0)
+            .expect("friendly depot spawns");
+        let depot_pos = *sim.world.positions.get(friendly_depot).unwrap();
+
+        // Place completed enemy Depot (owner 1) far away at tile (4, 4)
+        let enemy_depot = sim
+            .world
+            .spawn_building(BuildingKind::Depot, TileCoord { x: 4, z: 4 }, 1)
+            .expect("enemy depot spawns");
+        sim.world.construction.remove(enemy_depot);
+        let enemy_depot_pos = *sim.world.positions.get(enemy_depot).unwrap();
+
+        // Spawn empty player RocketLauncher next to the COMPLETED ENEMY Depot: must NOT refill
+        let mlrs = sim.world.spawn_unit(
+            UnitKind::RocketLauncher,
+            Position { x: enemy_depot_pos.x + 2.0, z: enemy_depot_pos.z },
+            0,
+        );
+        sim.world.weapons.get_mut(mlrs).unwrap().ammo = Some(0);
+
+        for _ in 0..40 {
+            sim.tick();
+        }
+        assert_eq!(
+            sim.world.weapons.get(mlrs).unwrap().ammo,
+            Some(0),
+            "enemy Depot must not refill player RocketLauncher"
+        );
+        assert!(!sim.world.weapons.get(mlrs).unwrap().resupplying);
+
+        // Move next to the UNFINISHED friendly Depot: must NOT refill while under construction
+        let near_friendly = Position { x: depot_pos.x + 2.5, z: depot_pos.z };
+        sim.world.positions.insert(mlrs, near_friendly);
+        sim.world.prev_positions.insert(mlrs, crate::sim::components::PrevPosition(near_friendly));
+        for _ in 0..40 {
+            sim.tick();
+        }
+        assert!(sim.world.construction.get(friendly_depot).is_some());
+        assert_eq!(
+            sim.world.weapons.get(mlrs).unwrap().ammo,
+            Some(0),
+            "unfinished Depot must not refill RocketLauncher"
+        );
+
+        // Complete the friendly Depot -> RocketLauncher begins refilling smoothly (1 rocket per 10 ticks)
+        sim.world.construction.remove(friendly_depot);
+        let interval = Weapon::resupply_interval_ticks();
+        for _ in 0..(interval * 3) {
+            sim.tick();
+        }
+        assert_eq!(
+            sim.world.weapons.get(mlrs).unwrap().ammo,
+            Some(3),
+            "should refill 3 rockets after 3 resupply intervals near completed friendly Depot"
+        );
+        assert!(sim.world.weapons.get(mlrs).unwrap().resupplying);
+
+        // Moving outside Depot resupply range pauses refilling and keeps partial ammo
+        let far_pos = Position { x: depot_pos.x + 10.0, z: depot_pos.z };
+        sim.world.positions.insert(mlrs, far_pos);
+        sim.world.prev_positions.insert(mlrs, crate::sim::components::PrevPosition(far_pos));
+        for _ in 0..(interval * 4) {
+            sim.tick();
+        }
+        assert_eq!(sim.world.weapons.get(mlrs).unwrap().ammo, Some(3));
+        assert!(!sim.world.weapons.get(mlrs).unwrap().resupplying);
+
+        // Returning to the Depot finishes refilling back to 12/12 and stops resupplying
+        sim.world.positions.insert(mlrs, near_friendly);
+        sim.world.prev_positions.insert(mlrs, crate::sim::components::PrevPosition(near_friendly));
+        for _ in 0..(interval * 9) {
+            sim.tick();
+        }
+        assert_eq!(sim.world.weapons.get(mlrs).unwrap().ammo, Some(12));
+        assert!(!sim.world.weapons.get(mlrs).unwrap().resupplying);
+        assert!(sim.world.can_fire(mlrs));
+
+        // Can fire a fresh rocket after refilling
+        sim.push_command(Command::AttackGround {
+            units: vec![mlrs],
+            target: Position { x: near_friendly.x + 8.0, z: near_friendly.z },
+        });
+        sim.tick();
+        assert_eq!(sim.world.projectiles.len(), 1);
+        assert_eq!(sim.world.weapons.get(mlrs).unwrap().ammo, Some(11));
+    }
+
+    #[test]
+    fn rocket_launcher_is_fragile_and_easily_destroyed_by_enemies() {
+        let mut sim = empty_sim();
+        let mlrs = sim.world.spawn_unit(UnitKind::RocketLauncher, Position { x: -6.5, z: -8.5 }, 0);
+        let enemy_heavy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -12.5, z: -8.5 }, 1);
+        // Face enemy heavy east toward the rocket launcher
+        sim.world.facings.insert(enemy_heavy, Facing::from_dir(1.0, 0.0));
+        sim.world
+            .prev_facings
+            .insert(enemy_heavy, crate::sim::components::PrevFacing(Facing::from_dir(1.0, 0.0)));
+
+        sim.push_command(Command::AttackUnit { units: vec![enemy_heavy], target: mlrs });
+        for _ in 0..35 {
+            sim.tick();
+        }
+        assert!(
+            !sim.world.entities.is_alive(mlrs),
+            "fragile RocketLauncher (80 HP) should be destroyed by a single Heavy Tank shell (120 dmg)"
+        );
+    }
 }
+

@@ -1,7 +1,8 @@
 use sola_raylib::prelude::*;
 
+use crate::config::LOCAL_PLAYER;
 use crate::selection::Selection;
-use crate::sim::components::{AnchorPhase, Position};
+use crate::sim::components::{AnchorPhase, Position, Weapon};
 use crate::sim::defs::{EntityKind, UnitKind};
 use crate::sim::ecs::Entity;
 use crate::sim::World;
@@ -54,6 +55,15 @@ fn look(kind: UnitKind) -> Look {
             body: BoxPart::flat((0.0, 0.30, 0.0), (0.45, 0.60, 0.45)),
             turret: None,
             barrel: None,
+        },
+        UnitKind::RocketLauncher => Look {
+            body: BoxPart::flat((0.0, 0.22, 0.0), (0.72, 0.22, 0.96)),
+            turret: Some(BoxPart::flat((0.0, 0.46, 0.28), (0.64, 0.30, 0.34))),
+            barrel: Some(BoxPart {
+                center: (0.0, 0.67, -0.14),
+                size: (0.56, 0.34, 0.62),
+                pitch_deg: -28.0,
+            }),
         },
         UnitKind::Soldier => Look {
             body: BoxPart::flat((0.0, 0.40, 0.0), (0.50, 0.80, 0.50)),
@@ -347,7 +357,8 @@ pub fn draw_units(
         let owner = world.owners.get(e).map(|o| o.0);
         let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
         let ground = Vector3::new(at.x, world.map.height_at(at.x, at.z), at.z);
-        draw_unit_model(d3, kind, ground, yaw, color);
+        let ammo = world.weapons.get(e).and_then(|w| w.ammo);
+        draw_unit_model_with_ammo(d3, kind, ground, yaw, color, ammo);
         if let Some(anchor) = world.anchors.get(e) {
             let progress = anchor.deploy_progress();
             if progress > 0.0 {
@@ -364,6 +375,18 @@ pub fn draw_units(
                 AnchorPhase::Mobile | AnchorPhase::Anchored => {}
             }
         }
+        if let Some(wpn) = world.weapons.get(e) {
+            if let (Some(cur), Some(max)) = (wpn.ammo, wpn.def.max_ammo) {
+                if wpn.resupplying && max > 0 {
+                    let frac = (cur as f32
+                        + wpn.resupply_ticks as f32 / Weapon::resupply_interval_ticks().max(1) as f32)
+                        / max as f32;
+                    draw_anchor_bar(d3, ground, kind, frac, Color::new(235, 195, 75, 255));
+                } else if cur == 0 && owner == Some(LOCAL_PLAYER) {
+                    draw_anchor_bar(d3, ground, kind, 0.0, Color::new(225, 68, 68, 255));
+                }
+            }
+        }
         if is_selected && hovered == owner.map(|o| (EntityKind::Unit(kind), o)) {
             draw_unit_outline(d3, kind, ground, yaw, Color::YELLOW);
         }
@@ -378,6 +401,22 @@ pub fn draw_unit_model(
     yaw: f32,
     color: Color,
 ) {
+    let default_ammo = kind.def().weapon.and_then(|w| w.max_ammo);
+    draw_unit_model_with_ammo(d3, kind, ground, yaw, color, default_ammo);
+}
+
+fn draw_unit_model_with_ammo(
+    d3: &mut impl RaylibDraw3D,
+    kind: UnitKind,
+    ground: Vector3,
+    yaw: f32,
+    color: Color,
+    ammo: Option<u32>,
+) {
+    if kind == UnitKind::RocketLauncher {
+        draw_rocket_launcher_model(d3, ground, yaw, color, ammo.unwrap_or(12));
+        return;
+    }
     let l = look(kind);
     with_yaw_transform(ground, yaw, || {
         draw_part(d3, l.body, color);
@@ -386,6 +425,80 @@ pub fn draw_unit_model(
         }
         if let Some(barrel) = l.barrel {
             draw_part(d3, barrel, darken_more(color));
+        }
+    });
+}
+
+/// Draws a 6-wheeled military rocket truck with a forward cab and an elevated 12-tube rocket rack.
+/// Individual rocket tips visibly deplete as the 12-rocket salvo fires and repopulate at a Depot.
+fn draw_rocket_launcher_model(
+    d3: &mut impl RaylibDraw3D,
+    ground: Vector3,
+    yaw: f32,
+    color: Color,
+    ammo: u32,
+) {
+    use sola_raylib::ffi;
+
+    let tire_color = Color::new(28, 30, 36, 255);
+    let glass_color = Color::new(34, 48, 64, 255);
+    let tube_plate = Color::new(24, 28, 36, 255);
+    let rocket_tip = Color::new(235, 92, 54, 255);
+    let dark = darken(color);
+    let darker = darken_more(color);
+    let l = look(UnitKind::RocketLauncher);
+    let loaded = ammo.min(12) as usize;
+
+    with_yaw_transform(ground, yaw, || {
+        // 6 chunky truck wheels (front, mid, rear axles)
+        for &z in &[0.30_f32, -0.06, -0.35] {
+            for &sx in &[-1.0_f32, 1.0] {
+                d3.draw_cube(Vector3::new(sx * 0.35, 0.11, z), 0.12, 0.22, 0.22, tire_color);
+            }
+        }
+        // Flatbed truck chassis
+        draw_part(d3, l.body, color);
+        // Front armored cab + dark windshield + roof cap
+        if let Some(cab) = l.turret {
+            draw_part(d3, cab, color);
+            d3.draw_cube(Vector3::new(0.0, 0.50, 0.45), 0.52, 0.14, 0.04, glass_color);
+            d3.draw_cube(Vector3::new(0.0, 0.62, 0.27), 0.60, 0.05, 0.30, dark);
+        }
+        // Rear launcher turntable pedestal
+        d3.draw_cube(Vector3::new(0.0, 0.39, -0.18), 0.34, 0.18, 0.34, darker);
+
+        // Angled 12-tube rocket launcher rack on top of the truck bed
+        if let Some(rack) = l.barrel {
+            unsafe {
+                ffi::rlPushMatrix();
+                ffi::rlTranslatef(rack.center.0, rack.center.1, rack.center.2);
+                ffi::rlRotatef(rack.pitch_deg, 1.0, 0.0, 0.0);
+            }
+            // Main armored launcher pod housing
+            d3.draw_cube(Vector3::zero(), rack.size.0, rack.size.1, rack.size.2, dark);
+            // Dark front muzzle face
+            d3.draw_cube(
+                Vector3::new(0.0, 0.0, rack.size.2 * 0.5 + 0.01),
+                rack.size.0 - 0.06,
+                rack.size.1 - 0.06,
+                0.03,
+                tube_plate,
+            );
+            // 4x3 grid of rocket warhead tips for currently loaded rockets
+            for idx in 0..loaded {
+                let col = (idx % 4) as f32 - 1.5;
+                let row = (idx / 4) as f32 - 1.0;
+                d3.draw_cube(
+                    Vector3::new(col * 0.115, row * 0.085, rack.size.2 * 0.5 + 0.045),
+                    0.07,
+                    0.06,
+                    0.07,
+                    rocket_tip,
+                );
+            }
+            unsafe {
+                ffi::rlPopMatrix();
+            }
         }
     });
 }
@@ -541,8 +654,8 @@ pub fn draw_paths(d3: &mut impl RaylibDraw3D, world: &World, alpha: f32, selecti
     }
 }
 
-/// Draws weapon-range indicator circles on the ground around selected anchored units
-/// (e.g. Artillery) and armed buildings (e.g. upgraded Observation Tower) while Attack mode is active.
+/// Draws weapon-range indicator circles on the ground around selected long-range indirect-fire
+/// units (e.g. anchored Artillery, loaded Rocket Launcher) and armed buildings while Attack mode is active.
 pub fn draw_attack_ranges(
     d3: &mut impl RaylibDraw3D,
     world: &World,
@@ -557,14 +670,15 @@ pub fn draw_attack_ranges(
     let max_z = world.map.max_z();
 
     for (e, weapon) in world.weapons.iter() {
-        if !selection.contains(e) {
+        if !selection.contains(e) || !weapon.has_ammo() {
             continue;
         }
         let show = world
             .anchors
             .get(e)
             .is_some_and(|a| a.phase == AnchorPhase::Anchored)
-            || world.buildings.get(e).is_some();
+            || world.buildings.get(e).is_some()
+            || (weapon.def.indirect_fire && world.anchors.get(e).is_none());
         if !show {
             continue;
         }

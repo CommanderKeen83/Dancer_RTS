@@ -473,6 +473,18 @@ pub fn draw_buildings(
 
         if is_selected {
             draw_footprint_outline(d3, &world.map, b.origin, b.width, b.depth, Color::GREEN);
+            if world.construction.get(e).is_none() {
+                let resupply_range = b.kind.def().resupply_range;
+                if resupply_range > 0.0 {
+                    draw_ground_circle(
+                        d3,
+                        &world.map,
+                        pos,
+                        resupply_range,
+                        Color::new(235, 195, 75, 205),
+                    );
+                }
+            }
             if hovered == owner.map(|o| (EntityKind::Building(b.kind), o)) {
                 draw_building_outline(d3, b.kind, ground, Color::YELLOW);
             }
@@ -519,7 +531,7 @@ pub fn draw_build_preview(
         draw_box_wires(d3, ground, part.center, part.size, part.pitch_deg, 0.02, wire_color);
     }
 
-    // 3. For Observation Tower, preview terrain-occluded sight boundary when valid
+    // 3. For Observation Tower, preview terrain-occluded sight boundary; for Depot, preview resupply radius
     if preview.valid && preview.kind == BuildingKind::ObservationTower {
         draw_vision_preview_ring(
             d3,
@@ -528,6 +540,14 @@ pub fn draw_build_preview(
             def.vision_range,
             def.eye_height,
             Color::new(95, 235, 130, 190),
+        );
+    } else if preview.valid && def.resupply_range > 0.0 {
+        draw_ground_circle(
+            d3,
+            &world.map,
+            center,
+            def.resupply_range,
+            Color::new(235, 195, 75, 200),
         );
     }
 }
@@ -723,3 +743,30 @@ fn draw_vision_preview_ring(
         }
     }
 }
+
+fn draw_ground_circle(
+    d3: &mut impl RaylibDraw3D,
+    map: &Map,
+    center: Position,
+    radius: f32,
+    color: Color,
+) {
+    const SEGMENTS: usize = 64;
+    let min_x = map.min_x();
+    let max_x = map.max_x();
+    let min_z = map.min_z();
+    let max_z = map.max_z();
+
+    for i in 0..SEGMENTS {
+        let a0 = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let a1 = ((i + 1) as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        let x0 = (center.x + a0.cos() * radius).clamp(min_x, max_x);
+        let z0 = (center.z + a0.sin() * radius).clamp(min_z, max_z);
+        let x1 = (center.x + a1.cos() * radius).clamp(min_x, max_x);
+        let z1 = (center.z + a1.sin() * radius).clamp(min_z, max_z);
+        let y0 = map.height_at(x0, z0) + 0.09;
+        let y1 = map.height_at(x1, z1) + 0.09;
+        d3.draw_line_3D(Vector3::new(x0, y0, z0), Vector3::new(x1, y1, z1), color);
+    }
+}
+

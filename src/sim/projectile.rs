@@ -125,6 +125,7 @@ impl ImpactEffect {
             ProjectileKind::ArtilleryShell => 0.44,
             ProjectileKind::HeavyShell => 0.36,
             ProjectileKind::MediumShell => 0.28,
+            ProjectileKind::Rocket => 0.26,
             ProjectileKind::LightShell => 0.22,
             ProjectileKind::MachineGunBullet => 0.12,
         };

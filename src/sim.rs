@@ -380,10 +380,35 @@ impl World {
             && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Mobile)
     }
 
-    /// True if `e` has a weapon and (if deployable) is currently anchored to the ground.
+    /// True if `e` has a weapon with remaining ammunition and (if deployable) is currently anchored.
     pub fn can_fire(&self, e: Entity) -> bool {
-        self.weapons.get(e).is_some()
+        self.weapons.get(e).is_some_and(Weapon::has_ammo)
             && self.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
+    }
+
+    /// True if `pos` is within the resupply radius of at least one completed, alive Depot owned by `owner`.
+    pub fn is_near_friendly_depot(&self, owner: u8, pos: Position) -> bool {
+        for (e, b) in self.buildings.iter() {
+            if !self.entities.is_alive(e)
+                || self.construction.get(e).is_some()
+                || self.owners.get(e).map(|o| o.0) != Some(owner)
+                || self.healths.get(e).is_some_and(|h| h.current <= 0)
+            {
+                continue;
+            }
+            let range = b.kind.def().resupply_range;
+            if range <= 0.0 {
+                continue;
+            }
+            if let Some(&bpos) = self.positions.get(e) {
+                let dx = pos.x - bpos.x;
+                let dz = pos.z - bpos.z;
+                if dx * dx + dz * dz <= range * range {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Applies damage to `e` and triggers retaliatory auto-fire mode on any armed unit hit.
@@ -589,7 +614,7 @@ impl Sim {
     pub fn new() -> Self {
         let mut world = World::new();
 
-        // Player (owner 0): all 6 kinds (3 Scouts, 2 Soldiers, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery)
+        // Player (owner 0): all 7 kinds (3 Scouts, 2 Soldiers, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery, 1 Rocket Launcher)
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -4.5 }, 0);
@@ -600,8 +625,9 @@ impl Sim {
         world.spawn_unit(UnitKind::LightTank, Position { x: -6.5, z: -5.5 }, 0);
         world.spawn_unit(UnitKind::HeavyTank, Position { x: -4.5, z: -8.5 }, 0);
         world.spawn_unit(UnitKind::Artillery, Position { x: -12.5, z: -7.5 }, 0);
+        world.spawn_unit(UnitKind::RocketLauncher, Position { x: -12.5, z: -5.5 }, 0);
 
-        // Enemy (owner 1): 2 Scouts, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery
+        // Enemy (owner 1): 2 Scouts, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery, 1 Rocket Launcher
         world.spawn_unit(UnitKind::Scout, Position { x: 12.5, z: 6.5 }, 1);
         world.spawn_unit(UnitKind::Scout, Position { x: 14.5, z: 6.5 }, 1);
         world.spawn_unit(UnitKind::MediumTank, Position { x: 12.5, z: 8.5 }, 1);
@@ -609,6 +635,7 @@ impl Sim {
         world.spawn_unit(UnitKind::LightTank, Position { x: 13.5, z: 7.5 }, 1);
         world.spawn_unit(UnitKind::HeavyTank, Position { x: 13.5, z: 9.5 }, 1);
         world.spawn_unit(UnitKind::Artillery, Position { x: 15.5, z: 8.5 }, 1);
+        world.spawn_unit(UnitKind::RocketLauncher, Position { x: 15.5, z: 6.5 }, 1);
 
         Sim { world, tick_count: 0, pending_commands: Vec::new() }
     }

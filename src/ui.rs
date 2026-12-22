@@ -5,7 +5,7 @@ use crate::input::FrameInput;
 use crate::render::units::owner_color_by_id;
 use crate::selection::DRAG_THRESHOLD;
 use crate::sim::{
-    components::AnchorPhase,
+    components::{AnchorPhase, Weapon},
     defs::{BuildingUpgrade, EntityKind},
     ecs::Entity,
     formation::{selection_formation, FormationKind},
@@ -402,13 +402,25 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
         rows.push(("Speed", format!("{:.1}", speed.0)));
     }
     if let Some(wpn) = world.weapons.get(e) {
-        rows.push(("Damage", wpn.def.damage.to_string()));
-        let reload = if wpn.def.cooldown < 1.0 {
-            format!("{:.2}s", wpn.def.cooldown)
+        if let (Some(cur), Some(max)) = (wpn.ammo, wpn.def.max_ammo) {
+            let ammo_text = if wpn.resupplying {
+                format!("{cur} / {max} (Refill)")
+            } else if cur == 0 {
+                format!("0 / {max} (Empty)")
+            } else {
+                format!("{cur} / {max}")
+            };
+            rows.push(("Rockets", ammo_text));
+            rows.push(("Damage", wpn.def.damage.to_string()));
         } else {
-            format!("{:.0}s", wpn.def.cooldown)
-        };
-        rows.push(("Reload", reload));
+            rows.push(("Damage", wpn.def.damage.to_string()));
+            let reload = if wpn.def.cooldown < 1.0 {
+                format!("{:.2}s", wpn.def.cooldown)
+            } else {
+                format!("{:.0}s", wpn.def.cooldown)
+            };
+            rows.push(("Reload", reload));
+        }
     }
     if let Some(anchor) = world.anchors.get(e) {
         let mode = match anchor.phase {
@@ -441,6 +453,9 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
             }
             if def.radar_range > 0.0 {
                 rows.push(("Radar", "Active".to_string()));
+            }
+            if def.resupply_range > 0.0 {
+                rows.push(("Resupply", format!("Range {:.1}", def.resupply_range)));
             }
             rows.push(("Vision", format!("{:.0}", def.vision_range)));
         }
@@ -865,6 +880,7 @@ impl Ui {
             self.can_attack = selected.iter().any(|&e| {
                 world.buildings.get(e).is_none_or(|_| world.weapons.get(e).is_some())
                     && world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
+                    && world.weapons.get(e).is_none_or(Weapon::has_ammo)
             });
             self.attack_active = selected
                 .iter()
@@ -939,11 +955,19 @@ impl Ui {
                 && selected.iter().any(|&e| world.rally_points.get(e).is_some());
 
             if self.stats.hint.is_none() {
+                let any_refilling = selected
+                    .iter()
+                    .any(|&e| world.weapons.get(e).is_some_and(|w| w.resupplying));
+                let all_empty = selected
+                    .iter()
+                    .all(|&e| world.weapons.get(e).is_some_and(Weapon::is_empty));
                 self.stats.hint = match self.upgrade_mg {
                     Some(UpgradeButtonState::Locked) => Some("Finish tower to upgrade"),
                     Some(UpgradeButtonState::Available) => Some("U: Upgrade Machine Gun"),
                     Some(UpgradeButtonState::Installing) => Some("Installing Machine Gun..."),
                     _ if self.show_rally => Some("Y: Set collection point"),
+                    _ if any_refilling => Some("Refilling at Depot..."),
+                    _ if all_empty => Some("Empty - Refill at Depot"),
                     _ => None,
                 };
             }
@@ -3141,4 +3165,67 @@ mod tests {
         };
         assert_eq!(ui.handle_input(&mut click_radar), None);
     }
+
+    #[test]
+    fn rocket_launcher_ui_shows_rockets_empty_state_and_depot_refill() {
+        use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+        use crate::sim::Sim;
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut sim = Sim::new();
+        let all: Vec<Entity> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+        sim.world.map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
+
+        let depot = sim
+            .world
+            .spawn_building(BuildingKind::Depot, TileCoord { x: 8, z: 8 }, 0)
+            .expect("depot spawns");
+        sim.world.construction.remove(depot);
+        let depot_pos = *sim.world.positions.get(depot).unwrap();
+
+        let mlrs = sim.world.spawn_unit(
+            UnitKind::RocketLauncher,
+            Position { x: depot_pos.x + 8.0, z: depot_pos.z },
+            0,
+        );
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[mlrs], &sim.world, false, None);
+        }
+
+        // 1. Full RocketLauncher: shows 12 / 12 rockets and Attack is available
+        assert!(ui.can_move && ui.can_attack);
+        assert!(ui.stats.rows.contains(&("Rockets", "12 / 12".to_string())));
+
+        // 2. Empty away from Depot: Attack disabled, shows Empty status & Depot hint
+        sim.world.weapons.get_mut(mlrs).unwrap().ammo = Some(0);
+        ui.update(1.0 / 60.0, &[mlrs], &sim.world, false, None);
+        assert!(ui.can_move && !ui.can_attack);
+        assert!(ui.stats.rows.contains(&("Rockets", "0 / 12 (Empty)".to_string())));
+        assert_eq!(ui.stats.hint, Some("Empty - Refill at Depot"));
+
+        let mut a_press = FrameInput {
+            window_size: win,
+            action_attack_pressed: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut a_press), None);
+
+        // 3. Move next to completed Depot -> shows Refill status and hint, then restores Attack
+        let near = Position { x: depot_pos.x + 2.0, z: depot_pos.z };
+        sim.world.positions.insert(mlrs, near);
+        sim.tick();
+        ui.update(1.0 / 60.0, &[mlrs], &sim.world, false, None);
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Rockets" && v.contains("(Refill)")));
+        assert_eq!(ui.stats.hint, Some("Refilling at Depot..."));
+
+        // 4. Selecting the completed Depot shows its Resupply range row
+        ui.update(1.0 / 60.0, &[depot], &sim.world, false, None);
+        assert!(ui.stats.rows.iter().any(|(k, _)| *k == "Resupply"));
+    }
 }
+
