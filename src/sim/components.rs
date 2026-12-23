@@ -95,10 +95,16 @@ pub struct Weapon {
     pub resupply_ticks: u32,
     /// True while actively refilling near a friendly completed Depot.
     pub resupplying: bool,
+    /// True when this unit automatically fires at visible approaching enemies without explicit orders.
+    pub auto_attack: bool,
 }
 
 impl Weapon {
     pub fn new(def: WeaponDef) -> Self {
+        Self::new_with_auto_attack(def, true)
+    }
+
+    pub fn new_with_auto_attack(def: WeaponDef, auto_attack: bool) -> Self {
         Self {
             def,
             cooldown_ticks: 0,
@@ -108,6 +114,7 @@ impl Weapon {
             shots_fired: 0,
             resupply_ticks: 0,
             resupplying: false,
+            auto_attack,
         }
     }
 

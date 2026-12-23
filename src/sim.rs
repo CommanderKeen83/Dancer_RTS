@@ -127,7 +127,10 @@ impl World {
             self.turn_speeds.insert(e, TurnSpeed(turn_speed));
         }
         if let Some(weapon_def) = def.weapon {
-            self.weapons.insert(e, Weapon::new(weapon_def));
+            self.weapons.insert(
+                e,
+                Weapon::new_with_auto_attack(weapon_def, kind.default_auto_attack()),
+            );
         }
         if let Some(deploy_secs) = def.anchor_time {
             self.anchors.insert(e, Anchor::new(deploy_secs));

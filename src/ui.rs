@@ -63,6 +63,7 @@ pub enum UiAction {
     Move,
     Attack,
     CancelAttack,
+    EnableAutoAttack,
     Patrol,
     Anchor,
     Detach,
@@ -764,6 +765,18 @@ struct MapHold {
     elapsed: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AttackHoldSource {
+    Mouse,
+    Hotkey,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AttackHold {
+    source: AttackHoldSource,
+    elapsed: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct BuildMenuState {
     anchor: Vector2,
@@ -800,7 +813,8 @@ pub struct Ui {
     has_export_zone: bool,      // true when the map has at least one Extraction Point
     can_move: bool,             // false when all selected entities are buildings or anchored
     can_attack: bool,           // false when all selected entities are unarmed buildings or unanchored Artillery
-    attack_active: bool,        // true when any selected unit has an active AttackTarget
+    auto_attack_active: bool,   // true when any selected armed entity has auto-attack enabled
+    attack_active: bool,        // true when any selected entity has auto-attack enabled or an active AttackTarget
     has_selection: bool,        // true when 1+ entities are currently selected
     interactive: bool,          // false while sliding out so stale cached groups aren't clickable
     pending_order: Option<PendingOrder>,
@@ -810,6 +824,7 @@ pub struct Ui {
     hover_action: Option<usize>,
     pressed_action: Option<usize>,
     map_hold: Option<MapHold>,
+    attack_hold: Option<AttackHold>,
     build_menu: Option<BuildMenuState>,
     local_credits: u32,
     recent_payout: Option<u32>,
@@ -841,6 +856,7 @@ impl Ui {
             has_export_zone: false,
             can_move: true,
             can_attack: true,
+            auto_attack_active: false,
             attack_active: false,
             has_selection: false,
             interactive: false,
@@ -851,6 +867,7 @@ impl Ui {
             hover_action: None,
             pressed_action: None,
             map_hold: None,
+            attack_hold: None,
             build_menu: None,
             local_credits: 0,
             recent_payout: None,
@@ -859,6 +876,17 @@ impl Ui {
             hover_economy_hud: false,
             export_quotes: Vec::new(),
         }
+    }
+
+    /// Returns `0..=1` hold progress once the player has held the inactive Attack button/hotkey
+    /// long enough to display the auto-attack re-enable charge indicator.
+    pub fn attack_hold_progress(&self) -> Option<f32> {
+        let hold = self.attack_hold?;
+        if hold.elapsed < LONG_PRESS_INDICATOR_DELAY {
+            return None;
+        }
+        let span = (LONG_PRESS_DURATION - LONG_PRESS_INDICATOR_DELAY).max(1e-4);
+        Some(((hold.elapsed - LONG_PRESS_INDICATOR_DELAY) / span).clamp(0.0, 1.0))
     }
 
     pub fn set_build_preview_valid(&mut self, valid: Option<bool>) {
@@ -1004,6 +1032,7 @@ impl Ui {
         });
         if suppressed {
             self.map_hold = None;
+            self.attack_hold = None;
             self.build_menu = None;
         }
         self.has_selection = !selected.is_empty();
@@ -1021,9 +1050,19 @@ impl Ui {
                     && world.weapons.get(e).is_none_or(Weapon::has_ammo)
                     && !world.is_entity_in_armistice_zone(e)
             });
-            self.attack_active = selected
+            self.auto_attack_active = selected
                 .iter()
-                .any(|&e| world.attack_targets.get(e).is_some());
+                .any(|&e| {
+                    world.construction.get(e).is_none()
+                        && world.weapons.get(e).is_some_and(|w| w.auto_attack)
+                });
+            self.attack_active = self.auto_attack_active
+                || selected
+                    .iter()
+                    .any(|&e| world.attack_targets.get(e).is_some());
+            if !self.can_attack || self.attack_active {
+                self.attack_hold = None;
+            }
             self.show_anchor = selected.iter().all(|&e| world.anchors.get(e).is_some());
             self.anchor_active = if self.show_anchor {
                 let all_detached = selected.iter().all(|&e| {
@@ -1134,6 +1173,18 @@ impl Ui {
                     .all(|&e| world.weapons.get(e).is_some_and(Weapon::is_empty));
                 let hovered_extract_hint = (self.hover_action == Some(6) && self.show_extract)
                     .then_some("G: Drive to nearest Extraction Point");
+                let hovered_attack_hint = (self.hover_action == Some(1)
+                    && self.can_attack
+                    && self.producer_kind.is_none())
+                .then(|| {
+                    if self.auto_attack_active {
+                        "A: Auto-attack ON (click to disable)"
+                    } else if self.attack_active {
+                        "A: Attacking (click to cancel)"
+                    } else {
+                        "A: Click target  |  Hold: Auto-attack"
+                    }
+                });
                 let hovered_prod_hint = self.hover_action.and_then(|idx| {
                     let pk = self.producer_kind?;
                     let slot = production_slots_for(pk).get(idx.checked_sub(1)?)?;
@@ -1149,22 +1200,27 @@ impl Ui {
                         _ => None,
                     }
                 });
-                self.stats.hint = hovered_extract_hint.or(hovered_prod_hint).or_else(|| match self.upgrade_mg {
-                    Some(UpgradeButtonState::Locked) => Some("Finish tower to upgrade"),
-                    Some(UpgradeButtonState::Available) => Some("U: Upgrade Machine Gun"),
-                    Some(UpgradeButtonState::Installing) => Some("Installing Machine Gun..."),
-                    _ if self.producer_kind.is_some() && !self.producer_ready => {
-                        Some("Finish building to produce")
-                    }
-                    _ if self.show_rally => Some("Y: Set collection point"),
-                    _ if any_refilling => Some("Refilling at Depot..."),
-                    _ if all_empty => Some("Empty - Refill at Depot"),
-                    _ => None,
-                });
+                self.stats.hint = hovered_extract_hint
+                    .or(hovered_attack_hint)
+                    .or(hovered_prod_hint)
+                    .or_else(|| match self.upgrade_mg {
+                        Some(UpgradeButtonState::Locked) => Some("Finish tower to upgrade"),
+                        Some(UpgradeButtonState::Available) => Some("U: Upgrade Machine Gun"),
+                        Some(UpgradeButtonState::Installing) => Some("Installing Machine Gun..."),
+                        _ if self.producer_kind.is_some() && !self.producer_ready => {
+                            Some("Finish building to produce")
+                        }
+                        _ if self.show_rally => Some("Y: Set collection point"),
+                        _ if any_refilling => Some("Refilling at Depot..."),
+                        _ if all_empty => Some("Empty - Refill at Depot"),
+                        _ => None,
+                    });
             }
             if !groups.is_empty() {
                 self.groups = groups;
             }
+        } else {
+            self.attack_hold = None;
         }
         let wanted = !suppressed && (!selected.is_empty() || pinned);
         if suppressed {
@@ -1242,10 +1298,16 @@ impl Ui {
             && contains(self.layout(win).panel, mouse)
     }
 
-    /// Call once per frame, first. Returns a UI action if a widget was clicked or an action
+    /// Convenience wrapper for tests / zero-dt single-frame input handling.
+    #[allow(dead_code)]
+    pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
+        self.handle_input_timed(0.0, input)
+    }
+
+    /// Call once per frame, first. Returns a UI action if a widget was clicked/held or an action
     /// hotkey (M / A / P, plus E / R for Artillery, or 1..7 for the build menu) was pressed,
     /// and swallows mouse presses that land on UI widgets. Releases pass through (see rule 2).
-    pub fn handle_input(&mut self, input: &mut FrameInput) -> Option<UiAction> {
+    pub fn handle_input_timed(&mut self, dt: f32, input: &mut FrameInput) -> Option<UiAction> {
         let win = input.window_size;
         self.shift_queuing = input.shift_down;
         self.hover_tile = None;
@@ -1255,6 +1317,7 @@ impl Ui {
 
         // Floating map build context menu takes priority while open
         if let Some(menu_state) = self.build_menu.as_mut() {
+            self.attack_hold = None;
             if !input.left_down {
                 menu_state.awaiting_open_release = false;
             }
@@ -1354,6 +1417,65 @@ impl Ui {
         let can_produce_kind = |kind: UnitKind| -> bool {
             self.producer_ready && self.producer_credits >= kind.def().cost
         };
+
+        // Check whether an in-progress Attack hold (for short-click target vs long-press auto-attack)
+        // completes or releases this frame.
+        if !self.has_selection
+            || !self.can_attack
+            || self.attack_active
+            || self.pending_order.is_some()
+            || self.producer_kind.is_some()
+        {
+            self.attack_hold = None;
+        }
+        if let Some(mut hold) = self.attack_hold {
+            let over_atk = self.interactive
+                && self.wants_mouse(input.mouse_pos, win)
+                && {
+                    let l = self.layout(win);
+                    let buttons = action_button_rects(l.actions, l.scale);
+                    tile_hit(&buttons, input.mouse_pos) == Some(1)
+                };
+            match hold.source {
+                AttackHoldSource::Mouse => {
+                    if input.left_down && !input.left_released {
+                        if over_atk {
+                            hold.elapsed += dt;
+                            self.pressed_action = Some(1);
+                            if hold.elapsed >= LONG_PRESS_DURATION {
+                                self.attack_hold = None;
+                                action = Some(UiAction::EnableAutoAttack);
+                            } else {
+                                self.attack_hold = Some(hold);
+                            }
+                        } else {
+                            self.attack_hold = None;
+                        }
+                    } else {
+                        self.attack_hold = None;
+                        if over_atk {
+                            action = Some(UiAction::Attack);
+                        }
+                    }
+                }
+                AttackHoldSource::Hotkey => {
+                    if input.action_attack_down {
+                        hold.elapsed += dt;
+                        self.pressed_action = Some(1);
+                        if hold.elapsed >= LONG_PRESS_DURATION {
+                            self.attack_hold = None;
+                            action = Some(UiAction::EnableAutoAttack);
+                        } else {
+                            self.attack_hold = Some(hold);
+                        }
+                    } else {
+                        self.attack_hold = None;
+                        action = Some(UiAction::Attack);
+                    }
+                }
+            }
+        }
+
         if self.has_selection {
             if self.can_move && input.action_move_down {
                 self.pressed_action = Some(0);
@@ -1385,12 +1507,21 @@ impl Ui {
                 action = Some(UiAction::Move);
             } else if self.show_rally && input.action_rally_pressed {
                 action = Some(UiAction::RallyPoint);
-            } else if self.can_attack && input.action_attack_pressed {
-                action = Some(if self.attack_active {
-                    UiAction::CancelAttack
+            } else if self.can_attack
+                && input.action_attack_pressed
+                && self.attack_hold.is_none()
+                && action.is_none()
+            {
+                if self.attack_active {
+                    action = Some(UiAction::CancelAttack);
+                } else if !input.action_attack_down {
+                    action = Some(UiAction::Attack);
                 } else {
-                    UiAction::Attack
-                });
+                    self.attack_hold = Some(AttackHold {
+                        source: AttackHoldSource::Hotkey,
+                        elapsed: 0.0,
+                    });
+                }
             } else if self.can_move && input.action_patrol_pressed {
                 action = Some(UiAction::Patrol);
             } else if self.show_anchor && input.action_anchor_pressed {
@@ -1457,10 +1588,24 @@ impl Ui {
                             self.pressed_action = Some(i);
                         }
                         if input.left_pressed {
-                            action = Some(match slot.action {
-                                UiAction::Attack if self.attack_active => UiAction::CancelAttack,
-                                other => other,
-                            });
+                            match slot.action {
+                                UiAction::Attack if self.attack_active => {
+                                    action = Some(UiAction::CancelAttack);
+                                }
+                                UiAction::Attack => {
+                                    if !input.left_down || input.left_released {
+                                        action = Some(UiAction::Attack);
+                                    } else if self.attack_hold.is_none() && action.is_none() {
+                                        self.attack_hold = Some(AttackHold {
+                                            source: AttackHoldSource::Mouse,
+                                            elapsed: 0.0,
+                                        });
+                                    }
+                                }
+                                other => {
+                                    action = Some(other);
+                                }
+                            }
                         }
                     }
                 }
@@ -1547,6 +1692,7 @@ impl Ui {
             self.can_move,
             self.can_attack,
             self.attack_active,
+            self.attack_hold_progress(),
         );
     }
 
@@ -1809,6 +1955,7 @@ fn draw_actions(
     can_move: bool,
     can_attack: bool,
     attack_active: bool,
+    attack_hold_progress: Option<f32>,
 ) {
     let buttons = action_button_rects(zone, scale);
     let slots = action_slots(
@@ -1876,6 +2023,20 @@ fn draw_actions(
             |d, cx, cy, s, color| draw_action_icon(d, slot.action, cx, cy, s, color),
         );
 
+        // Long-press charge bar on inactive ATK button while holding to re-enable auto-attack
+        if slot.action == UiAction::Attack {
+            if let Some(progress) = attack_hold_progress {
+                let (x, y, w) = (rect.x as i32, rect.y as i32, rect.width as i32);
+                let inner_w = (w - 2 * scale).max(1);
+                let fill_w = ((inner_w as f32) * progress.clamp(0.0, 1.0)).round() as i32;
+                let bar_h = (2 * scale).max(2);
+                d.draw_rectangle(x + scale, y + scale, inner_w, bar_h, Color::new(16, 20, 28, 220));
+                if fill_w > 0 {
+                    d.draw_rectangle(x + scale, y + scale, fill_w, bar_h, slot.accent);
+                }
+            }
+        }
+
         // Top-right cost badge (and bottom-right queue count when > 0) for unit production buttons
         if let UiAction::ProduceUnit(kind) = slot.action {
             let (x, y, w, h) =
@@ -1923,7 +2084,7 @@ fn draw_action_icon(
             d.draw_line(cx + r, cy, cx + r / 2, cy - r / 2 - t, color);
             d.draw_line(cx + r, cy, cx + r / 2, cy + r / 2 + t, color);
         }
-        UiAction::Attack | UiAction::CancelAttack => {
+        UiAction::Attack | UiAction::CancelAttack | UiAction::EnableAutoAttack => {
             // Crosshair reticle
             d.draw_circle_lines(cx, cy, r as f32, color);
             d.draw_line(cx - r - t, cy, cx - r / 2, cy, color);
@@ -2755,10 +2916,15 @@ mod tests {
             left_down: true,
             ..FrameInput::default()
         };
+        let make_release = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_released: true,
+            ..FrameInput::default()
+        };
 
         for (slot_idx, expected) in [
             (0, Some(UiAction::Move)),
-            (1, Some(UiAction::Attack)),
             (2, Some(UiAction::Patrol)),
             (3, None), // empty slot
         ] {
@@ -2768,6 +2934,15 @@ mod tests {
             assert_eq!(ui.hover_action, expected.map(|_| slot_idx));
             assert_eq!(ui.pressed_action, expected.map(|_| slot_idx));
         }
+
+        // Inactive Attack button (Scout): press starts hold, short release triggers manual Attack
+        let mut atk_press = make_click(center(btns[1]));
+        assert_eq!(ui.handle_input(&mut atk_press), None, "slot 1 press starts hold");
+        assert!(!atk_press.left_pressed, "panel must swallow press on slot 1");
+        assert_eq!(ui.hover_action, Some(1));
+        assert_eq!(ui.pressed_action, Some(1));
+        let mut atk_release = make_release(center(btns[1]));
+        assert_eq!(ui.handle_input(&mut atk_release), Some(UiAction::Attack), "slot 1 short release");
 
         // Sliding out: clicking Move must do nothing
         ui.update(1.0 / 60.0, &[], &w, false, None);
@@ -2806,22 +2981,26 @@ mod tests {
             assert_eq!(ui.pressed_action, None);
         }
 
-        // Single unit selected: M -> Move, A -> Attack, P -> Patrol (even with cursor on map)
+        // Single Scout selected (auto-attack OFF by default): M -> Move, P -> Patrol, short A tap -> Attack
         ui.update(1.0 / 60.0, &[u1], &w, false, None);
         for (m, a, p, expected, slot) in [
             (true, false, false, UiAction::Move, 0),
-            (false, true, false, UiAction::Attack, 1),
             (false, false, true, UiAction::Patrol, 2),
         ] {
             let mut input = key_input(m, a, p);
             assert_eq!(ui.handle_input(&mut input), Some(expected));
             assert_eq!(ui.pressed_action, Some(slot));
         }
+        let mut a_down = key_input(false, true, false);
+        assert_eq!(ui.handle_input(&mut a_down), None);
+        assert_eq!(ui.pressed_action, Some(1));
+        let mut a_up = key_input(false, false, false);
+        assert_eq!(ui.handle_input(&mut a_up), Some(UiAction::Attack));
 
-        // Group of units selected: M, A, P all still work
+        // Group including MediumTank (auto-attack ON by default): A immediately disables via CancelAttack
         ui.update(1.0 / 60.0, &[u1, u2], &w, false, None);
         let mut input = key_input(false, true, false);
-        assert_eq!(ui.handle_input(&mut input), Some(UiAction::Attack));
+        assert_eq!(ui.handle_input(&mut input), Some(UiAction::CancelAttack));
         assert_eq!(ui.pressed_action, Some(1));
 
         // Selection emptied (panel sliding out): M, A, P immediately stop firing
@@ -3242,14 +3421,21 @@ mod tests {
         assert_eq!(ui.handle_input(&mut a_press), None);
         assert_eq!(ui.handle_input(&mut make_click(center(btns[4]))), Some(UiAction::Detach));
 
-        // Complete 5s anchor deploy -> Attacking Mode: Attack available, Move/Patrol unavailable
+        // Complete 5s anchor deploy -> Attacking Mode: Attack available (auto-attack OFF by default), Move/Patrol unavailable
         for _ in 0..99 {
             sim.tick();
         }
         ui.update(1.0 / 60.0, &[art], &sim.world, false, None);
-        assert!(!ui.can_move && ui.can_attack);
+        assert!(!ui.can_move && ui.can_attack && !ui.attack_active);
         assert_eq!(ui.handle_input(&mut make_click(center(btns[0]))), None);
-        assert_eq!(ui.handle_input(&mut make_click(center(btns[1]))), Some(UiAction::Attack));
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[1]))), None);
+        let mut atk_release = FrameInput {
+            mouse_pos: center(btns[1]),
+            window_size: win,
+            left_released: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut atk_release), Some(UiAction::Attack));
         assert_eq!(ui.handle_input(&mut make_click(center(btns[2]))), None);
         assert_eq!(ui.handle_input(&mut m_press), None);
         assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::Attack));
@@ -3281,11 +3467,12 @@ mod tests {
     }
 
     #[test]
-    fn attack_button_shows_active_while_attacking_and_toggles_off_to_cancel() {
+    fn attack_button_defaults_to_auto_attack_except_scout_and_artillery_and_supports_short_click_and_long_press() {
         use crate::sim::commands::Command;
         let win = Vector2::new(1280.0, 720.0);
         let mut sim = crate::sim::Sim::new();
         let tank = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -10.5, z: -8.5 }, 0);
+        let scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -9.5, z: -8.5 }, 0);
 
         let mut ui = Ui::new();
         for _ in 0..60 {
@@ -3295,43 +3482,103 @@ mod tests {
         let l = ui.layout(win);
         let btns = action_button_rects(l.actions, l.scale);
         let atk_center = Vector2::new(btns[1].x + btns[1].width * 0.5, btns[1].y + btns[1].height * 0.5);
-        let make_click = |pos: Vector2| FrameInput {
+        let make_press = |pos: Vector2| FrameInput {
             mouse_pos: pos,
             window_size: win,
             left_pressed: true,
             left_down: true,
             ..FrameInput::default()
         };
-        let mut a_press = FrameInput {
+        let make_hold = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        let make_release = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_released: true,
+            ..FrameInput::default()
+        };
+        let mut a_tap = FrameInput {
             window_size: win,
             action_attack_pressed: true,
             ..FrameInput::default()
         };
 
-        // Idle: Attack button is inactive; clicking or pressing A arms Attack targeting
-        assert!(!ui.attack_active);
-        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::Attack));
-        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::Attack));
+        // 1. HeavyTank starts with auto-attack ENABLED: Attack button is active; clicking or pressing A disables it
+        assert!(ui.attack_active && ui.auto_attack_active);
+        assert_eq!(ui.handle_input_timed(0.016, &mut make_press(atk_center)), Some(UiAction::CancelAttack));
+        assert_eq!(ui.handle_input_timed(0.016, &mut a_tap), Some(UiAction::CancelAttack));
 
-        // After issuing AttackGround and returning to the panel: Attack button is active ("enabled")
+        // 2. Apply disable -> button turns inactive
+        sim.push_command(Command::CancelAttack { units: vec![tank] });
+        sim.push_command(Command::SetAutoAttack { units: vec![tank], enabled: false });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        assert!(!ui.attack_active && !ui.auto_attack_active);
+
+        // 3. Short click on inactive Attack button (release before LONG_PRESS_DURATION) -> manual Attack target mode
+        assert_eq!(ui.handle_input_timed(0.016, &mut make_press(atk_center)), None);
+        assert_eq!(ui.handle_input_timed(0.08, &mut make_hold(atk_center)), None);
+        assert_eq!(ui.handle_input_timed(0.016, &mut make_release(atk_center)), Some(UiAction::Attack));
+
+        // 4. Issuing manual AttackGround highlights button active; clicking cancels it back to inactive
         sim.push_command(Command::AttackGround {
             units: vec![tank],
             target: Position { x: -5.5, z: -8.5 },
         });
         sim.tick();
         ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
-        assert!(ui.attack_active);
-
-        // Clicking the already-enabled Attack button (or pressing A) disables it via CancelAttack
-        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::CancelAttack));
-        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::CancelAttack));
-
-        // Applying CancelAttack clears the attack state and returns the button to inactive
+        assert!(ui.attack_active && !ui.auto_attack_active);
+        assert_eq!(ui.handle_input_timed(0.016, &mut make_press(atk_center)), Some(UiAction::CancelAttack));
         sim.push_command(Command::CancelAttack { units: vec![tank] });
         sim.tick();
         ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
         assert!(!ui.attack_active);
-        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::Attack));
+
+        // 5. Long-pressing inactive Attack button shows charge indicator and re-enables auto-attack
+        assert_eq!(ui.handle_input_timed(0.016, &mut make_press(atk_center)), None);
+        assert!(ui.attack_hold_progress().is_none());
+        assert_eq!(
+            ui.handle_input_timed(LONG_PRESS_INDICATOR_DELAY + 0.05, &mut make_hold(atk_center)),
+            None
+        );
+        let prog = ui.attack_hold_progress().expect("hold progress should be visible");
+        assert!(prog > 0.0 && prog < 1.0);
+        assert_eq!(
+            ui.handle_input_timed(LONG_PRESS_DURATION, &mut make_hold(atk_center)),
+            Some(UiAction::EnableAutoAttack)
+        );
+        assert!(ui.attack_hold_progress().is_none());
+        // Releasing after long-press already fired does not trigger Attack
+        assert_eq!(ui.handle_input_timed(0.016, &mut make_release(atk_center)), None);
+
+        sim.push_command(Command::SetAutoAttack { units: vec![tank], enabled: true });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
+        assert!(ui.attack_active && ui.auto_attack_active);
+
+        // 6. Scout starts with auto-attack DISABLED; holding A hotkey re-enables auto-attack
+        ui.update(1.0 / 60.0, &[scout], &sim.world, false, None);
+        assert!(!ui.attack_active && !ui.auto_attack_active);
+        let mut a_down_press = FrameInput {
+            window_size: win,
+            action_attack_pressed: true,
+            action_attack_down: true,
+            ..FrameInput::default()
+        };
+        let mut a_down_hold = FrameInput {
+            window_size: win,
+            action_attack_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input_timed(0.016, &mut a_down_press), None);
+        assert_eq!(
+            ui.handle_input_timed(LONG_PRESS_DURATION + 0.05, &mut a_down_hold),
+            Some(UiAction::EnableAutoAttack)
+        );
     }
 
     #[test]
@@ -3781,22 +4028,36 @@ mod tests {
         };
         assert_eq!(ui.handle_input(&mut make_click(atk_center)), None);
 
-        // 2. Once completed: Attack button is enabled (clicking or pressing A arms Attack)
+        // 2. Once completed: Attack button is active (auto-attack ON); clicking disables it
         sim.world.construction.remove(turret);
         ui.update(1.0 / 60.0, &[turret], &sim.world, false, None);
-        assert!(ui.can_attack && !ui.can_move && !ui.attack_active);
+        assert!(ui.can_attack && !ui.can_move && ui.attack_active && ui.auto_attack_active);
         let turret_wpn = BuildingKind::Turret.def().weapon.expect("turret weapon");
         assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Damage" && *v == turret_wpn.damage.to_string()));
         assert!(ui.stats.rows.iter().any(|(k, _)| *k == "Reload"));
 
-        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::Attack));
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), Some(UiAction::CancelAttack));
         let mut a_press = FrameInput {
             window_size: win,
             action_attack_pressed: true,
             action_attack_down: true,
             ..FrameInput::default()
         };
-        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::Attack));
+        assert_eq!(ui.handle_input(&mut a_press), Some(UiAction::CancelAttack));
+
+        // After disabling auto-attack: short click or A tap arms manual Attack targeting
+        sim.push_command(Command::SetAutoAttack { units: vec![turret], enabled: false });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[turret], &sim.world, false, None);
+        assert!(!ui.attack_active);
+        assert_eq!(ui.handle_input(&mut make_click(atk_center)), None);
+        let mut atk_release = FrameInput {
+            mouse_pos: atk_center,
+            window_size: win,
+            left_released: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut atk_release), Some(UiAction::Attack));
 
         // 3. With a manual target assigned: Attack button highlights active and clicking cancels it
         sim.push_command(Command::AttackUnit { units: vec![turret], target: enemy });
@@ -3979,19 +4240,19 @@ mod tests {
         };
         assert_eq!(ui.handle_input(&mut a_press), None);
 
-        // Moving outside Armistice Zone restores Attack action
+        // Moving outside Armistice Zone restores Attack action (LightTank has auto-attack ON by default)
         sim.world.positions.insert(
             tank,
             Position { x: zone.center.x - zone.armistice_radius - 2.0, z: zone.center.z },
         );
         ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
-        assert!(ui.can_move && ui.can_attack);
+        assert!(ui.can_move && ui.can_attack && ui.attack_active);
         let mut a_press2 = FrameInput {
             window_size: win,
             action_attack_pressed: true,
             ..FrameInput::default()
         };
-        assert_eq!(ui.handle_input(&mut a_press2), Some(UiAction::Attack));
+        assert_eq!(ui.handle_input(&mut a_press2), Some(UiAction::CancelAttack));
     }
 
     #[test]

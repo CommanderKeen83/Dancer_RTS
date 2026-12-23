@@ -82,6 +82,12 @@ impl UnitKind {
         UnitKind::HeavyTank,
     ];
 
+    /// True if this unit automatically fires at approaching visible enemies by default.
+    /// Enabled for all combat units except `Artillery` and `Scout`.
+    pub fn default_auto_attack(self) -> bool {
+        !matches!(self, UnitKind::Artillery | UnitKind::Scout)
+    }
+
     pub fn def(self) -> &'static UnitDef {
         match self {
             UnitKind::Scout => &UnitDef {

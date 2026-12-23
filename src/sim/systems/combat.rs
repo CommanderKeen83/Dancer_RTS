@@ -124,7 +124,7 @@ pub fn update_combat(w: &mut World) {
         }
 
         // 1. Tick down reload cooldown and retaliatory auto-fire timer; clear previous tick's engaged flag
-        let (weapon_def, cooldown_ready, retaliating, is_empty) = {
+        let (weapon_def, cooldown_ready, retaliating, is_empty, auto_attack) = {
             let Some(wpn) = w.weapons.get_mut(e) else {
                 continue;
             };
@@ -136,7 +136,7 @@ pub fn update_combat(w: &mut World) {
                 wpn.retaliate_ticks -= 1;
             }
             wpn.engaged = false;
-            (wpn.def, wpn.cooldown_ticks == 0, was_retaliating, wpn.is_empty())
+            (wpn.def, wpn.cooldown_ticks == 0, was_retaliating, wpn.is_empty(), wpn.auto_attack)
         };
 
         // Empty finite-ammo units drop active attack orders so they don't chase enemies unarmed
@@ -161,7 +161,7 @@ pub fn update_combat(w: &mut World) {
         let can_move = w.can_move(e);
         let ready = cooldown_ready && can_fire;
 
-        // 2. Resolve explicit AttackTarget (if any) or fall back to retaliatory auto-fire when under attack
+        // 2. Resolve explicit AttackTarget (if any) or fall back to auto-attack / retaliatory fire
         let order = w.attack_targets.get(e).copied();
         match order {
             Some(AttackTarget::Unit(target)) => {
@@ -172,7 +172,7 @@ pub fn update_combat(w: &mut World) {
                     w.attack_targets.remove(e);
                     w.move_targets.remove(e);
                     w.paths.remove(e);
-                    if can_fire && (retaliating || w.buildings.get(e).is_some()) {
+                    if can_fire && (retaliating || auto_attack) {
                         try_idle_engage(w, e, pos, owner, weapon_def, ready);
                     }
                     continue;
@@ -219,14 +219,14 @@ pub fn update_combat(w: &mut World) {
                 }
             }
             None => {
-                let auto_engage = retaliating || w.buildings.get(e).is_some();
+                let auto_engage = retaliating || auto_attack;
                 if !can_fire || !auto_engage {
                     continue;
                 }
                 if !w.is_unit_moving(e) {
                     try_idle_engage(w, e, pos, owner, weapon_def, ready);
                 } else if ready {
-                    // Moving on an explicit Move order while under fire: take opportunistic shots only if already aimed
+                    // Moving on an explicit Move order with auto-attack or while under fire: take opportunistic shots if aimed
                     let facing_arc = w.facings.get(e).copied().map(|f| (f, MOVE_FIRE_ARC));
                     if let Some((enemy, tpos)) = find_nearest_enemy(
                         w,
@@ -824,6 +824,7 @@ mod tests {
         let blocker = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -9.5, z: -8.5 }, 0);
         let enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -6.5, z: -8.5 }, 1);
         sim.world.weapons.remove(blocker);
+        sim.world.weapons.remove(enemy);
 
         let blocker_hp0 = sim.world.healths.get(blocker).unwrap().current;
         let enemy_hp0 = sim.world.healths.get(enemy).unwrap().current;
@@ -1174,30 +1175,54 @@ mod tests {
     }
 
     #[test]
-    fn units_hold_fire_by_default_and_retaliate_when_hit_by_enemy() {
+    fn units_auto_attack_by_default_except_scout_and_artillery_and_can_toggle_hold_fire() {
+        // 1. Default auto_attack flags match spec: enabled for all units except Artillery and Scout
+        for kind in UnitKind::ALL {
+            let mut sim = empty_sim();
+            let u = sim.world.spawn_unit(kind, Position { x: -10.5, z: -8.5 }, 0);
+            let expected = !matches!(kind, UnitKind::Artillery | UnitKind::Scout);
+            assert_eq!(
+                sim.world.weapons.get(u).unwrap().auto_attack,
+                expected,
+                "{kind:?} default auto_attack should be {expected}"
+            );
+        }
+
+        // 2. Combat unit (MediumTank) automatically shoots approaching visible enemy by default
         let mut sim = empty_sim();
         let player_tank = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
         let enemy_tank = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -4.5, z: -8.5 }, 1);
-        let p_hp0 = sim.world.healths.get(player_tank).unwrap().current;
+        sim.world.weapons.remove(enemy_tank);
         let e_hp0 = sim.world.healths.get(enemy_tank).unwrap().current;
 
-        // 1. Both tanks are within range and facing each other, yet hold fire with no commands
-        for _ in 0..40 {
+        for _ in 0..30 {
             sim.tick();
+        }
+        assert!(
+            sim.world.healths.get(enemy_tank).unwrap().current < e_hp0,
+            "MediumTank should auto-fire at visible enemies in range by default"
+        );
+        assert!(sim.world.entities.is_alive(player_tank));
+
+        // 3. Disabling auto-attack makes units hold fire until damaged (retaliation) or re-enabled
+        let mut sim2 = empty_sim();
+        let p_tank = sim2.world.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
+        let e_tank = sim2.world.spawn_unit(UnitKind::MediumTank, Position { x: -4.5, z: -8.5 }, 1);
+        sim2.push_command(Command::SetAutoAttack { units: vec![p_tank, e_tank], enabled: false });
+        for _ in 0..40 {
+            sim2.tick();
             assert!(
-                sim.world.projectiles.is_empty(),
-                "units must not auto-fire when neither commanded nor damaged"
+                sim2.world.projectiles.is_empty(),
+                "units with auto-attack disabled must hold fire until commanded or damaged"
             );
         }
-        assert_eq!(sim.world.healths.get(player_tank).unwrap().current, p_hp0);
-        assert_eq!(sim.world.healths.get(enemy_tank).unwrap().current, e_hp0);
 
-        // 2. Player attacks enemy tank -> once hit, enemy tank automatically retaliates without any command!
-        sim.push_command(Command::AttackUnit { units: vec![player_tank], target: enemy_tank });
+        // Player attacks enemy tank -> once hit, enemy tank retaliates even with auto-attack disabled
+        sim2.push_command(Command::AttackUnit { units: vec![p_tank], target: e_tank });
         let mut enemy_returned_fire = false;
         for _ in 0..45 {
-            sim.tick();
-            if sim.world.projectiles.iter().any(|p| p.owner == 1) {
+            sim2.tick();
+            if sim2.world.projectiles.iter().any(|p| p.owner == 1) {
                 enemy_returned_fire = true;
                 break;
             }
@@ -1207,8 +1232,33 @@ mod tests {
             "enemy tank should enter retaliatory auto-fire after taking damage from player shell"
         );
         assert!(
-            sim.world.weapons.get(enemy_tank).unwrap().retaliate_ticks > 0,
+            sim2.world.weapons.get(e_tank).unwrap().retaliate_ticks > 0,
             "taking damage should activate retaliate_ticks"
+        );
+
+        // 4. Scout and anchored Artillery hold fire by default, and fire once auto-attack is re-enabled
+        let mut sim3 = empty_sim();
+        let scout = sim3.world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        let art = sim3.world.spawn_unit(UnitKind::Artillery, Position { x: -18.5, z: -8.5 }, 0);
+        sim3.world.anchors.get_mut(art).unwrap().phase = AnchorPhase::Anchored;
+        let dummy = sim3.world.spawn_unit(UnitKind::HeavyTank, Position { x: -7.5, z: -8.5 }, 1);
+        sim3.world.weapons.remove(dummy);
+
+        for _ in 0..25 {
+            sim3.tick();
+            assert!(
+                sim3.world.projectiles.is_empty(),
+                "Scout and Artillery must hold fire by default"
+            );
+        }
+
+        sim3.push_command(Command::SetAutoAttack { units: vec![scout, art], enabled: true });
+        for _ in 0..30 {
+            sim3.tick();
+        }
+        assert!(
+            sim3.world.healths.get(dummy).unwrap().current < UnitKind::HeavyTank.def().max_hp,
+            "re-enabling auto-attack on Scout/Artillery should make them fire on sight"
         );
     }
 
@@ -1217,14 +1267,16 @@ mod tests {
         let mut sim = empty_sim();
         let tank = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -10.5, z: -8.5 }, 0);
         let enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -8.5 }, 1);
+        sim.world.weapons.remove(enemy);
         sim.world.healths.get_mut(enemy).unwrap().current = 10_000;
         sim.world.healths.get_mut(enemy).unwrap().max = 10_000;
 
-        // 1. Idle LightTank holds fire by default
+        // 1. Disable auto-attack so tank holds fire unless damaged
+        sim.push_command(Command::SetAutoAttack { units: vec![tank], enabled: false });
         for _ in 0..20 {
             sim.tick();
         }
-        assert!(sim.world.projectiles.is_empty(), "idle tank must hold fire before taking damage");
+        assert!(sim.world.projectiles.is_empty(), "tank with auto-attack disabled must hold fire before taking damage");
 
         // 2. Taking damage in any form (here DebugDamage) triggers auto-fire for RETALIATE_DURATION_SECS (10s = 200 ticks)
         let retaliate_ticks = crate::sim::components::Weapon::retaliation_ticks();
@@ -1243,7 +1295,7 @@ mod tests {
             "retaliation timer should expire after quiet period"
         );
 
-        // 3. After the quiet period expires (even once reload finishes), tank returns to command-only hold-fire
+        // 3. After the quiet period expires (even once reload finishes), tank returns to hold-fire
         for _ in 0..100 {
             sim.world.projectiles.clear();
             sim.tick();
@@ -1272,12 +1324,14 @@ mod tests {
     }
 
     #[test]
-    fn unit_holds_fire_after_killing_ordered_target_if_not_damaged() {
+    fn unit_holds_fire_after_killing_ordered_target_when_auto_attack_disabled() {
         let mut sim = empty_sim();
         let tank = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -10.5, z: -8.5 }, 0);
         let target1 = sim.world.spawn_unit(UnitKind::Scout, Position { x: -5.5, z: -8.5 }, 1);
         let bystander = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -4.5 }, 1);
+        sim.world.weapons.remove(bystander);
 
+        sim.push_command(Command::SetAutoAttack { units: vec![tank], enabled: false });
         sim.push_command(Command::AttackUnit { units: vec![tank], target: target1 });
         // Run enough ticks for HeavyTank to kill target1 and finish its 6s (120-tick) reload + extra margin
         for _ in 0..200 {
@@ -1289,7 +1343,7 @@ mod tests {
             sim.world.entities.is_alive(bystander)
                 && sim.world.healths.get(bystander).unwrap().current
                     == sim.world.healths.get(bystander).unwrap().max,
-            "undamaged tank must not auto-fire at other enemies after killing its ordered target"
+            "tank with auto-attack disabled must not auto-fire at other enemies after killing its ordered target"
         );
     }
 
@@ -1633,12 +1687,21 @@ mod tests {
             sim.world.weapons.remove(enemy);
             let unit = sim.world.spawn_unit(kind, start, 0);
 
-            // 1. Holds fire by default even when enemy is inside short range (3.0 units)
+            if kind == UnitKind::Soldier {
+                // Soldier auto-attacks on sight by default; disabling auto-attack makes it hold fire
+                sim.tick();
+                assert_eq!(sim.world.projectiles.len(), 1, "Soldier should auto-fire on sight by default");
+                sim.world.projectiles.clear();
+                sim.push_command(Command::SetAutoAttack { units: vec![unit], enabled: false });
+                sim.tick();
+            }
+
+            // 1. Holds fire when auto-attack is off (default for Scout, toggled off for Soldier)
             for _ in 0..15 {
                 sim.tick();
                 assert!(
                     sim.world.projectiles.is_empty(),
-                    "{kind:?} should hold fire until commanded or damaged"
+                    "{kind:?} should hold fire when auto-attack is disabled"
                 );
             }
 

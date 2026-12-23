@@ -72,7 +72,7 @@ impl Application {
         while !self.rl.window_should_close() {
             let dt = self.rl.get_frame_time().min(0.25);
             let mut input = self.handle_input();
-            if let Some(action) = self.ui.handle_input(&mut input) {
+            if let Some(action) = self.ui.handle_input_timed(dt, &mut input) {
                 self.apply_ui_action(action);
             }
             self.handle_pending_order(&mut input);
@@ -106,7 +106,16 @@ impl Application {
             UiAction::CancelAttack => {
                 let units = self.selection.sorted();
                 if !units.is_empty() {
-                    self.sim.push_command(Command::CancelAttack { units });
+                    self.sim.push_command(Command::CancelAttack { units: units.clone() });
+                    self.sim.push_command(Command::SetAutoAttack { units, enabled: false });
+                    self.pending_order = None;
+                    self.order_queued_any = false;
+                }
+            }
+            UiAction::EnableAutoAttack => {
+                let units = self.selection.sorted();
+                if !units.is_empty() {
+                    self.sim.push_command(Command::SetAutoAttack { units, enabled: true });
                     self.pending_order = None;
                     self.order_queued_any = false;
                 }
