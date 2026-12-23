@@ -14,9 +14,16 @@ use crate::sim::World;
 /// using a radar-style glowing overlay, switching seamlessly to full physical pad/beacon
 /// geometry wherever the local player has direct vision.
 pub fn draw_export_zone(d3: &mut impl RaylibDraw3D, world: &World) {
-    let Some(zone) = world.export_zone else {
-        return;
-    };
+    for &zone in &world.export_zones {
+        draw_single_export_zone(d3, world, zone);
+    }
+}
+
+fn draw_single_export_zone(
+    d3: &mut impl RaylibDraw3D,
+    world: &World,
+    zone: crate::sim::export_zone::ExportZone,
+) {
     let map = &world.map;
     let center = zone.center;
 

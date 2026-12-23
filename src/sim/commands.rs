@@ -23,6 +23,7 @@ pub enum Command {
     UpgradeBuilding { units: Vec<Entity>, upgrade: BuildingUpgrade },
     SetRallyPoint { buildings: Vec<Entity>, target: Position },
     ProduceUnit { buildings: Vec<Entity>, kind: UnitKind },
+    Extract { units: Vec<Entity> },
     DebugDamage { units: Vec<Entity>, amount: i32 },
 }
 
@@ -53,6 +54,7 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
             Command::ProduceUnit { buildings, kind } => {
                 w.queue_unit_production(&buildings, kind);
             }
+            Command::Extract { units } => order_extract(w, &units),
             Command::DebugDamage { units, amount } => apply_debug_damage(w, &units, amount),
         }
     }
@@ -426,8 +428,188 @@ fn order_move_normal(w: &mut World, movers: &[Entity], target: Position, append:
     }
 }
 
+fn nearest_export_zone_index(w: &World, from: Position) -> Option<usize> {
+    let mut best: Option<(usize, f32, Position)> = None;
+    for (idx, zone) in w.export_zones.iter().enumerate() {
+        let dx = zone.center.x - from.x;
+        let dz = zone.center.z - from.z;
+        let d2 = dx * dx + dz * dz;
+        let better = match best {
+            None => true,
+            Some((_, best_d2, best_c)) => {
+                d2 < best_d2 - 1e-6
+                    || ((d2 - best_d2).abs() <= 1e-6
+                        && (zone.center.x, zone.center.z) < (best_c.x, best_c.z))
+            }
+        };
+        if better {
+            best = Some((idx, d2, zone.center));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
+}
+
+/// Orders all selected mobile units to drive into their nearest Extraction Point (Export Zone).
+/// Formations march intact to the Extraction Point nearest their centroid; unformed units
+/// each route to the Extraction Point nearest their own position and park inside the yellow ring.
+fn order_extract(w: &mut World, units: &[Entity]) {
+    if w.export_zones.is_empty() {
+        return;
+    }
+    let movers = collect_movers(w, units);
+    if movers.is_empty() {
+        return;
+    }
+
+    for &e in &movers {
+        w.attack_targets.remove(e);
+    }
+
+    if selection_formation(&movers, w).is_some() {
+        let centroid = compute_centroid(w, &movers);
+        if let Some(zone) = w.nearest_export_zone(centroid) {
+            order_move(w, &movers, zone.center, false);
+        }
+        return;
+    }
+
+    let mut by_zone: BTreeMap<usize, Vec<Entity>> = BTreeMap::new();
+    for &e in &movers {
+        let Some(&pos) = w.positions.get(e) else {
+            continue;
+        };
+        let Some(zone_idx) = nearest_export_zone_index(w, pos) else {
+            continue;
+        };
+        by_zone.entry(zone_idx).or_default().push(e);
+    }
+
+    for (zone_idx, group) in by_zone {
+        let zone = w.export_zones[zone_idx];
+        for &e in &group {
+            w.detach_from_formation(e);
+        }
+
+        let n = group.len();
+        let cols = (n as f32).sqrt().ceil() as usize;
+        let rows = (n + cols - 1) / cols;
+
+        for (i, &e) in group.iter().enumerate() {
+            let col = (i % cols) as f32;
+            let row = (i / cols) as f32;
+            let mut ox = (col - (cols as f32 - 1.0) / 2.0) * FORMATION_SPACING;
+            let mut oz = (row - (rows as f32 - 1.0) / 2.0) * FORMATION_SPACING;
+
+            let radius = w.radii.get(e).map_or(MAX_UNIT_RADIUS, |r| r.0);
+            let max_offset = (zone.export_radius - radius - 0.1).max(0.25);
+            let dist = ox.hypot(oz);
+            if dist > max_offset {
+                let scale = max_offset / dist;
+                ox *= scale;
+                oz *= scale;
+            }
+
+            let dest = Position { x: zone.center.x + ox, z: zone.center.z + oz };
+            let dest = w.map.clamp(dest, radius);
+            let Some(dest) = w.map.nearest_passable(dest) else {
+                continue;
+            };
+            w.move_targets.insert(e, MoveTarget(dest));
+            w.paths.remove(e);
+            w.move_queues.remove(e);
+        }
+    }
+}
+
 fn apply_debug_damage(w: &mut World, units: &[Entity], amount: i32) {
     for &e in units {
         w.apply_damage(e, amount);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::export_zone::ExportZone;
+    use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+    use crate::sim::Sim;
+
+    fn flat_sim(w: u32, h: u32) -> Sim {
+        let mut sim = Sim::new();
+        let all: Vec<Entity> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+        sim.world.map = Map::from_tiles(w, h, vec![TerrainKind::Grass; (w * h) as usize]);
+        sim.world.export_zones.clear();
+        sim
+    }
+
+    #[test]
+    fn extract_command_routes_mobile_units_into_export_zone_and_ignores_structures() {
+        let mut sim = flat_sim(24, 24);
+        let zone = ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5);
+        sim.world.export_zones.push(zone);
+
+        let tank = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -8.0, z: 0.0 }, 0);
+        let soldier = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -8.0, z: 2.0 }, 0);
+        let anchored_art =
+            sim.world.spawn_unit(UnitKind::Artillery, Position { x: -6.0, z: -2.0 }, 0);
+        sim.world.anchors.get_mut(anchored_art).unwrap().phase = AnchorPhase::Anchored;
+        let barracks = sim
+            .world
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 18, z: 18 }, 0)
+            .expect("barracks spawns");
+
+        sim.push_command(Command::Extract {
+            units: vec![tank, soldier, anchored_art, barracks],
+        });
+        sim.tick();
+
+        // Mobile units receive destinations strictly inside the yellow export ring
+        for u in [tank, soldier] {
+            let target = sim.world.move_targets.get(u).expect("mobile unit got move target").0;
+            assert!(
+                zone.contains_export(target),
+                "extract target ({}, {}) should be inside export zone",
+                target.x,
+                target.z
+            );
+        }
+
+        // Structures and anchored Artillery do not receive move targets
+        assert!(sim.world.move_targets.get(anchored_art).is_none());
+        assert!(sim.world.move_targets.get(barracks).is_none());
+
+        // Simulating forward lets the mobile units actually arrive inside the yellow ring
+        for _ in 0..200 {
+            sim.tick();
+        }
+        assert!(sim.world.is_entity_in_export_zone(tank));
+        assert!(sim.world.is_entity_in_export_zone(soldier));
+    }
+
+    #[test]
+    fn extract_command_picks_nearest_extraction_point_among_multiple() {
+        let mut sim = flat_sim(40, 24);
+        let zone_west = ExportZone::new(Position { x: -12.0, z: 0.0 }, 3.0, 7.5);
+        let zone_east = ExportZone::new(Position { x: 12.0, z: 0.0 }, 3.0, 7.5);
+        sim.world.export_zones.push(zone_west);
+        sim.world.export_zones.push(zone_east);
+
+        let west_scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -5.0, z: 4.0 }, 0);
+        let east_tank =
+            sim.world.spawn_unit(UnitKind::MediumTank, Position { x: 6.0, z: -3.0 }, 0);
+
+        sim.push_command(Command::Extract { units: vec![west_scout, east_tank] });
+        sim.tick();
+
+        let west_dest = sim.world.move_targets.get(west_scout).expect("west target").0;
+        let east_dest = sim.world.move_targets.get(east_tank).expect("east target").0;
+
+        assert!(zone_west.contains_export(west_dest));
+        assert!(!zone_east.contains_export(west_dest));
+        assert!(zone_east.contains_export(east_dest));
+        assert!(!zone_west.contains_export(east_dest));
     }
 }

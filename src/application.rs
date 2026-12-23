@@ -157,6 +157,14 @@ impl Application {
                     self.sim.push_command(Command::ProduceUnit { buildings, kind });
                 }
             }
+            UiAction::Extract => {
+                let units = self.selection.sorted();
+                if !units.is_empty() {
+                    self.sim.push_command(Command::Extract { units });
+                    self.pending_order = None;
+                    self.order_queued_any = false;
+                }
+            }
         }
     }
 
@@ -372,6 +380,8 @@ impl Application {
             action_upgrade_down: self.rl.is_key_down(KeyboardKey::KEY_U),
             action_rally_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_Y),
             action_rally_down: self.rl.is_key_down(KeyboardKey::KEY_Y),
+            action_extract_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_G),
+            action_extract_down: self.rl.is_key_down(KeyboardKey::KEY_G),
             build_hotkey_pressed: build_keys.iter().position(|&k| self.rl.is_key_pressed(k)),
             build_hotkey_down: build_keys.iter().position(|&k| self.rl.is_key_down(k)),
             escape_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),

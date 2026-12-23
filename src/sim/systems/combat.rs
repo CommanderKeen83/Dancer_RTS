@@ -715,7 +715,7 @@ mod tests {
         for e in all {
             sim.world.despawn(e);
         }
-        sim.world.export_zone = None;
+        sim.world.export_zones.clear();
         sim
     }
 
@@ -1775,7 +1775,7 @@ mod tests {
         sim.world.map = Map::from_tiles(w, d, vec![TerrainKind::Grass; (w * d) as usize]);
         sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
         let zone = ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5);
-        sim.world.export_zone = Some(zone);
+        sim.world.export_zones = vec![zone];
 
         // Two opposing units inside the Armistice / Export Zone
         let inside_p0 = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -2.0, z: 0.0 }, 0);
@@ -1832,7 +1832,7 @@ mod tests {
         sim.world.map = Map::from_tiles(w, d, vec![TerrainKind::Grass; (w * d) as usize]);
         sim.world.fog = crate::sim::fog::FogOfWar::new(&sim.world.map);
         let zone = ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5);
-        sim.world.export_zone = Some(zone);
+        sim.world.export_zones = vec![zone];
 
         // Enemy stands just inside the western border of the Armistice Zone (x = -7.0, r = 7.5)
         let sheltered = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -7.0, z: 0.0 }, 1);

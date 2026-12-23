@@ -8,7 +8,7 @@ use crate::sim::{
     components::{AnchorPhase, Weapon},
     defs::{BuildingUpgrade, EntityKind, UnitKind},
     ecs::Entity,
-    export_zone::HelicopterPhase,
+    export_zone::{ExportContractQuote, HelicopterPhase},
     formation::{selection_formation, FormationKind},
     World,
 };
@@ -71,6 +71,7 @@ pub enum UiAction {
     Upgrade(BuildingUpgrade),
     RallyPoint,
     ProduceUnit(UnitKind),
+    Extract,
 }
 
 /// Active map-targeting mode armed from the command card or build menu (local client state).
@@ -147,9 +148,12 @@ pub const BUILD_MENU_COLS: usize = 3;
 pub const BUILD_MENU_ROWS: usize = BUILD_SLOTS.len().div_ceil(BUILD_MENU_COLS);
 pub const BUILD_MENU_SLOTS: usize = BUILD_MENU_COLS * BUILD_MENU_ROWS;
 
-/// 3 columns x 2 rows command card (row-major): top row holds Move, Attack, Patrol;
-/// bottom row displays Anchor/Detach for Artillery or Formations when >1 non-artillery unit is selected.
-const BASE_ACTION_SLOTS: [Option<ActionSlot>; 6] = [
+/// 4 columns x 2 rows command card:
+/// - slots 0..3 (row 0, cols 0..3): Move, Attack, Patrol (or Rally + Production for buildings)
+/// - slots 3..6 (row 1, cols 0..3): Anchor/Detach for Artillery, Formations for multi-unit, MG upgrade for tower
+/// - slot 6 (row 0, col 3): Dollar ($) Extract action for all non-structure units
+/// - slot 7 (row 1, col 3): reserved
+const BASE_ACTION_SLOTS: [Option<ActionSlot>; 8] = [
     Some(ActionSlot {
         action: UiAction::Move,
         label: "MOV",
@@ -171,7 +175,16 @@ const BASE_ACTION_SLOTS: [Option<ActionSlot>; 6] = [
     None,
     None,
     None,
+    None,
+    None,
 ];
+
+const EXTRACT_SLOT: ActionSlot = ActionSlot {
+    action: UiAction::Extract,
+    label: "EXT",
+    hotkey: "G",
+    accent: Color::new(248, 204, 68, 255),
+};
 
 const ANCHOR_SLOTS: [ActionSlot; 2] = [
     ActionSlot {
@@ -279,9 +292,10 @@ fn action_slots(
     show_upgrade_mg: bool,
     show_rally: bool,
     producer_kind: Option<BuildingKind>,
+    show_extract: bool,
     can_move: bool,
     can_attack: bool,
-) -> [Option<ActionSlot>; 6] {
+) -> [Option<ActionSlot>; 8] {
     let mut slots = BASE_ACTION_SLOTS;
     if !can_move {
         slots[0] = None;
@@ -295,7 +309,7 @@ fn action_slots(
     }
     if let Some(pk) = producer_kind {
         for (i, &slot) in production_slots_for(pk).iter().enumerate() {
-            if 1 + i < slots.len() {
+            if 1 + i < 6 {
                 slots[1 + i] = Some(slot);
             }
         }
@@ -309,16 +323,23 @@ fn action_slots(
     } else if show_upgrade_mg {
         slots[3] = Some(UPGRADE_MG_SLOT);
     }
+    if show_extract {
+        slots[6] = Some(EXTRACT_SLOT);
+    }
     slots
 }
 
-/// Pure 3x2 command card button rects inside `zone`, shared by hit-testing and drawing.
-pub fn action_button_rects(zone: Rectangle, scale: i32) -> [Rectangle; 6] {
+/// Pure 4x2 command card button rects inside `zone`, shared by hit-testing and drawing.
+/// Slots 0..6 preserve the original 3x2 row-major indices; slots 6..8 form the 4th column.
+pub fn action_button_rects(zone: Rectangle, scale: i32) -> [Rectangle; 8] {
     let gap = (4 * scale) as f32;
     let btn = ((zone.height - gap) / 2.0).floor().max(1.0);
     std::array::from_fn(|i| {
-        let col = (i % 3) as f32;
-        let row = (i / 3) as f32;
+        let (col, row) = if i < 6 {
+            ((i % 3) as f32, (i / 3) as f32)
+        } else {
+            (3.0, (i - 6) as f32)
+        };
         Rectangle::new(
             zone.x + col * (btn + gap),
             zone.y + row * (btn + gap),
@@ -632,8 +653,8 @@ impl Layout {
         let side = (h - 2.0 * pad).max(1.0);
         let top = panel.y + pad;
 
-        // 3 columns x 2 rows of square buttons
-        let actions_w = 3.0 * btn + 2.0 * gap;
+        // 4 columns x 2 rows of square buttons
+        let actions_w = 4.0 * btn + 3.0 * gap;
         let actions = Rectangle::new(win_w - pad - actions_w, top, actions_w, side);
 
         let portrait_x = pad;
@@ -775,6 +796,8 @@ pub struct Ui {
     producer_ready: bool,       // true when at least one selected Barracks/Factory has finished construction
     producer_credits: u32,      // available credits of the selected producer's owner
     queued_counts: Vec<(UnitKind, usize)>, // total queued count per UnitKind across selected producers
+    show_extract: bool,         // true when at least one non-structure unit is selected
+    has_export_zone: bool,      // true when the map has at least one Extraction Point
     can_move: bool,             // false when all selected entities are buildings or anchored
     can_attack: bool,           // false when all selected entities are unarmed buildings or unanchored Artillery
     attack_active: bool,        // true when any selected unit has an active AttackTarget
@@ -791,6 +814,9 @@ pub struct Ui {
     local_credits: u32,
     recent_payout: Option<u32>,
     cargo_status: Option<CargoHudStatus>,
+    contracts_open: bool,
+    hover_economy_hud: bool,
+    export_quotes: Vec<ExportContractQuote>,
 }
 
 impl Ui {
@@ -811,6 +837,8 @@ impl Ui {
             producer_ready: false,
             producer_credits: 0,
             queued_counts: Vec::new(),
+            show_extract: false,
+            has_export_zone: false,
             can_move: true,
             can_attack: true,
             attack_active: false,
@@ -827,6 +855,9 @@ impl Ui {
             local_credits: 0,
             recent_payout: None,
             cargo_status: None,
+            contracts_open: false,
+            hover_economy_hud: false,
+            export_quotes: Vec::new(),
         }
     }
 
@@ -961,7 +992,9 @@ impl Ui {
         self.pending_order = pending_order;
         self.local_credits = world.credits(LOCAL_PLAYER);
         self.recent_payout = world.cargo_helicopter.last_local_payout.map(|(amt, _)| amt);
-        self.cargo_status = world.export_zone.map(|_| {
+        self.export_quotes = world.export_market.quotes_by_demand();
+        self.has_export_zone = !world.export_zones.is_empty();
+        self.cargo_status = self.has_export_zone.then(|| {
             let secs = world.cargo_helicopter.secs_until_pickup().ceil() as u32;
             match world.cargo_helicopter.active.map(|h| h.phase) {
                 Some(HelicopterPhase::Inbound { .. }) => CargoHudStatus::Inbound(secs),
@@ -979,6 +1012,7 @@ impl Ui {
             let groups = group_selection(selected, world);
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
             self.stats = build_stats(selected, world, &groups, hovered);
+            self.show_extract = selected.iter().any(|&e| world.kinds.get(e).is_some());
             self.can_move = selected.iter().any(|&e| world.can_move(e));
             self.can_attack = selected.iter().any(|&e| {
                 world.construction.get(e).is_none()
@@ -1098,6 +1132,8 @@ impl Ui {
                 let all_empty = selected
                     .iter()
                     .all(|&e| world.weapons.get(e).is_some_and(Weapon::is_empty));
+                let hovered_extract_hint = (self.hover_action == Some(6) && self.show_extract)
+                    .then_some("G: Drive to nearest Extraction Point");
                 let hovered_prod_hint = self.hover_action.and_then(|idx| {
                     let pk = self.producer_kind?;
                     let slot = production_slots_for(pk).get(idx.checked_sub(1)?)?;
@@ -1113,7 +1149,7 @@ impl Ui {
                         _ => None,
                     }
                 });
-                self.stats.hint = hovered_prod_hint.or_else(|| match self.upgrade_mg {
+                self.stats.hint = hovered_extract_hint.or(hovered_prod_hint).or_else(|| match self.upgrade_mg {
                     Some(UpgradeButtonState::Locked) => Some("Finish tower to upgrade"),
                     Some(UpgradeButtonState::Available) => Some("U: Upgrade Machine Gun"),
                     Some(UpgradeButtonState::Installing) => Some("Installing Machine Gun..."),
@@ -1190,6 +1226,17 @@ impl Ui {
                 return true;
             }
         }
+        let has_cargo = self.cargo_status.is_some();
+        if self.pending_order.is_none() {
+            if contains(economy_hud_rect(win, has_cargo), mouse) {
+                return true;
+            }
+            if self.contracts_open
+                && contains(export_contracts_rect(win, has_cargo, self.export_quotes.len()), mouse)
+            {
+                return true;
+            }
+        }
         self.pending_order.is_none()
             && self.slide > 0.0
             && contains(self.layout(win).panel, mouse)
@@ -1204,6 +1251,7 @@ impl Ui {
         self.hover_tile = None;
         self.hover_action = None;
         self.pressed_action = None;
+        self.hover_economy_hud = false;
 
         // Floating map build context menu takes priority while open
         if let Some(menu_state) = self.build_menu.as_mut() {
@@ -1268,8 +1316,41 @@ impl Ui {
             return action;
         }
 
+        // Top-right credits HUD & optional Export Contracts dropdown (only when no map order is armed)
+        if self.pending_order.is_none() && win.x > 0.0 && win.y > 0.0 {
+            let has_cargo = self.cargo_status.is_some();
+            let hud_rect = economy_hud_rect(win, has_cargo);
+            if contains(hud_rect, input.mouse_pos) {
+                self.hover_economy_hud = true;
+                if input.left_pressed {
+                    self.contracts_open = !self.contracts_open;
+                }
+                input.left_pressed = false;
+                input.right_pressed = false;
+                input.scroll = 0.0;
+                return None;
+            }
+            if self.contracts_open {
+                if input.escape_pressed {
+                    self.contracts_open = false;
+                    input.escape_pressed = false;
+                }
+                let drop_rect = export_contracts_rect(win, has_cargo, self.export_quotes.len());
+                if contains(drop_rect, input.mouse_pos) {
+                    if input.right_pressed {
+                        self.contracts_open = false;
+                    }
+                    input.left_pressed = false;
+                    input.right_pressed = false;
+                    input.scroll = 0.0;
+                    return None;
+                }
+            }
+        }
+
         let mut action = None;
         let can_click_upgrade_mg = self.upgrade_mg == Some(UpgradeButtonState::Available);
+        let can_extract = self.show_extract && self.can_move && self.has_export_zone;
         let can_produce_kind = |kind: UnitKind| -> bool {
             self.producer_ready && self.producer_credits >= kind.def().cost
         };
@@ -1288,6 +1369,8 @@ impl Ui {
                 self.pressed_action = Some(4);
             } else if can_click_upgrade_mg && input.action_upgrade_down {
                 self.pressed_action = Some(3);
+            } else if can_extract && input.action_extract_down {
+                self.pressed_action = Some(6);
             } else if let (Some(pk), Some(idx)) = (self.producer_kind, input.build_hotkey_down) {
                 if let Some(slot) = production_slots_for(pk).get(idx) {
                     if let UiAction::ProduceUnit(kind) = slot.action {
@@ -1316,6 +1399,8 @@ impl Ui {
                 action = Some(UiAction::Detach);
             } else if can_click_upgrade_mg && input.action_upgrade_pressed {
                 action = Some(UiAction::Upgrade(BuildingUpgrade::MachineGun));
+            } else if can_extract && input.action_extract_pressed {
+                action = Some(UiAction::Extract);
             } else if let (Some(pk), Some(idx)) = (self.producer_kind, input.build_hotkey_pressed) {
                 if let Some(slot) = production_slots_for(pk).get(idx) {
                     if let UiAction::ProduceUnit(kind) = slot.action {
@@ -1345,7 +1430,7 @@ impl Ui {
                 }
             }
 
-            // 2. Action buttons (3x2 command card)
+            // 2. Action buttons (4x2 command card)
             let l = self.layout(win);
             let buttons = action_button_rects(l.actions, l.scale);
             let slots = action_slots(
@@ -1354,6 +1439,7 @@ impl Ui {
                 self.upgrade_mg.is_some(),
                 self.show_rally,
                 self.producer_kind,
+                self.show_extract,
                 self.can_move,
                 self.can_attack,
             );
@@ -1362,6 +1448,7 @@ impl Ui {
                     let enabled = match slot.action {
                         UiAction::Upgrade(BuildingUpgrade::MachineGun) => can_click_upgrade_mg,
                         UiAction::ProduceUnit(kind) => can_produce_kind(kind),
+                        UiAction::Extract => can_extract,
                         _ => true,
                     };
                     if enabled {
@@ -1388,7 +1475,7 @@ impl Ui {
     }
 
     pub fn draw(&self, d: &mut RaylibDrawHandle, win: Vector2, mouse: Vector2) {
-        let hud_scale = (win.y as i32 / REF_HEIGHT).max(1);
+        let hud_scale = hud_scale_for(win);
         draw_economy_hud(
             d,
             win,
@@ -1396,7 +1483,18 @@ impl Ui {
             self.local_credits,
             self.recent_payout,
             self.cargo_status,
+            self.hover_economy_hud,
+            self.contracts_open,
         );
+        if self.contracts_open && self.pending_order.is_none() {
+            draw_export_contracts_dropdown(
+                d,
+                win,
+                hud_scale,
+                self.cargo_status.is_some(),
+                &self.export_quotes,
+            );
+        }
 
         if let Some(order) = self.pending_order {
             draw_order_cursor(d, mouse, hud_scale, order, self.shift_queuing, self.build_preview_valid);
@@ -1444,6 +1542,8 @@ impl Ui {
             self.producer_ready,
             self.producer_credits,
             &self.queued_counts,
+            self.show_extract,
+            self.has_export_zone,
             self.can_move,
             self.can_attack,
             self.attack_active,
@@ -1704,6 +1804,8 @@ fn draw_actions(
     producer_ready: bool,
     producer_credits: u32,
     queued_counts: &[(UnitKind, usize)],
+    show_extract: bool,
+    has_export_zone: bool,
     can_move: bool,
     can_attack: bool,
     attack_active: bool,
@@ -1715,6 +1817,7 @@ fn draw_actions(
         upgrade_mg.is_some(),
         show_rally,
         producer_kind,
+        show_extract,
         can_move,
         can_attack,
     );
@@ -1733,6 +1836,7 @@ fn draw_actions(
                 upgrade_mg == Some(UpgradeButtonState::Locked)
             }
             UiAction::ProduceUnit(kind) => !producer_ready || producer_credits < kind.def().cost,
+            UiAction::Extract => !can_move || !has_export_zone,
             _ => false,
         };
         let queued = match slot.action {
@@ -1950,6 +2054,25 @@ fn draw_action_icon(
                 d.draw_line(cx - t, cy + t, cx + r, cy - r, color);
             }
         },
+        UiAction::Extract => {
+            // Bold geometric Dollar ($) emblem: centered vertical spine + symmetric S-bars
+            let sx = cx - t / 2;
+            let sy = cy - t / 2;
+            let sw = 3 * t;
+            let x_left = sx - sw;
+            let w_bar = 2 * sw + t;
+            let y_top = sy - 3 * t;
+            let y_bot = sy + 3 * t;
+            // Vertical center spine extending slightly past top and bottom bars
+            d.draw_rectangle(sx, y_top - t, t, 9 * t, color);
+            // Horizontal top, middle, and bottom bars of the S
+            d.draw_rectangle(x_left, y_top, w_bar, t, color);
+            d.draw_rectangle(x_left, sy, w_bar, t, color);
+            d.draw_rectangle(x_left, y_bot, w_bar, t, color);
+            // Upper-left and lower-right vertical connectors
+            d.draw_rectangle(x_left, y_top, t, 4 * t, color);
+            d.draw_rectangle(sx + sw, sy, t, 4 * t, color);
+        }
         UiAction::SelectGroup { .. } => {}
     }
 }
@@ -2183,6 +2306,45 @@ fn draw_order_cursor(
     d.draw_text(&label, lx, ly, fs, color);
 }
 
+fn hud_scale_for(win: Vector2) -> i32 {
+    (win.y as i32 / REF_HEIGHT).max(1)
+}
+
+/// Top-right credits + cargo timer HUD rectangle (shared between hit-testing and drawing).
+pub fn economy_hud_rect(win: Vector2, has_cargo: bool) -> Rectangle {
+    let scale = hud_scale_for(win);
+    let margin = 6 * scale;
+    let pad_y = 4 * scale;
+    let fs_main = 8 * scale;
+    let fs_sub = 6 * scale;
+    let row_gap = 3 * scale;
+    let box_w = 96 * scale;
+    let box_h = if has_cargo {
+        pad_y * 2 + fs_main + row_gap + fs_sub
+    } else {
+        pad_y * 2 + fs_main
+    };
+    let x = (win.x as i32 - margin - box_w).max(margin);
+    let y = margin;
+    Rectangle::new(x as f32, y as f32, box_w as f32, box_h as f32)
+}
+
+/// Dropdown panel rendered directly beneath the top-right `$` HUD when clicked open.
+pub fn export_contracts_rect(win: Vector2, has_cargo: bool, quote_count: usize) -> Rectangle {
+    let scale = hud_scale_for(win);
+    let hud = economy_hud_rect(win, has_cargo);
+    let margin = 6 * scale;
+    let pad_y = 5 * scale;
+    let header_h = 6 * scale + 4 * scale;
+    let row_h = 9 * scale;
+    let footer_h = 6 * scale + 2 * scale;
+    let box_w = 138 * scale;
+    let box_h = pad_y * 2 + header_h + (quote_count as i32) * row_h + footer_h;
+    let x = (win.x as i32 - margin - box_w).max(margin);
+    let y = hud.y as i32 + hud.height as i32 + 2 * scale;
+    Rectangle::new(x as f32, y as f32, box_w as f32, box_h as f32)
+}
+
 fn format_mm_ss(total_secs: u32) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
@@ -2196,8 +2358,16 @@ fn draw_economy_hud(
     credits: u32,
     recent_payout: Option<u32>,
     cargo_status: Option<CargoHudStatus>,
+    hovered: bool,
+    open: bool,
 ) {
-    let margin = 6 * scale;
+    let rect = economy_hud_rect(win, cargo_status.is_some());
+    let (x, y, box_w, box_h) = (
+        rect.x as i32,
+        rect.y as i32,
+        rect.width as i32,
+        rect.height as i32,
+    );
     let pad_x = 6 * scale;
     let pad_y = 4 * scale;
     let fs_main = 8 * scale;
@@ -2222,31 +2392,24 @@ fn draw_economy_hud(
         None => (None, Color::WHITE),
     };
 
-    let credits_w = d.measure_text(&credits_text, fs_main);
-    let payout_w = payout_text
-        .as_deref()
-        .map_or(0, |t| 4 * scale + d.measure_text(t, fs_sub));
-    let row1_w = credits_w + payout_w;
-    let row2_w = cargo_text
-        .as_deref()
-        .map_or(0, |t| d.measure_text(t, fs_sub));
-
-    let box_w = row1_w.max(row2_w).max(66 * scale) + pad_x * 2;
-    let box_h = if cargo_text.is_some() {
-        pad_y * 2 + fs_main + row_gap + fs_sub
+    let bg = if hovered || open {
+        Color::new(32, 38, 50, 242)
     } else {
-        pad_y * 2 + fs_main
+        Color::new(24, 28, 36, 232)
+    };
+    let border = if hovered || open {
+        Color::new(248, 204, 68, 255)
+    } else {
+        Color::new(70, 80, 96, 255)
     };
 
-    let x = (win.x as i32 - margin - box_w).max(margin);
-    let y = margin;
-
-    d.draw_rectangle(x, y, box_w, box_h, Color::new(24, 28, 36, 232));
+    d.draw_rectangle(x, y, box_w, box_h, bg);
     d.draw_rectangle(x, y, box_w, scale, Color::new(245, 190, 44, 235));
-    d.draw_rectangle_lines(x, y, box_w, box_h, Color::new(70, 80, 96, 255));
+    d.draw_rectangle_lines(x, y, box_w, box_h, border);
 
     let tx = x + pad_x;
     let ty = y + pad_y;
+    let credits_w = d.measure_text(&credits_text, fs_main);
     d.draw_text(&credits_text, tx, ty, fs_main, Color::new(248, 204, 68, 255));
     if let Some(ref pt) = payout_text {
         d.draw_text(
@@ -2258,9 +2421,131 @@ fn draw_economy_hud(
         );
     }
 
+    // Subtle fold caret in the top-right corner of the credits row
+    let cx = x + box_w - pad_x - 2 * scale;
+    let cy = ty + fs_main / 2;
+    let caret_col = if hovered || open {
+        Color::new(248, 204, 68, 255)
+    } else {
+        Color::new(130, 144, 166, 220)
+    };
+    if open {
+        d.draw_line(cx - 2 * scale, cy + scale, cx, cy - scale, caret_col);
+        d.draw_line(cx, cy - scale, cx + 2 * scale, cy + scale, caret_col);
+    } else {
+        d.draw_line(cx - 2 * scale, cy - scale, cx, cy + scale, caret_col);
+        d.draw_line(cx, cy + scale, cx + 2 * scale, cy - scale, caret_col);
+    }
+
     if let Some(ref ct) = cargo_text {
         d.draw_text(ct, tx, ty + fs_main + row_gap, fs_sub, cargo_color);
     }
+}
+
+fn draw_export_contracts_dropdown(
+    d: &mut RaylibDrawHandle,
+    win: Vector2,
+    scale: i32,
+    has_cargo: bool,
+    quotes: &[ExportContractQuote],
+) {
+    let rect = export_contracts_rect(win, has_cargo, quotes.len());
+    let (x, y, w, h) = (
+        rect.x as i32,
+        rect.y as i32,
+        rect.width as i32,
+        rect.height as i32,
+    );
+    let pad_x = 6 * scale;
+    let pad_y = 5 * scale;
+    let fs_head = 6 * scale;
+    let fs_row = 5 * scale;
+    let row_h = 9 * scale;
+
+    d.draw_rectangle(x + 2 * scale, y + 2 * scale, w, h, Color::new(8, 10, 14, 140));
+    d.draw_rectangle(x, y, w, h, Color::new(24, 28, 36, 246));
+    d.draw_rectangle(x, y, w, scale, Color::new(245, 190, 44, 235));
+    d.draw_rectangle_lines(x, y, w, h, Color::new(70, 80, 96, 255));
+
+    let tx = x + pad_x;
+    let right_x = x + w - pad_x;
+    let mut cy = y + pad_y;
+
+    d.draw_text("EXPORT DEMAND", tx, cy, fs_head, Color::new(248, 204, 68, 255));
+    let sub = "PRICE";
+    let sw = d.measure_text(sub, fs_row);
+    d.draw_text(
+        sub,
+        right_x - sw,
+        cy + (fs_head - fs_row) / 2,
+        fs_row,
+        Color::new(140, 152, 172, 255),
+    );
+    cy += fs_head + 2 * scale;
+    d.draw_rectangle(tx, cy, w - pad_x * 2, scale, Color::new(50, 58, 72, 255));
+    cy += 2 * scale;
+
+    for (idx, q) in quotes.iter().enumerate() {
+        let desired = q.delta_pct >= 10;
+        if desired {
+            d.draw_rectangle(
+                x + 2 * scale,
+                cy,
+                w - 4 * scale,
+                row_h - scale,
+                Color::new(42, 56, 46, 170),
+            );
+        } else if idx % 2 == 1 {
+            d.draw_rectangle(
+                x + 2 * scale,
+                cy,
+                w - 4 * scale,
+                row_h - scale,
+                Color::new(28, 33, 44, 140),
+            );
+        }
+
+        let text_y = cy + (row_h - fs_row) / 2;
+        let name_col = if desired {
+            Color::new(255, 234, 130, 255)
+        } else {
+            Color::new(210, 218, 230, 255)
+        };
+        d.draw_text(q.kind.def().name, tx, text_y, fs_row, name_col);
+
+        let (delta_text, delta_col) = if q.delta_pct > 0 {
+            (format!("+{}%", q.delta_pct), Color::new(112, 236, 142, 255))
+        } else if q.delta_pct < 0 {
+            (format!("{}%", q.delta_pct), Color::new(235, 112, 102, 255))
+        } else {
+            ("0%".to_string(), Color::new(150, 162, 180, 255))
+        };
+        let dw = d.measure_text(&delta_text, fs_row);
+        d.draw_text(&delta_text, right_x - dw, text_y, fs_row, delta_col);
+
+        let price_text = format!("${}", q.price);
+        let pw = d.measure_text(&price_text, fs_row);
+        let price_col = if q.delta_pct >= 10 {
+            Color::new(248, 204, 68, 255)
+        } else if q.delta_pct <= -10 {
+            Color::new(220, 138, 128, 255)
+        } else {
+            Color::RAYWHITE
+        };
+        let price_right = right_x - 24 * scale;
+        d.draw_text(&price_text, price_right - pw, text_y, fs_row, price_col);
+
+        cy += row_h;
+    }
+
+    cy += scale;
+    d.draw_text(
+        "Prices shift after each cargo pickup",
+        tx,
+        cy,
+        4 * scale,
+        Color::new(130, 142, 162, 255),
+    );
 }
 
 #[cfg(test)]
@@ -3362,7 +3647,7 @@ mod tests {
         let win = Vector2::new(1280.0, 720.0);
         let mut w = World::new();
         w.map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
-        w.export_zone = None;
+        w.export_zones.clear();
         let tower = w
             .spawn_building(BuildingKind::ObservationTower, TileCoord { x: 4, z: 4 }, 0)
             .expect("tower spawns");
@@ -3619,7 +3904,7 @@ mod tests {
             sim.world.despawn(e);
         }
         sim.world.map = Map::from_tiles(20, 20, vec![TerrainKind::Grass; 400]);
-        sim.world.export_zone = None;
+        sim.world.export_zones.clear();
 
         let depot = sim
             .world
@@ -3676,7 +3961,7 @@ mod tests {
         use crate::sim::Sim;
 
         let mut sim = Sim::new();
-        let zone = sim.world.export_zone.expect("default ExportZone exists");
+        let zone = *sim.world.export_zones.first().expect("default ExportZone exists");
         let tank = sim.world.spawn_unit(UnitKind::LightTank, zone.center, LOCAL_PLAYER);
 
         let mut ui = Ui::new();
@@ -3717,7 +4002,7 @@ mod tests {
         use crate::sim::{Sim, STARTING_CREDITS};
 
         let mut sim = Sim::new();
-        let zone = sim.world.export_zone.expect("default ExportZone exists");
+        let zone = *sim.world.export_zones.first().expect("default ExportZone exists");
         sim.world.spawn_unit(UnitKind::MediumTank, zone.center, LOCAL_PLAYER);
 
         let mut ui = Ui::new();
@@ -3735,14 +4020,90 @@ mod tests {
         assert!(matches!(ui.cargo_status, Some(CargoHudStatus::Inbound(_))));
 
         // Advance to pickup tick (1 minute)
+        let expected_payout = sim.world.export_market.price_for(UnitKind::MediumTank);
         for _ in launch_tick..HELICOPTER_INTERVAL_TICKS {
             sim.tick();
         }
         ui.update(1.0 / 60.0, &[], &sim.world, false, None);
-        let expected_payout = UnitKind::MediumTank.def().export_value;
         assert_eq!(ui.local_credits, STARTING_CREDITS + expected_payout);
         assert_eq!(ui.recent_payout, Some(expected_payout));
         assert_eq!(ui.cargo_status, Some(CargoHudStatus::Pickup));
+    }
+
+    #[test]
+    fn clicking_credits_hud_toggles_export_contracts_dropdown_and_swallows_clicks() {
+        use crate::sim::Sim;
+
+        let win = Vector2::new(1280.0, 720.0);
+        let sim = Sim::new();
+        let mut ui = Ui::new();
+        ui.update(1.0 / 60.0, &[], &sim.world, false, None);
+
+        // Closed by default to keep UI minimal, but quotes are synced
+        assert!(!ui.contracts_open);
+        assert_eq!(ui.export_quotes.len(), UnitKind::ALL.len());
+
+        let hud = economy_hud_rect(win, true);
+        let hud_center = Vector2::new(hud.x + hud.width * 0.5, hud.y + hud.height * 0.5);
+        assert!(ui.wants_mouse(hud_center, win));
+
+        // 1. Clicking top-right $ HUD opens Export Contracts dropdown and swallows the click
+        let mut click_open = FrameInput {
+            mouse_pos: hud_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_open), None);
+        assert!(ui.contracts_open);
+        assert!(!click_open.left_pressed, "HUD click must be swallowed");
+
+        // 2. Dropdown rect claims mouse and swallows clicks inside it
+        let drop = export_contracts_rect(win, true, ui.export_quotes.len());
+        let drop_center = Vector2::new(drop.x + drop.width * 0.5, drop.y + drop.height * 0.5);
+        assert!(ui.wants_mouse(drop_center, win));
+        let mut click_inside = FrameInput {
+            mouse_pos: drop_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_inside), None);
+        assert!(ui.contracts_open);
+        assert!(!click_inside.left_pressed);
+
+        // 3. Clicking top-right $ HUD again closes it
+        let mut click_close = FrameInput {
+            mouse_pos: hud_center,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_close), None);
+        assert!(!ui.contracts_open);
+        assert!(!ui.wants_mouse(drop_center, win));
+
+        // 4. Re-open and verify Escape closes it cleanly
+        let mut click_reopen = FrameInput {
+            mouse_pos: hud_center,
+            window_size: win,
+            left_pressed: true,
+            ..FrameInput::default()
+        };
+        ui.handle_input(&mut click_reopen);
+        assert!(ui.contracts_open);
+        let mut esc = FrameInput {
+            mouse_pos: Vector2::new(640.0, 360.0),
+            window_size: win,
+            escape_pressed: true,
+            ..FrameInput::default()
+        };
+        ui.handle_input(&mut esc);
+        assert!(!ui.contracts_open);
+        assert!(!esc.escape_pressed);
     }
 
     #[test]
@@ -3752,7 +4113,7 @@ mod tests {
         let win = Vector2::new(1280.0, 720.0);
         let mut w = World::new();
         w.map = Map::from_tiles(24, 24, vec![TerrainKind::Grass; 24 * 24]);
-        w.export_zone = None;
+        w.export_zones.clear();
         w.add_credits(LOCAL_PLAYER, 1000);
 
         let barracks = w
@@ -3849,6 +4210,122 @@ mod tests {
             ..FrameInput::default()
         };
         assert_eq!(ui.handle_input(&mut click_light), Some(UiAction::ProduceUnit(UnitKind::LightTank)));
+    }
+
+    #[test]
+    fn dollar_extract_action_button_shows_for_all_units_and_not_structures() {
+        use crate::sim::export_zone::ExportZone;
+        use crate::sim::map::{terrain::TerrainKind, Map, TileCoord};
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut w = World::new();
+        w.map = Map::from_tiles(24, 24, vec![TerrainKind::Grass; 24 * 24]);
+        w.export_zones = vec![ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5)];
+
+        let mut ui = Ui::new();
+        let center_of = |r: Rectangle| Vector2::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+
+        // 1. Every unit kind exposes the clickable Dollar ($) Extract button in slot 6 + G hotkey
+        for &kind in &UnitKind::ALL {
+            let u = w.spawn_unit(kind, Position { x: -8.0, z: 0.0 }, LOCAL_PLAYER);
+            for _ in 0..30 {
+                ui.update(1.0 / 60.0, &[u], &w, false, None);
+            }
+            assert!(ui.show_extract, "{kind:?} should show Dollar Extract button");
+            let l = ui.layout(win);
+            let btns = action_button_rects(l.actions, l.scale);
+            let mut click = FrameInput {
+                mouse_pos: center_of(btns[6]),
+                window_size: win,
+                left_pressed: true,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut click), Some(UiAction::Extract), "{kind:?} click");
+
+            let mut hk = FrameInput {
+                window_size: win,
+                action_extract_pressed: true,
+                action_extract_down: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut hk), Some(UiAction::Extract), "{kind:?} hotkey");
+            w.despawn(u);
+        }
+
+        // 2. Multi-unit selection shows BOTH Formations (slots 3..=5) AND Extract (slot 6)
+        let u1 = w.spawn_unit(UnitKind::LightTank, Position { x: -8.0, z: 0.0 }, LOCAL_PLAYER);
+        let u2 = w.spawn_unit(UnitKind::Soldier, Position { x: -6.0, z: 0.0 }, LOCAL_PLAYER);
+        ui.update(1.0 / 60.0, &[u1, u2], &w, false, None);
+        assert!(ui.show_formations && ui.show_extract);
+        let l = ui.layout(win);
+        let btns = action_button_rects(l.actions, l.scale);
+        let mut click_form = FrameInput {
+            mouse_pos: center_of(btns[3]),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(
+            ui.handle_input(&mut click_form),
+            Some(UiAction::ToggleFormation(FormationKind::Line))
+        );
+        let mut click_ext = FrameInput {
+            mouse_pos: center_of(btns[6]),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_ext), Some(UiAction::Extract));
+
+        // 3. Anchored Artillery shows the Dollar button locked (non-clickable until detached)
+        let art = w.spawn_unit(UnitKind::Artillery, Position { x: -8.0, z: 2.0 }, LOCAL_PLAYER);
+        w.anchors.get_mut(art).unwrap().phase = AnchorPhase::Anchored;
+        ui.update(1.0 / 60.0, &[art], &w, false, None);
+        assert!(ui.show_extract && !ui.can_move);
+        let mut click_locked = FrameInput {
+            mouse_pos: center_of(btns[6]),
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut click_locked), None);
+
+        // 4. Structures NEVER show or trigger the Dollar Extract button
+        for bkind in [
+            BuildingKind::Barracks,
+            BuildingKind::Factory,
+            BuildingKind::ObservationTower,
+            BuildingKind::Turret,
+            BuildingKind::Wall,
+            BuildingKind::Depot,
+            BuildingKind::Radar,
+        ] {
+            let b = w
+                .spawn_building(bkind, TileCoord { x: 1, z: 1 }, LOCAL_PLAYER)
+                .expect("building spawns");
+            w.construction.remove(b);
+            ui.update(1.0 / 60.0, &[b], &w, false, None);
+            assert!(!ui.show_extract, "{bkind:?} must not show Dollar Extract button");
+            let mut click_b = FrameInput {
+                mouse_pos: center_of(btns[6]),
+                window_size: win,
+                left_pressed: true,
+                left_down: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut click_b), None, "{bkind:?} click slot 6");
+            let mut hk_b = FrameInput {
+                window_size: win,
+                action_extract_pressed: true,
+                ..FrameInput::default()
+            };
+            assert_eq!(ui.handle_input(&mut hk_b), None, "{bkind:?} G hotkey");
+            w.despawn(b);
+        }
     }
 }
 

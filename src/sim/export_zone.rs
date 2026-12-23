@@ -1,5 +1,6 @@
 use crate::config::{LOCAL_PLAYER, TICK_DURATION, TICK_RATE, TILE_SIZE};
 use crate::sim::components::Position;
+use crate::sim::defs::UnitKind;
 use crate::sim::ecs::Entity;
 use crate::sim::map::{Map, TileCoord};
 use crate::sim::systems::construction::{MAX_BUILD_FOOTPRINT_HEIGHT_SPAN, MAX_BUILD_TILE_SLOPE};
@@ -12,6 +13,13 @@ pub const DEFAULT_EXPORT_CENTER: Position = Position { x: 0.0, z: 7.0 };
 pub const DEFAULT_EXPORT_RADIUS: f32 = 3.0;
 /// Outer Armistice Zone radius (world units) encompassing the Export Zone where no shooting is allowed.
 pub const DEFAULT_ARMISTICE_RADIUS: f32 = 7.5;
+
+/// Dynamic export price swing around each unit's base `export_value` (±20%, e.g. 200 -> 160..=240).
+pub const EXPORT_PRICE_SPREAD: f32 = 0.20;
+pub const EXPORT_MIN_MULT: f32 = 1.0 - EXPORT_PRICE_SPREAD;
+pub const EXPORT_MAX_MULT: f32 = 1.0 + EXPORT_PRICE_SPREAD;
+/// Per-unit supply-pressure drop applied to a unit's multiplier on the cycle after it is exported.
+const EXPORT_SUPPLY_DROP: f32 = 0.08;
 
 /// Cadence between cargo helicopter collections: 1 minute (60s = 1200 ticks at 20 Hz).
 pub const HELICOPTER_INTERVAL_SECS: f32 = 60.0;
@@ -247,7 +255,7 @@ pub fn update_helicopter(w: &mut World) {
         }
     }
 
-    let Some(zone) = w.export_zone else {
+    let Some(zone) = w.export_zones.first().copied() else {
         return;
     };
 
@@ -347,10 +355,151 @@ pub fn update_helicopter(w: &mut World) {
     }
 }
 
+/// Single unit's current dynamic export contract quote for UI display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportContractQuote {
+    pub kind: UnitKind,
+    pub price: u32,
+    pub base_price: u32,
+    /// Percentage delta relative to `base_price` (e.g. `+18` or `-14`).
+    pub delta_pct: i32,
+}
+
+/// Dynamic export market fluctuating every cargo helicopter cycle around each unit's base
+/// `export_value` (±20%, e.g. Light Tank avg 200 -> 160..=240), reacting to exported supply.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportMarket {
+    multipliers: [f32; UnitKind::ALL.len()],
+    cycle: u64,
+    seed: u64,
+}
+
+impl ExportMarket {
+    pub fn new(seed: u64) -> Self {
+        let mut market = Self {
+            multipliers: [1.0; UnitKind::ALL.len()],
+            cycle: 0,
+            seed,
+        };
+        market.roll_initial();
+        market
+    }
+
+    pub fn min_price(kind: UnitKind) -> u32 {
+        (kind.def().export_value as f32 * EXPORT_MIN_MULT).round() as u32
+    }
+
+    pub fn max_price(kind: UnitKind) -> u32 {
+        (kind.def().export_value as f32 * EXPORT_MAX_MULT).round() as u32
+    }
+
+    fn slot_index(kind: UnitKind) -> usize {
+        UnitKind::ALL
+            .iter()
+            .position(|&k| k == kind)
+            .expect("UnitKind::ALL must contain every UnitKind")
+    }
+
+    /// Current dynamic export price for `kind`, strictly bounded within `[min_price, max_price]`.
+    pub fn price_for(&self, kind: UnitKind) -> u32 {
+        let base = kind.def().export_value as f32;
+        let mult = self.multipliers[Self::slot_index(kind)].clamp(EXPORT_MIN_MULT, EXPORT_MAX_MULT);
+        (base * mult)
+            .round()
+            .clamp(Self::min_price(kind) as f32, Self::max_price(kind) as f32) as u32
+    }
+
+    /// Current contract quotes for all unit types, sorted from highest demand (`+delta_pct`) first.
+    pub fn quotes_by_demand(&self) -> Vec<ExportContractQuote> {
+        let mut quotes: Vec<ExportContractQuote> = UnitKind::ALL
+            .iter()
+            .map(|&kind| {
+                let base_price = kind.def().export_value;
+                let price = self.price_for(kind);
+                let delta_pct =
+                    (((price as f32 - base_price as f32) / base_price.max(1) as f32) * 100.0)
+                        .round() as i32;
+                ExportContractQuote { kind, price, base_price, delta_pct }
+            })
+            .collect();
+        quotes.sort_by(|a, b| {
+            b.delta_pct
+                .cmp(&a.delta_pct)
+                .then_with(|| b.price.cmp(&a.price))
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
+        quotes
+    }
+
+    fn roll_initial(&mut self) {
+        for (idx, mult) in self.multipliers.iter_mut().enumerate() {
+            let u = unit_noise(self.seed, 0, idx as u64); // [-1, 1]
+            *mult = (1.0 + u * EXPORT_PRICE_SPREAD).clamp(EXPORT_MIN_MULT, EXPORT_MAX_MULT);
+        }
+        self.ensure_desired_highlight(&[]);
+    }
+
+    /// Advances the market to the next cargo cycle after a helicopter pickup:
+    /// mean-reverts previous prices, applies supply pressure to units just exported,
+    /// adds fresh demand swings, and guarantees at least one high-demand desired unit.
+    pub fn advance_cycle(&mut self, exported_counts: &[(UnitKind, u32)]) {
+        self.cycle = self.cycle.wrapping_add(1);
+        for (idx, &kind) in UnitKind::ALL.iter().enumerate() {
+            let exported = exported_counts
+                .iter()
+                .find_map(|&(k, c)| (k == kind).then_some(c))
+                .unwrap_or(0);
+            let cur = self.multipliers[idx];
+            // Partial mean-reversion toward 1.0, minus supply saturation, plus deterministic swing
+            let reverted = 1.0 + (cur - 1.0) * 0.35;
+            let supply_drop = exported as f32 * EXPORT_SUPPLY_DROP;
+            let swing = unit_noise(self.seed, self.cycle, idx as u64) * 0.16;
+            self.multipliers[idx] =
+                (reverted - supply_drop + swing).clamp(EXPORT_MIN_MULT, EXPORT_MAX_MULT);
+        }
+        self.ensure_desired_highlight(exported_counts);
+    }
+
+    fn ensure_desired_highlight(&mut self, exported_counts: &[(UnitKind, u32)]) {
+        if self.multipliers.iter().any(|&m| m >= 1.12) {
+            return;
+        }
+        // Pick a deterministic unit not just flooded this cycle and boost it into high demand (+12%..+20%)
+        let n = UnitKind::ALL.len();
+        let start = (splitmix64(self.seed ^ self.cycle.wrapping_mul(0x517C_C1B7_2722_0A95)) as usize) % n;
+        let pick = (0..n)
+            .map(|o| (start + o) % n)
+            .find(|&i| {
+                let k = UnitKind::ALL[i];
+                !exported_counts.iter().any(|&(ek, c)| ek == k && c > 0)
+            })
+            .unwrap_or(start);
+        let boost = 1.12 + (unit_noise(self.seed ^ 0x9E37, self.cycle, pick as u64) * 0.5 + 0.5) * 0.08;
+        self.multipliers[pick] = boost.clamp(EXPORT_MIN_MULT, EXPORT_MAX_MULT);
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministic pseudo-random float in `[-1.0, 1.0]`.
+fn unit_noise(seed: u64, cycle: u64, slot: u64) -> f32 {
+    let h = splitmix64(
+        seed ^ cycle.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ slot.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+    );
+    let u01 = ((h >> 40) as f32) / ((1u32 << 24) as f32); // [0, 1)
+    u01 * 2.0 - 1.0
+}
+
 /// Collects every alive mobile unit standing inside the yellow Export Zone ring,
-/// crediting each unit's export value to its owning player and despawning the unit.
+/// crediting each unit's current dynamic market price to its owning player, despawning it,
+/// and then advancing the dynamic export market for the next cargo cycle.
 fn collect_export_zone_units(w: &mut World, zone: ExportZone) {
-    let mut to_collect: Vec<(Entity, u8, u32)> = Vec::new();
+    let mut to_collect: Vec<(Entity, u8, UnitKind, u32)> = Vec::new();
     for (e, &kind) in w.kinds.iter() {
         if !w.entities.is_alive(e) || w.healths.get(e).is_some_and(|h| h.current <= 0) {
             continue;
@@ -364,15 +513,22 @@ fn collect_export_zone_units(w: &mut World, zone: ExportZone) {
         let Some(owner) = w.owners.get(e).map(|o| o.0) else {
             continue;
         };
-        to_collect.push((e, owner, kind.def().export_value));
+        let price = w.export_market.price_for(kind);
+        to_collect.push((e, owner, kind, price));
     }
 
+    let mut exported_counts: Vec<(UnitKind, u32)> = Vec::new();
     let mut local_payout = 0u32;
     let collected_count = to_collect.len();
-    for (e, owner, value) in to_collect {
+    for (e, owner, kind, value) in to_collect {
         w.add_credits(owner, value);
         if owner == LOCAL_PLAYER {
             local_payout += value;
+        }
+        if let Some(entry) = exported_counts.iter_mut().find(|(k, _)| *k == kind) {
+            entry.1 += 1;
+        } else {
+            exported_counts.push((kind, 1));
         }
         w.despawn(e);
     }
@@ -383,6 +539,8 @@ fn collect_export_zone_units(w: &mut World, zone: ExportZone) {
     if local_payout > 0 {
         w.cargo_helicopter.last_local_payout = Some((local_payout, PAYOUT_DISPLAY_TICKS));
     }
+
+    w.export_market.advance_cycle(&exported_counts);
 }
 
 /// True if a circle of `radius` around `center` stays inside the map bounds and covers only
@@ -471,7 +629,9 @@ mod tests {
         let sim = Sim::new();
         let zone = sim
             .world
-            .export_zone
+            .export_zones
+            .first()
+            .copied()
             .expect("bundled map should have one shared ExportZone");
         assert_eq!(
             (zone.center.x, zone.center.z),
@@ -505,7 +665,7 @@ mod tests {
             tick_count: 0,
             pending_commands: Vec::new(),
         };
-        let zone = sim.world.export_zone.expect("export zone exists");
+        let zone = sim.world.export_zones[0];
 
         let team0 = sim.world.spawn_unit(
             UnitKind::Scout,
@@ -555,7 +715,7 @@ mod tests {
             tick_count: 0,
             pending_commands: Vec::new(),
         };
-        let zone = sim.world.export_zone.expect("export zone exists");
+        let zone = sim.world.export_zones[0];
 
         // Team 0 units inside yellow Export Zone ring
         let p0_scout = sim.world.spawn_unit(
@@ -628,11 +788,12 @@ mod tests {
         assert!(sim.world.entities.is_alive(p1_heavy));
 
         // 4. Exact 1-minute mark (tick 1200): collects all units in yellow ring and credits each owner
+        let expected_p0 = sim.world.export_market.price_for(UnitKind::Scout)
+            + sim.world.export_market.price_for(UnitKind::LightTank);
+        let expected_p1 = sim.world.export_market.price_for(UnitKind::HeavyTank);
         sim.tick();
         assert_eq!(sim.tick_count, HELICOPTER_INTERVAL_TICKS as u64);
 
-        let expected_p0 = UnitKind::Scout.def().export_value + UnitKind::LightTank.def().export_value;
-        let expected_p1 = UnitKind::HeavyTank.def().export_value;
         assert_eq!(sim.world.credits(0), expected_p0);
         assert_eq!(sim.world.credits(1), expected_p1);
 
@@ -664,17 +825,15 @@ mod tests {
             "helicopter should despawn after exiting the map"
         );
 
-        // 6. Second 1-minute cycle (tick 2400): collects a newly arrived unit and adds to existing credits
+        // 6. Second 1-minute cycle (tick 2400): collects a newly arrived unit at the updated cycle's market price
         let second_unit = sim.world.spawn_unit(UnitKind::Artillery, zone.center, 0);
+        let expected_second = sim.world.export_market.price_for(UnitKind::Artillery);
         let remaining_to_2min = (HELICOPTER_INTERVAL_TICKS as u64 * 2) - sim.tick_count;
         for _ in 0..remaining_to_2min {
             sim.tick();
         }
         assert!(!sim.world.entities.is_alive(second_unit));
-        assert_eq!(
-            sim.world.credits(0),
-            expected_p0 + UnitKind::Artillery.def().export_value
-        );
+        assert_eq!(sim.world.credits(0), expected_p0 + expected_second);
     }
 
     #[test]
@@ -684,7 +843,7 @@ mod tests {
             tick_count: 0,
             pending_commands: Vec::new(),
         };
-        let zone = sim.world.export_zone.expect("export zone exists");
+        let zone = sim.world.export_zones[0];
         assert_eq!(
             sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, zone.center),
             FogState::Unexplored
@@ -699,6 +858,63 @@ mod tests {
             sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, zone.center),
             FogState::Unexplored,
             "neutral cargo helicopter must never clear Fog of War"
+        );
+    }
+
+    #[test]
+    fn export_market_fluctuates_within_plus_minus_20_percent_and_reacts_to_supply() {
+        // Light Tank average is 200 -> must fluctuate strictly within 160..=240
+        assert_eq!(ExportMarket::min_price(UnitKind::LightTank), 160);
+        assert_eq!(ExportMarket::max_price(UnitKind::LightTank), 240);
+
+        let mut market = ExportMarket::new(0xD4AC_E001);
+        let mut seen_lt_prices = std::collections::BTreeSet::new();
+
+        for cycle in 0..24 {
+            let quotes = market.quotes_by_demand();
+            assert_eq!(quotes.len(), UnitKind::ALL.len());
+            // Quotes are sorted highest demand first
+            for pair in quotes.windows(2) {
+                assert!(pair[0].delta_pct >= pair[1].delta_pct);
+            }
+            // Every cycle has at least one desired high-demand unit (+12% or higher)
+            assert!(
+                quotes[0].delta_pct >= 12,
+                "cycle {cycle} should feature at least one desired unit, top was {}%",
+                quotes[0].delta_pct
+            );
+            for q in &quotes {
+                let mn = ExportMarket::min_price(q.kind);
+                let mx = ExportMarket::max_price(q.kind);
+                assert!(
+                    q.price >= mn && q.price <= mx,
+                    "{:?} price {} outside {mn}..={mx}",
+                    q.kind,
+                    q.price
+                );
+                // Every unit stays strictly profitable even at minimum export demand
+                assert!(q.price > q.kind.def().cost);
+            }
+            seen_lt_prices.insert(market.price_for(UnitKind::LightTank));
+            market.advance_cycle(&[]);
+        }
+
+        assert!(
+            seen_lt_prices.len() >= 5,
+            "Light Tank export price should vary dynamically across cycles (saw {:?})",
+            seen_lt_prices
+        );
+
+        // Flooding Light Tanks pushes next-cycle Light Tank price below a quiet market
+        let mut quiet = market;
+        let mut flooded = market;
+        quiet.advance_cycle(&[]);
+        flooded.advance_cycle(&[(UnitKind::LightTank, 5)]);
+        assert!(
+            flooded.price_for(UnitKind::LightTank) < quiet.price_for(UnitKind::LightTank),
+            "exporting many Light Tanks should reduce next cycle's Light Tank price ({} vs {})",
+            flooded.price_for(UnitKind::LightTank),
+            quiet.price_for(UnitKind::LightTank)
         );
     }
 }

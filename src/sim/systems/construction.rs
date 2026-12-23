@@ -58,10 +58,12 @@ pub fn can_place_building(
 
     // 3. No alive mobile unit may overlap the building's world-space footprint
     let (min_x, max_x, min_z, max_z) = world.map.footprint_world_bounds(origin, fw, fd);
-    if let Some(zone) = world.export_zone {
-        if zone.overlaps_rect(min_x, max_x, min_z, max_z) {
-            return false;
-        }
+    if world
+        .export_zones
+        .iter()
+        .any(|z| z.overlaps_rect(min_x, max_x, min_z, max_z))
+    {
+        return false;
     }
     for (e, &pos) in world.positions.iter() {
         if !world.entities.is_alive(e) || world.buildings.get(e).is_some() {
@@ -218,7 +220,7 @@ mod tests {
         }
         sim.world.map = Map::from_tiles(width, depth, vec![TerrainKind::Grass; (width * depth) as usize]);
         sim.world.fog = FogOfWar::new(&sim.world.map);
-        sim.world.export_zone = None;
+        sim.world.export_zones.clear();
         sim
     }
 
@@ -627,7 +629,7 @@ mod tests {
         use crate::sim::export_zone::ExportZone;
 
         let mut sim = flat_sim(40, 40);
-        sim.world.export_zone = Some(ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5));
+        sim.world.export_zones = vec![ExportZone::new(Position { x: 0.0, z: 0.0 }, 3.0, 7.5)];
 
         // Inside Export Zone (tile (20, 20) -> world (0.5, 0.5)) -> rejected
         assert!(!can_place_building(&sim.world, BuildingKind::Wall, TileCoord { x: 20, z: 20 }, None));

@@ -19,7 +19,7 @@ use commands::Command;
 use components::*;
 use defs::{BuildingKind, BuildingUpgrade, EntityKind, UnitKind, MAX_UNIT_RADIUS};
 use ecs::*;
-use export_zone::{CargoHelicopterState, ExportZone};
+use export_zone::{CargoHelicopterState, ExportMarket, ExportZone};
 use fog::FogOfWar;
 use formation::{compute_centroid, FormationGroup, FormationId, FormationKind, SLOT_ARRIVE_EPS};
 use map::{Map, TileCoord};
@@ -32,7 +32,8 @@ use systems::{
 pub struct World {
     pub map: Map,
     pub fog: FogOfWar,
-    pub export_zone: Option<ExportZone>,
+    pub export_zones: Vec<ExportZone>,
+    pub export_market: ExportMarket,
     pub cargo_helicopter: CargoHelicopterState,
     pub credits: BTreeMap<u8, u32>,
     pub entities: Entities,
@@ -72,11 +73,12 @@ impl World {
         let map = Map::from_rtsm(include_bytes!("../assets/map.rtsmap"))
             .expect("bundled map failed to load");
         let fog = FogOfWar::new(&map);
-        let export_zone = ExportZone::default_for_map(&map);
+        let export_zones = ExportZone::default_for_map(&map).into_iter().collect();
         Self {
             map,
             fog,
-            export_zone,
+            export_zones,
+            export_market: ExportMarket::new(0xD4AC_E001),
             cargo_helicopter: CargoHelicopterState::new(),
             credits: BTreeMap::new(),
             entities: Entities::new(),
@@ -496,15 +498,37 @@ impl World {
         true
     }
 
-    /// True if `pos` lies inside the shared Export Zone.
-    #[allow(dead_code)]
-    pub fn is_in_export_zone(&self, pos: Position) -> bool {
-        self.export_zone.is_some_and(|z| z.contains_export(pos))
+    /// Returns the nearest Extraction / Export Zone to `from` (deterministic tie-break by coordinates).
+    pub fn nearest_export_zone(&self, from: Position) -> Option<ExportZone> {
+        let mut best: Option<(ExportZone, f32)> = None;
+        for &zone in &self.export_zones {
+            let dx = zone.center.x - from.x;
+            let dz = zone.center.z - from.z;
+            let d2 = dx * dx + dz * dz;
+            let better = match best {
+                None => true,
+                Some((bz, bd2)) => {
+                    d2 < bd2 - 1e-4
+                        || ((d2 - bd2).abs() <= 1e-4
+                            && (zone.center.x, zone.center.z) < (bz.center.x, bz.center.z))
+                }
+            };
+            if better {
+                best = Some((zone, d2));
+            }
+        }
+        best.map(|(z, _)| z)
     }
 
-    /// True if `pos` lies inside the Armistice Zone encompassing the Export Zone.
+    /// True if `pos` lies inside any shared Export Zone.
+    #[allow(dead_code)]
+    pub fn is_in_export_zone(&self, pos: Position) -> bool {
+        self.export_zones.iter().any(|z| z.contains_export(pos))
+    }
+
+    /// True if `pos` lies inside any Armistice Zone encompassing an Export Zone.
     pub fn is_in_armistice_zone(&self, pos: Position) -> bool {
-        self.export_zone.is_some_and(|z| z.contains_armistice(pos))
+        self.export_zones.iter().any(|z| z.contains_armistice(pos))
     }
 
     /// True if alive entity `e` is currently positioned inside the shared Export Zone.
