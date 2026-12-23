@@ -10,6 +10,7 @@ use crate::{
     },
     selection::{pick_any_unit_at, pick_enemy_at, Selection},
     sim::{
+        ai::{apply_ai_difficulty, AiController, AiDifficulty, AI_PLAYER},
         commands::Command,
         components::Position,
         defs::{BuildingKind, MAX_UNIT_RADIUS},
@@ -29,6 +30,7 @@ pub struct Application {
     rally_preview: Option<Position>,
     order_queued_any: bool,
     sim: Sim,
+    ai: AiController,
     accumulator: f32,
     thread: RaylibThread,
     rl: RaylibHandle,     // drops last: closes the window
@@ -45,13 +47,16 @@ impl Application {
 
         rl.set_target_fps(144);
 
-        let sim = Sim::new();
+        let mut sim = Sim::new();
+        let ai = AiController::new(AI_PLAYER, AiDifficulty::Normal);
+        apply_ai_difficulty(&mut sim.world, &ai);
         let renderer = Renderer::new(&mut rl, &thread, &sim.world.map, sim.world.fog.local());
 
         Application {
             rl,
             thread,
             sim,
+            ai,
             renderer,
             ui: Ui::new(),
             pending_order: None,
@@ -391,6 +396,9 @@ impl Application {
     fn update(&mut self, dt: f32, input: &FrameInput) {
         self.accumulator += dt;
         while self.accumulator >= TICK_DURATION {
+            for cmd in self.ai.update(&self.sim.world, self.sim.tick_count) {
+                self.sim.push_command(cmd);
+            }
             self.sim.tick();
             self.accumulator -= TICK_DURATION;
         }

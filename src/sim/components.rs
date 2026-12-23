@@ -259,8 +259,15 @@ pub struct Construction {
 }
 
 impl Construction {
+    #[allow(dead_code)]
     pub fn new(build_secs: f32, max_hp: i32) -> Self {
-        let total_ticks = (build_secs * TICK_RATE).round().max(1.0) as u32;
+        Self::new_scaled(build_secs, max_hp, 1.0)
+    }
+
+    /// Creates construction state with build duration scaled by `speed_mult` (`> 1.0` = faster).
+    pub fn new_scaled(build_secs: f32, max_hp: i32, speed_mult: f32) -> Self {
+        let effective_secs = build_secs / speed_mult.max(0.1);
+        let total_ticks = (effective_secs * TICK_RATE).round().max(1.0) as u32;
         let start_hp = (max_hp / 10).max(1).min(max_hp.max(1));
         Self { elapsed_ticks: 0, total_ticks, start_hp }
     }
@@ -296,8 +303,15 @@ pub struct ActiveUpgrade {
 }
 
 impl ActiveUpgrade {
+    #[allow(dead_code)]
     pub fn new(upgrade: crate::sim::defs::BuildingUpgrade) -> Self {
-        let total_ticks = (upgrade.def().build_time * TICK_RATE).round().max(1.0) as u32;
+        Self::new_scaled(upgrade, 1.0)
+    }
+
+    /// Creates upgrade state with install duration scaled by `speed_mult` (`> 1.0` = faster).
+    pub fn new_scaled(upgrade: crate::sim::defs::BuildingUpgrade, speed_mult: f32) -> Self {
+        let effective_secs = upgrade.def().build_time / speed_mult.max(0.1);
+        let total_ticks = (effective_secs * TICK_RATE).round().max(1.0) as u32;
         Self { upgrade, elapsed_ticks: 0, total_ticks }
     }
 
@@ -330,8 +344,15 @@ pub struct ProductionOrder {
 }
 
 impl ProductionOrder {
+    #[allow(dead_code)]
     pub fn new(kind: UnitKind) -> Self {
-        let total_ticks = (kind.def().build_time() * TICK_RATE).round().max(1.0) as u32;
+        Self::new_scaled(kind, 1.0)
+    }
+
+    /// Creates a unit production order with build duration scaled by `speed_mult` (`> 1.0` = faster).
+    pub fn new_scaled(kind: UnitKind, speed_mult: f32) -> Self {
+        let effective_secs = kind.def().build_time() / speed_mult.max(0.1);
+        let total_ticks = (effective_secs * TICK_RATE).round().max(1.0) as u32;
         Self { kind, elapsed_ticks: 0, total_ticks }
     }
 

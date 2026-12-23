@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod commands;
 pub mod components;
 pub mod defs;
@@ -36,6 +37,8 @@ pub struct World {
     pub export_market: ExportMarket,
     pub cargo_helicopter: CargoHelicopterState,
     pub credits: BTreeMap<u8, u32>,
+    /// Per-player construction, upgrade, and unit production speed multipliers (default `1.0`).
+    pub build_speeds: BTreeMap<u8, f32>,
     pub entities: Entities,
     pub positions: SparseSet<Position>,
     pub prev_positions: SparseSet<PrevPosition>,
@@ -81,6 +84,7 @@ impl World {
             export_market: ExportMarket::new(0xD4AC_E001),
             cargo_helicopter: CargoHelicopterState::new(),
             credits: BTreeMap::new(),
+            build_speeds: BTreeMap::new(),
             entities: Entities::new(),
             positions: SparseSet::new(),
             prev_positions: SparseSet::new(),
@@ -160,7 +164,7 @@ impl World {
         let def = kind.def();
         let (fw, fd) = def.footprint;
         let pos = self.map.footprint_center(origin, fw, fd);
-        let c = Construction::new(def.build_time, def.max_hp);
+        let c = Construction::new_scaled(def.build_time, def.max_hp, self.build_speed(owner));
         let radius = (fw.min(fd) as f32 * 0.5) * TILE_SIZE;
 
         let e = self.entities.create();
@@ -209,7 +213,9 @@ impl World {
         if !self.can_start_upgrade(e, upgrade) {
             return false;
         }
-        self.upgrades.insert(e, ActiveUpgrade::new(upgrade));
+        let owner = self.owners.get(e).map_or(0, |o| o.0);
+        let speed = self.build_speed(owner);
+        self.upgrades.insert(e, ActiveUpgrade::new_scaled(upgrade, speed));
         true
     }
 
@@ -337,11 +343,13 @@ impl World {
         if !self.spend_credits(owner, cost) {
             return None;
         }
+        let speed = self.build_speed(owner);
+        let order = ProductionOrder::new_scaled(kind, speed);
         if let Some(pq) = self.production.get_mut(producer) {
-            pq.queue.push_back(ProductionOrder::new(kind));
+            pq.queue.push_back(order);
         } else {
             let mut pq = ProductionQueue::default();
-            pq.queue.push_back(ProductionOrder::new(kind));
+            pq.queue.push_back(order);
             self.production.insert(producer, pq);
         }
         Some(producer)
@@ -496,6 +504,16 @@ impl World {
         }
         *entry -= amount;
         true
+    }
+
+    /// Construction, upgrade, and unit production speed multiplier for `player` (defaults to `1.0`).
+    pub fn build_speed(&self, player: u8) -> f32 {
+        self.build_speeds.get(&player).copied().unwrap_or(1.0)
+    }
+
+    /// Sets the construction, upgrade, and unit production speed multiplier for `player` (`> 1.0` = faster).
+    pub fn set_build_speed(&mut self, player: u8, multiplier: f32) {
+        self.build_speeds.insert(player, multiplier.max(0.1));
     }
 
     /// Returns the nearest Extraction / Export Zone to `from` (deterministic tie-break by coordinates).
