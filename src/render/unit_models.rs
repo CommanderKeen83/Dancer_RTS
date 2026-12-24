@@ -2,10 +2,15 @@ use sola_raylib::ffi;
 use sola_raylib::prelude::*;
 
 const HEAVY_TANK_PATH: &str = "assets/Heavy Tank_blocky.glb";
+const ARTILLERY_PATH: &str = "assets/Artillery_blocky.glb";
 
 /// Uniform scale applied to `assets/Heavy Tank_blocky.glb` so its hull width (~1.05 world units)
 /// matches `UnitKind::HeavyTank`'s `0.5` collision radius and stands imposingly above MediumTank.
 pub const HEAVY_TANK_SCALE: f32 = 0.30;
+
+/// Uniform scale applied to `assets/Artillery_blocky.glb` so its hull width (~0.98 world units)
+/// matches `UnitKind::Artillery`'s `0.5` collision radius and deployed outriggers span ~1.33 units.
+pub const ARTILLERY_SCALE: f32 = 0.28;
 
 /// Directional-lit vertex shader for 3D unit models.
 /// Transforms normals into world space via `matModel` so lighting stays aligned with the terrain
@@ -63,9 +68,52 @@ pub struct MeshBatch {
     pub indices: Vec<u16>,
 }
 
-/// Parsed and scaled CPU geometry for the Heavy Tank, split into four material roles
-/// so team/selection tinting applies cleanly to armor while mechanical details and emissive
-/// lights retain their own material palette.
+/// CPU geometry split into four material roles so team/selection tinting applies cleanly
+/// to armor while mechanical details and emissive lights retain their own material palette.
+#[derive(Debug, Default)]
+pub struct MeshBuckets {
+    pub primary_armor: Vec<MeshBatch>,
+    pub secondary_armor: Vec<MeshBatch>,
+    pub fixed_details: Vec<MeshBatch>,
+    pub emissive: Vec<MeshBatch>,
+}
+
+impl MeshBuckets {
+    fn all_batches(&self) -> impl Iterator<Item = &MeshBatch> {
+        self.primary_armor
+            .iter()
+            .chain(&self.secondary_armor)
+            .chain(&self.fixed_details)
+            .chain(&self.emissive)
+    }
+
+    fn all_batches_mut(&mut self) -> impl Iterator<Item = &mut MeshBatch> {
+        self.primary_armor
+            .iter_mut()
+            .chain(&mut self.secondary_armor)
+            .chain(&mut self.fixed_details)
+            .chain(&mut self.emissive)
+    }
+
+    fn push(
+        &mut self,
+        bucket: MaterialBucket,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        indices: &[u32],
+        color: [u8; 4],
+    ) {
+        let target = match bucket {
+            MaterialBucket::PrimaryArmor => &mut self.primary_armor,
+            MaterialBucket::SecondaryArmor => &mut self.secondary_armor,
+            MaterialBucket::FixedDetails => &mut self.fixed_details,
+            MaterialBucket::Emissive => &mut self.emissive,
+        };
+        push_primitive(target, positions, normals, indices, color);
+    }
+}
+
+/// Parsed and scaled CPU geometry for the Heavy Tank.
 #[derive(Debug)]
 pub struct HeavyTankMeshSet {
     pub primary_armor: Vec<MeshBatch>,
@@ -80,12 +128,43 @@ pub struct HeavyTankMeshSet {
     pub muzzle_pos: Option<[f32; 3]>,
 }
 
+/// CPU geometry + keyframed pivot rotation track for one articulated part (e.g. spade, side jack,
+/// travel lock, or elevating howitzer barrel). Vertices live in scaled pivot-local space.
+#[derive(Debug)]
+pub struct ArticulatedPartData {
+    #[allow(dead_code)]
+    pub name: String,
+    pub pivot: [f32; 3],
+    pub keyframes: Vec<(f32, [f32; 4])>,
+    pub meshes: MeshBuckets,
+}
+
+/// Parsed and scaled CPU geometry for the Artillery unit (static hull/tracks/turret plus
+/// keyframed anchor-mechanism and barrel-elevation parts driven by `deploy_progress`).
+#[derive(Debug)]
+pub struct ArtilleryMeshSet {
+    pub base: MeshBuckets,
+    pub parts: Vec<ArticulatedPartData>,
+    #[allow(dead_code)]
+    pub deployed_muzzle_pos: Option<[f32; 3]>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MaterialBucket {
     PrimaryArmor,
     SecondaryArmor,
     FixedDetails,
     Emissive,
+}
+
+fn linear_to_srgb_u8(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<[f32; 3]>) -> (MaterialBucket, [u8; 4]) {
@@ -95,8 +174,9 @@ fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<
         "Pix_olive_mid" => (MaterialBucket::PrimaryArmor, [216, 216, 216, 255]),
         "Pix_olive_dark" => (MaterialBucket::PrimaryArmor, [164, 164, 164, 255]),
         "Pix_olive_deep" => (MaterialBucket::PrimaryArmor, [116, 116, 116, 255]),
-        "Pix_lamp_glow" => (MaterialBucket::Emissive, [255, 206, 82, 255]),
-        "Pix_visor_cyan" => (MaterialBucket::Emissive, [64, 226, 242, 255]),
+        "Pix_lamp_glow" => (MaterialBucket::Emissive, [255, 219, 92, 255]),
+        "Pix_visor_cyan" => (MaterialBucket::Emissive, [83, 249, 255, 255]),
+        "Pix_beacon_amber" => (MaterialBucket::Emissive, [255, 112, 32, 255]),
         // Legacy retro material names kept for compatibility
         "Mat_Retro_Armor_Olive" => (MaterialBucket::PrimaryArmor, [255, 255, 255, 255]),
         "Mat_Retro_Armor_DarkOlive" => (MaterialBucket::SecondaryArmor, [255, 255, 255, 255]),
@@ -110,9 +190,9 @@ fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<
                     return (
                         MaterialBucket::Emissive,
                         [
-                            (em[0] * scale * 255.0).round().clamp(0.0, 255.0) as u8,
-                            (em[1] * scale * 255.0).round().clamp(0.0, 255.0) as u8,
-                            (em[2] * scale * 255.0).round().clamp(0.0, 255.0) as u8,
+                            linear_to_srgb_u8(em[0] * scale),
+                            linear_to_srgb_u8(em[1] * scale),
+                            linear_to_srgb_u8(em[2] * scale),
                             255,
                         ],
                     );
@@ -122,9 +202,9 @@ fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<
                 return (
                     MaterialBucket::FixedDetails,
                     [
-                        (bc[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (bc[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (bc[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                        linear_to_srgb_u8(bc[0]),
+                        linear_to_srgb_u8(bc[1]),
+                        linear_to_srgb_u8(bc[2]),
                         (bc[3] * 255.0).round().clamp(0.0, 255.0) as u8,
                     ],
                 );
@@ -133,6 +213,8 @@ fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<
                 "Pix_steel_hi" => [150, 158, 170, 255],
                 "Pix_steel_mid" => [102, 108, 118, 255],
                 "Pix_steel_dark" => [62, 66, 74, 255],
+                "Pix_chrome" => [199, 209, 219, 255],
+                "Pix_brass_shell" => [235, 173, 57, 255],
                 "Pix_track_a" => [76, 80, 86, 255],
                 "Pix_track_b" => [48, 52, 58, 255],
                 "Pix_rubber" | "Mat_Retro_Rubber" => [36, 38, 42, 255],
@@ -482,12 +564,671 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
     })
 }
 
+/// Parses `Artillery_blocky.glb` into static hull/tracks/turret geometry plus articulated
+/// anchor-mechanism and barrel-elevation parts driven by `deploy_progress` (`0.0..=1.0`).
+/// Automatically excludes `Artillery_DioramaBase` and keeps `Turret_Pivot` facing straight `+Z`.
+pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
+    let (root, bin) = unpack_glb(bytes)?;
+    let nodes = root.get("nodes").and_then(Json::as_arr).ok_or("GLB missing nodes")?;
+    let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("GLB missing meshes")?;
+    let accessors = root
+        .get("accessors")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing accessors")?;
+    let buffer_views = root
+        .get("bufferViews")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing bufferViews")?;
+    let materials = root
+        .get("materials")
+        .and_then(Json::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // Parse all rotation animation tracks (excluding `Turret_Pivot`, which stays straight `+Z`).
+    let raw_tracks = parse_rotation_tracks(&root, nodes, accessors, buffer_views, bin)?;
+    let deploy_tracks = extract_deploy_window(&raw_tracks);
+
+    let root_indices: Vec<usize> = if let Some(idx) = nodes
+        .iter()
+        .position(|n| n.get("name").and_then(Json::as_str) == Some("Artillery_Root"))
+    {
+        vec![idx]
+    } else {
+        scene_non_diorama_roots(&root, nodes)?
+    };
+
+    let mut base = MeshBuckets::default();
+    let mut parts: Vec<ArticulatedPartData> = Vec::new();
+    let mut howitzer_local_points: Vec<[f32; 3]> = Vec::new();
+    let mut howitzer_part_idx: Option<usize> = None;
+
+    // Collect geometry under an articulated pivot in that pivot's local unscaled coordinates.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_pivot_subtree(
+        node_idx: usize,
+        rel_mat: Mat4,
+        nodes: &[Json],
+        meshes: &[Json],
+        accessors: &[Json],
+        buffer_views: &[Json],
+        materials: &[Json],
+        bin: &[u8],
+        out: &mut MeshBuckets,
+        howitzer_pts: &mut Vec<[f32; 3]>,
+    ) -> Result<(), String> {
+        let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
+        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+        if name.to_ascii_lowercase().contains("diorama") {
+            return Ok(());
+        }
+        let world = mat4_mul(rel_mat, node_transform(node, false));
+        let normal_mat = normal_matrix_3x3(world);
+        if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+            let record_howitzer = name == "Artillery_Howitzer";
+            append_mesh_to_buckets(
+                meshes,
+                mesh_idx,
+                world,
+                normal_mat,
+                accessors,
+                buffer_views,
+                materials,
+                bin,
+                out,
+                if record_howitzer { Some(howitzer_pts) } else { None },
+            )?;
+        }
+        if let Some(children) = node.get("children").and_then(Json::as_arr) {
+            for child in children {
+                if let Some(ci) = child.as_usize() {
+                    collect_pivot_subtree(
+                        ci,
+                        world,
+                        nodes,
+                        meshes,
+                        accessors,
+                        buffer_views,
+                        materials,
+                        bin,
+                        out,
+                        howitzer_pts,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_static(
+        node_idx: usize,
+        parent: Mat4,
+        nodes: &[Json],
+        meshes: &[Json],
+        accessors: &[Json],
+        buffer_views: &[Json],
+        materials: &[Json],
+        bin: &[u8],
+        deploy_tracks: &[(usize, Vec<(f32, [f32; 4])>)],
+        base: &mut MeshBuckets,
+        parts: &mut Vec<ArticulatedPartData>,
+        howitzer_local_points: &mut Vec<[f32; 3]>,
+        howitzer_part_idx: &mut Option<usize>,
+    ) -> Result<(), String> {
+        let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
+        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+        if name.to_ascii_lowercase().contains("diorama") {
+            return Ok(());
+        }
+
+        // If this node has a deploy rotation track, detach its subtree as an articulated part
+        // positioned at the node's world translation (pivot origin).
+        if let Some((_, keyframes)) = deploy_tracks.iter().find(|(ni, _)| *ni == node_idx) {
+            let pivot_mat = mat4_mul(parent, node_transform(node, true));
+            let pivot = [pivot_mat[0][3], pivot_mat[1][3], pivot_mat[2][3]];
+            let mut part_meshes = MeshBuckets::default();
+            let mut local_howitzer = Vec::new();
+            if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+                append_mesh_to_buckets(
+                    meshes,
+                    mesh_idx,
+                    MAT4_IDENTITY,
+                    normal_matrix_3x3(MAT4_IDENTITY),
+                    accessors,
+                    buffer_views,
+                    materials,
+                    bin,
+                    &mut part_meshes,
+                    None,
+                )?;
+            }
+            if let Some(children) = node.get("children").and_then(Json::as_arr) {
+                for child in children {
+                    if let Some(ci) = child.as_usize() {
+                        collect_pivot_subtree(
+                            ci,
+                            MAT4_IDENTITY,
+                            nodes,
+                            meshes,
+                            accessors,
+                            buffer_views,
+                            materials,
+                            bin,
+                            &mut part_meshes,
+                            &mut local_howitzer,
+                        )?;
+                    }
+                }
+            }
+            if !local_howitzer.is_empty() {
+                *howitzer_part_idx = Some(parts.len());
+                howitzer_local_points.extend(local_howitzer);
+            }
+            parts.push(ArticulatedPartData {
+                name: name.to_string(),
+                pivot,
+                keyframes: keyframes.clone(),
+                meshes: part_meshes,
+            });
+            return Ok(());
+        }
+
+        let zero_rotation = name == "Turret_Pivot";
+        let world = mat4_mul(parent, node_transform(node, zero_rotation));
+        let normal_mat = normal_matrix_3x3(world);
+        if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+            append_mesh_to_buckets(
+                meshes,
+                mesh_idx,
+                world,
+                normal_mat,
+                accessors,
+                buffer_views,
+                materials,
+                bin,
+                base,
+                None,
+            )?;
+        }
+        if let Some(children) = node.get("children").and_then(Json::as_arr) {
+            for child in children {
+                if let Some(ci) = child.as_usize() {
+                    visit_static(
+                        ci,
+                        world,
+                        nodes,
+                        meshes,
+                        accessors,
+                        buffer_views,
+                        materials,
+                        bin,
+                        deploy_tracks,
+                        base,
+                        parts,
+                        howitzer_local_points,
+                        howitzer_part_idx,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for ri in root_indices {
+        visit_static(
+            ri,
+            MAT4_IDENTITY,
+            nodes,
+            meshes,
+            accessors,
+            buffer_views,
+            materials,
+            bin,
+            &deploy_tracks,
+            &mut base,
+            &mut parts,
+            &mut howitzer_local_points,
+            &mut howitzer_part_idx,
+        )?;
+    }
+
+    // Ground the static tracks/chassis so its bottom sits flush at Y = 0, then scale uniformly.
+    let mut raw_min_y = f32::INFINITY;
+    for batch in base.all_batches() {
+        for v in &batch.vertices {
+            raw_min_y = raw_min_y.min(v[1]);
+        }
+    }
+    if !raw_min_y.is_finite() {
+        return Err("Artillery GLB produced no base vertices".into());
+    }
+
+    for batch in base.all_batches_mut() {
+        for v in &mut batch.vertices {
+            v[0] *= ARTILLERY_SCALE;
+            v[1] = (v[1] - raw_min_y) * ARTILLERY_SCALE;
+            v[2] *= ARTILLERY_SCALE;
+        }
+    }
+    for part in &mut parts {
+        part.pivot[0] *= ARTILLERY_SCALE;
+        part.pivot[1] = (part.pivot[1] - raw_min_y) * ARTILLERY_SCALE;
+        part.pivot[2] *= ARTILLERY_SCALE;
+        for batch in part.meshes.all_batches_mut() {
+            for v in &mut batch.vertices {
+                v[0] *= ARTILLERY_SCALE;
+                v[1] *= ARTILLERY_SCALE;
+                v[2] *= ARTILLERY_SCALE;
+            }
+        }
+    }
+
+    let deployed_muzzle_pos = howitzer_part_idx.and_then(|pi| {
+        if howitzer_local_points.is_empty() {
+            return None;
+        }
+        let part = &parts[pi];
+        let q = sample_quat_track(&part.keyframes, 1.0);
+        let m = pivot_local_matrix(part.pivot, q);
+        let world_pts: Vec<[f32; 3]> = howitzer_local_points
+            .iter()
+            .map(|&p| {
+                let sp = [p[0] * ARTILLERY_SCALE, p[1] * ARTILLERY_SCALE, p[2] * ARTILLERY_SCALE];
+                mat4_transform_point(m, sp)
+            })
+            .collect();
+        let max_z = world_pts.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = [0.0_f64; 3];
+        let mut count = 0usize;
+        for &p in &world_pts {
+            if p[2] >= max_z - 0.03 {
+                sum[0] += p[0] as f64;
+                sum[1] += p[1] as f64;
+                sum[2] += p[2] as f64;
+                count += 1;
+            }
+        }
+        let inv = 1.0 / count.max(1) as f64;
+        Some([(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32])
+    });
+
+    Ok(ArtilleryMeshSet {
+        base,
+        parts,
+        deployed_muzzle_pos,
+    })
+}
+
+fn unpack_glb(bytes: &[u8]) -> Result<(Json, &[u8]), String> {
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return Err("invalid GLB header".into());
+    }
+    let version = read_u32(bytes, 4);
+    if version != 2 {
+        return Err(format!("unsupported GLB version {version}"));
+    }
+
+    let mut offset = 12usize;
+    let mut json_chunk: Option<&[u8]> = None;
+    let mut bin_chunk: Option<&[u8]> = None;
+    while offset + 8 <= bytes.len() {
+        let chunk_len = read_u32(bytes, offset) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let start = offset + 8;
+        let end = start.checked_add(chunk_len).ok_or("GLB chunk length overflow")?;
+        if end > bytes.len() {
+            return Err("truncated GLB chunk".into());
+        }
+        if chunk_type == b"JSON" {
+            json_chunk = Some(&bytes[start..end]);
+        } else if chunk_type.starts_with(b"BIN") {
+            bin_chunk = Some(&bytes[start..end]);
+        }
+        offset = end;
+    }
+
+    let json_bytes = json_chunk.ok_or("missing JSON chunk in GLB")?;
+    let bin = bin_chunk.ok_or("missing BIN chunk in GLB")?;
+    let json_str = std::str::from_utf8(json_bytes).map_err(|e| format!("invalid JSON utf-8: {e}"))?;
+    Ok((Json::parse(json_str)?, bin))
+}
+
+fn scene_non_diorama_roots(root: &Json, nodes: &[Json]) -> Result<Vec<usize>, String> {
+    let scene_idx = root.get("scene").and_then(Json::as_usize).unwrap_or(0);
+    let scene_nodes = root
+        .get("scenes")
+        .and_then(Json::as_arr)
+        .and_then(|scenes| scenes.get(scene_idx))
+        .and_then(|s| s.get("nodes"))
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing active scene nodes")?;
+    Ok(scene_nodes
+        .iter()
+        .filter_map(Json::as_usize)
+        .filter(|&i| {
+            let name = nodes
+                .get(i)
+                .and_then(|n| n.get("name"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            !name.to_ascii_lowercase().contains("diorama")
+        })
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_mesh_to_buckets(
+    meshes: &[Json],
+    mesh_idx: usize,
+    world: Mat4,
+    normal_mat: Mat3,
+    accessors: &[Json],
+    buffer_views: &[Json],
+    materials: &[Json],
+    bin: &[u8],
+    out: &mut MeshBuckets,
+    mut record_positions: Option<&mut Vec<[f32; 3]>>,
+) -> Result<(), String> {
+    let mesh = meshes.get(mesh_idx).ok_or("mesh index out of bounds")?;
+    let primitives = mesh
+        .get("primitives")
+        .and_then(Json::as_arr)
+        .ok_or("mesh missing primitives")?;
+
+    for prim in primitives {
+        let attrs = prim.get("attributes").ok_or("primitive missing attributes")?;
+        let pos_acc = attrs
+            .get("POSITION")
+            .and_then(Json::as_usize)
+            .ok_or("primitive missing POSITION")?;
+        let raw_positions = read_vec3_accessor(accessors, buffer_views, bin, pos_acc)?;
+        let positions: Vec<[f32; 3]> = raw_positions
+            .iter()
+            .map(|&p| mat4_transform_point(world, p))
+            .collect();
+
+        if let Some(rec) = record_positions.as_deref_mut() {
+            rec.extend_from_slice(&positions);
+        }
+
+        let indices: Vec<u32> = if let Some(idx_acc) = prim.get("indices").and_then(Json::as_usize) {
+            read_index_accessor(accessors, buffer_views, bin, idx_acc)?
+        } else {
+            (0..positions.len() as u32).collect()
+        };
+
+        let normals: Vec<[f32; 3]> = if let Some(nrm_acc) = attrs.get("NORMAL").and_then(Json::as_usize) {
+            let raw_normals = read_vec3_accessor(accessors, buffer_views, bin, nrm_acc)?;
+            raw_normals
+                .iter()
+                .map(|&n| normalize3(mat3_mul_vec(normal_mat, n)))
+                .collect()
+        } else {
+            compute_flat_normals(&positions, &indices)
+        };
+
+        let (mat_name, base_color, emissive_factor) = prim
+            .get("material")
+            .and_then(Json::as_usize)
+            .and_then(|mi| materials.get(mi))
+            .map(|m| {
+                let mname = m.get("name").and_then(Json::as_str).unwrap_or("");
+                let bc = m
+                    .get("pbrMetallicRoughness")
+                    .and_then(|pbr| pbr.get("baseColorFactor"))
+                    .and_then(read_f32_array_4);
+                let em = m.get("emissiveFactor").and_then(read_f32_array_3);
+                (mname, bc, em)
+            })
+            .unwrap_or(("", None, None));
+
+        let (bucket, color) = classify_material(mat_name, base_color, emissive_factor);
+        out.push(bucket, &positions, &normals, &indices, color);
+    }
+    Ok(())
+}
+
+type RawTrack = (usize, Vec<f32>, Vec<[f32; 4]>);
+
+fn parse_rotation_tracks(
+    root: &Json,
+    nodes: &[Json],
+    accessors: &[Json],
+    buffer_views: &[Json],
+    bin: &[u8],
+) -> Result<Vec<RawTrack>, String> {
+    let mut tracks = Vec::new();
+    let Some(animations) = root.get("animations").and_then(Json::as_arr) else {
+        return Ok(tracks);
+    };
+    for anim in animations {
+        let Some(channels) = anim.get("channels").and_then(Json::as_arr) else {
+            continue;
+        };
+        let Some(samplers) = anim.get("samplers").and_then(Json::as_arr) else {
+            continue;
+        };
+        for ch in channels {
+            let Some(target) = ch.get("target") else { continue };
+            if target.get("path").and_then(Json::as_str) != Some("rotation") {
+                continue;
+            }
+            let Some(node_idx) = target.get("node").and_then(Json::as_usize) else {
+                continue;
+            };
+            let node_name = nodes
+                .get(node_idx)
+                .and_then(|n| n.get("name"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
+            // Keep turret yaw aligned straight forward along `+Z` in-game.
+            if node_name == "Turret_Pivot" {
+                continue;
+            }
+            let Some(samp_idx) = ch.get("sampler").and_then(Json::as_usize) else {
+                continue;
+            };
+            let Some(samp) = samplers.get(samp_idx) else {
+                continue;
+            };
+            let Some(in_acc) = samp.get("input").and_then(Json::as_usize) else {
+                continue;
+            };
+            let Some(out_acc) = samp.get("output").and_then(Json::as_usize) else {
+                continue;
+            };
+            let times = read_scalar_f32_accessor(accessors, buffer_views, bin, in_acc)?;
+            let quats = read_vec4_accessor(accessors, buffer_views, bin, out_acc)?;
+            if !times.is_empty() && times.len() == quats.len() {
+                tracks.push((node_idx, times, quats));
+            }
+        }
+    }
+    Ok(tracks)
+}
+
+/// Trims a full deploy-hold-retract showcase loop down to the active deploy ramp
+/// (`[first_motion_time, first_peak_deployed_time]`) normalized onto `progress ∈ [0.0, 1.0]`.
+fn extract_deploy_window(tracks: &[RawTrack]) -> Vec<(usize, Vec<(f32, [f32; 4])>)> {
+    if tracks.is_empty() {
+        return Vec::new();
+    }
+    let n = tracks[0].1.len();
+    let ref_times = &tracks[0].1;
+
+    // Last keyframe index before any track departs from its stowed frame-0 pose
+    let mut start_idx = 0usize;
+    for i in 1..n {
+        let moved = tracks.iter().any(|(_, _, qs)| {
+            i < qs.len() && quat_dot(qs[0], qs[i]).abs() < 0.9999
+        });
+        if moved {
+            start_idx = i - 1;
+            break;
+        }
+    }
+
+    // First keyframe index achieving peak combined angular deployment from frame 0
+    let mut best_disp = 0.0_f32;
+    let mut end_idx = n.saturating_sub(1);
+    for i in start_idx..n {
+        let disp: f32 = tracks
+            .iter()
+            .filter_map(|(_, _, qs)| qs.get(i).map(|&q| 1.0 - quat_dot(qs[0], q).abs()))
+            .sum();
+        if disp > best_disp + 1e-4 {
+            best_disp = disp;
+            end_idx = i;
+        }
+    }
+
+    let t_start = ref_times[start_idx];
+    let t_end = ref_times[end_idx];
+    let span = (t_end - t_start).max(1e-6);
+
+    tracks
+        .iter()
+        .map(|(node_idx, times, quats)| {
+            let mut kfs = Vec::with_capacity(end_idx.saturating_sub(start_idx) + 1);
+            for i in start_idx..=end_idx.min(times.len().saturating_sub(1)) {
+                let p = ((times[i] - t_start) / span).clamp(0.0, 1.0);
+                kfs.push((p, quat_normalize(quats[i])));
+            }
+            (*node_idx, kfs)
+        })
+        .collect()
+}
+
+/// GPU-uploaded static sub-models grouped by tinting role.
+struct ModelGroup {
+    primary_armor: Vec<Model>,
+    secondary_armor: Vec<Model>,
+    fixed_details: Vec<Model>,
+    emissive: Vec<Model>,
+}
+
+impl ModelGroup {
+    fn upload(
+        rl: &mut RaylibHandle,
+        thread: &RaylibThread,
+        buckets: &MeshBuckets,
+        lit_shader: Option<&Shader>,
+        default_shader: &mut Option<ffi::Shader>,
+    ) -> Self {
+        Self {
+            primary_armor: upload_batches(rl, thread, &buckets.primary_armor, lit_shader, default_shader),
+            secondary_armor: upload_batches(rl, thread, &buckets.secondary_armor, lit_shader, default_shader),
+            fixed_details: upload_batches(rl, thread, &buckets.fixed_details, lit_shader, default_shader),
+            // Emissive lamps, beacons, and optics use the default unlit shader so they glow cleanly.
+            emissive: upload_batches(rl, thread, &buckets.emissive, None, &mut None),
+        }
+    }
+
+    fn draw(
+        &self,
+        d3: &mut impl RaylibDraw3D,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+    ) {
+        let axis = Vector3::new(0.0, 1.0, 0.0);
+        let angle_deg = yaw.to_degrees();
+        let scale = Vector3::one();
+        let secondary = darken_armor(color);
+        let detail_tint = detail_tint_for(selected);
+
+        for model in &self.primary_armor {
+            d3.draw_model_ex(model, ground, axis, angle_deg, scale, color);
+        }
+        for model in &self.secondary_armor {
+            d3.draw_model_ex(model, ground, axis, angle_deg, scale, secondary);
+        }
+        for model in &self.fixed_details {
+            d3.draw_model_ex(model, ground, axis, angle_deg, scale, detail_tint);
+        }
+        for model in &self.emissive {
+            d3.draw_model_ex(model, ground, axis, angle_deg, scale, Color::WHITE);
+        }
+    }
+
+    fn draw_with_local_transform(
+        &self,
+        local_transform: ffi::Matrix,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+    ) {
+        let axis: ffi::Vector3 = Vector3::new(0.0, 1.0, 0.0).into();
+        let pos: ffi::Vector3 = ground.into();
+        let scale: ffi::Vector3 = Vector3::one().into();
+        let angle_deg = yaw.to_degrees();
+        let secondary = darken_armor(color);
+        let detail_tint = detail_tint_for(selected);
+
+        let draw_slice = |models: &[Model], tint: Color| {
+            let tint: ffi::Color = tint.into();
+            for model in models {
+                // `DrawModelEx` takes `ffi::Model` by value and composes `model.transform`
+                // (local pivot rotation + offset) before the world yaw/position transform.
+                let mut raw = *model.as_ref();
+                raw.transform = local_transform;
+                unsafe {
+                    ffi::DrawModelEx(raw, pos, axis, angle_deg, scale, tint);
+                }
+            }
+        };
+
+        draw_slice(&self.primary_armor, color);
+        draw_slice(&self.secondary_armor, secondary);
+        draw_slice(&self.fixed_details, detail_tint);
+        draw_slice(&self.emissive, Color::WHITE);
+    }
+
+    fn restore_default_shader(&mut self, default_shader: ffi::Shader) {
+        for model in self
+            .primary_armor
+            .iter_mut()
+            .chain(&mut self.secondary_armor)
+            .chain(&mut self.fixed_details)
+        {
+            if let Some(mat) = model.materials_mut().first_mut() {
+                mat.as_mut().shader = default_shader;
+            }
+        }
+    }
+}
+
+struct ArticulatedPart {
+    pivot: [f32; 3],
+    keyframes: Vec<(f32, [f32; 4])>,
+    models: ModelGroup,
+}
+
+fn darken_armor(color: Color) -> Color {
+    Color::new(
+        color.r / 2 + color.r / 4,
+        color.g / 2 + color.g / 4,
+        color.b / 2 + color.b / 4,
+        color.a,
+    )
+}
+
+fn detail_tint_for(selected: bool) -> Color {
+    if selected {
+        Color::new(185, 255, 195, 255)
+    } else {
+        Color::WHITE
+    }
+}
+
 /// Owns GPU-uploaded 3D asset models and their shared lighting shader.
 pub struct UnitModels {
-    heavy_primary: Vec<Model>,
-    heavy_secondary: Vec<Model>,
-    heavy_details: Vec<Model>,
-    heavy_emissive: Vec<Model>,
+    heavy_tank: ModelGroup,
+    artillery_base: ModelGroup,
+    artillery_parts: Vec<ArticulatedPart>,
     default_shader: Option<ffi::Shader>,
     // Declared after models so Drop can restore `default_shader` before models unload
     // and then drop `_lit_shader` cleanly once.
@@ -496,10 +1237,15 @@ pub struct UnitModels {
 
 impl UnitModels {
     pub fn new(rl: &mut RaylibHandle, thread: &RaylibThread) -> Self {
-        let bytes = std::fs::read(HEAVY_TANK_PATH)
+        let heavy_bytes = std::fs::read(HEAVY_TANK_PATH)
             .unwrap_or_else(|e| panic!("failed to read {HEAVY_TANK_PATH}: {e}"));
-        let mesh_set = parse_heavy_tank_glb(&bytes)
+        let heavy_set = parse_heavy_tank_glb(&heavy_bytes)
             .unwrap_or_else(|e| panic!("failed to parse {HEAVY_TANK_PATH}: {e}"));
+
+        let art_bytes = std::fs::read(ARTILLERY_PATH)
+            .unwrap_or_else(|e| panic!("failed to read {ARTILLERY_PATH}: {e}"));
+        let art_set = parse_artillery_glb(&art_bytes)
+            .unwrap_or_else(|e| panic!("failed to parse {ARTILLERY_PATH}: {e}"));
 
         let lit_shader = rl
             .load_shader_from_memory(
@@ -514,35 +1260,36 @@ impl UnitModels {
             });
 
         let mut default_shader = None;
-        let heavy_primary = upload_batches(
-            rl,
-            thread,
-            &mesh_set.primary_armor,
-            lit_shader.as_ref(),
-            &mut default_shader,
-        );
-        let heavy_secondary = upload_batches(
-            rl,
-            thread,
-            &mesh_set.secondary_armor,
-            lit_shader.as_ref(),
-            &mut default_shader,
-        );
-        let heavy_details = upload_batches(
-            rl,
-            thread,
-            &mesh_set.fixed_details,
-            lit_shader.as_ref(),
-            &mut default_shader,
-        );
-        // Emissive headlights and optics use the default unlit shader so they glow cleanly.
-        let heavy_emissive = upload_batches(rl, thread, &mesh_set.emissive, None, &mut None);
+        let heavy_buckets = MeshBuckets {
+            primary_armor: heavy_set.primary_armor,
+            secondary_armor: heavy_set.secondary_armor,
+            fixed_details: heavy_set.fixed_details,
+            emissive: heavy_set.emissive,
+        };
+        let heavy_tank =
+            ModelGroup::upload(rl, thread, &heavy_buckets, lit_shader.as_ref(), &mut default_shader);
+        let artillery_base =
+            ModelGroup::upload(rl, thread, &art_set.base, lit_shader.as_ref(), &mut default_shader);
+        let artillery_parts = art_set
+            .parts
+            .into_iter()
+            .map(|p| ArticulatedPart {
+                pivot: p.pivot,
+                keyframes: p.keyframes,
+                models: ModelGroup::upload(
+                    rl,
+                    thread,
+                    &p.meshes,
+                    lit_shader.as_ref(),
+                    &mut default_shader,
+                ),
+            })
+            .collect();
 
         Self {
-            heavy_primary,
-            heavy_secondary,
-            heavy_details,
-            heavy_emissive,
+            heavy_tank,
+            artillery_base,
+            artillery_parts,
             default_shader,
             _lit_shader: lit_shader,
         }
@@ -556,32 +1303,27 @@ impl UnitModels {
         color: Color,
         selected: bool,
     ) {
-        let axis = Vector3::new(0.0, 1.0, 0.0);
-        let angle_deg = yaw.to_degrees();
-        let scale = Vector3::one();
-        let secondary = Color::new(
-            color.r / 2 + color.r / 4,
-            color.g / 2 + color.g / 4,
-            color.b / 2 + color.b / 4,
-            color.a,
-        );
-        let detail_tint = if selected {
-            Color::new(185, 255, 195, 255)
-        } else {
-            Color::WHITE
-        };
+        self.heavy_tank.draw(d3, ground, yaw, color, selected);
+    }
 
-        for model in &self.heavy_primary {
-            d3.draw_model_ex(model, ground, axis, angle_deg, scale, color);
-        }
-        for model in &self.heavy_secondary {
-            d3.draw_model_ex(model, ground, axis, angle_deg, scale, secondary);
-        }
-        for model in &self.heavy_details {
-            d3.draw_model_ex(model, ground, axis, angle_deg, scale, detail_tint);
-        }
-        for model in &self.heavy_emissive {
-            d3.draw_model_ex(model, ground, axis, angle_deg, scale, Color::WHITE);
+    /// Draws the Artillery model with its anchor mechanism (side jacks, rear recoil spades,
+    /// front travel lock, and barrel elevation) posed at `deploy_progress` in `[0.0, 1.0]`.
+    pub fn draw_artillery(
+        &self,
+        d3: &mut impl RaylibDraw3D,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+        deploy_progress: f32,
+    ) {
+        let p = deploy_progress.clamp(0.0, 1.0);
+        self.artillery_base.draw(d3, ground, yaw, color, selected);
+        for part in &self.artillery_parts {
+            let q = sample_quat_track(&part.keyframes, p);
+            let local = mat4_to_raylib_matrix(pivot_local_matrix(part.pivot, q));
+            part.models
+                .draw_with_local_transform(local, ground, yaw, color, selected);
         }
     }
 }
@@ -591,15 +1333,10 @@ impl Drop for UnitModels {
         // Restore default shader before `Model`s drop so Raylib's `UnloadModel` never
         // double-unloads the shared `lit_shader`.
         if let Some(default_shader) = self.default_shader {
-            for model in self
-                .heavy_primary
-                .iter_mut()
-                .chain(&mut self.heavy_secondary)
-                .chain(&mut self.heavy_details)
-            {
-                if let Some(mat) = model.materials_mut().first_mut() {
-                    mat.as_mut().shader = default_shader;
-                }
+            self.heavy_tank.restore_default_shader(default_shader);
+            self.artillery_base.restore_default_shader(default_shader);
+            for part in &mut self.artillery_parts {
+                part.models.restore_default_shader(default_shader);
             }
         }
     }
@@ -849,6 +1586,177 @@ fn read_u32(bytes: &[u8], off: usize) -> u32 {
 
 fn read_f32(bytes: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+fn quat_dot(a: [f32; 4], b: [f32; 4]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let len = quat_dot(q, q).sqrt();
+    if len > 1e-8 {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn quat_slerp(a: [f32; 4], mut b: [f32; 4], t: f32) -> [f32; 4] {
+    let mut dot = quat_dot(a, b);
+    if dot < 0.0 {
+        b = [-b[0], -b[1], -b[2], -b[3]];
+        dot = -dot;
+    }
+    if dot > 0.9995 {
+        return quat_normalize([
+            a[0] + (b[0] - a[0]) * t,
+            a[1] + (b[1] - a[1]) * t,
+            a[2] + (b[2] - a[2]) * t,
+            a[3] + (b[3] - a[3]) * t,
+        ]);
+    }
+    let theta = dot.clamp(-1.0, 1.0).acos();
+    let sin_theta = theta.sin();
+    let w0 = ((1.0 - t) * theta).sin() / sin_theta;
+    let w1 = (t * theta).sin() / sin_theta;
+    quat_normalize([
+        a[0] * w0 + b[0] * w1,
+        a[1] * w0 + b[1] * w1,
+        a[2] * w0 + b[2] * w1,
+        a[3] * w0 + b[3] * w1,
+    ])
+}
+
+fn sample_quat_track(keyframes: &[(f32, [f32; 4])], progress: f32) -> [f32; 4] {
+    if keyframes.is_empty() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let p = progress.clamp(0.0, 1.0);
+    if p <= keyframes[0].0 || keyframes.len() == 1 {
+        return keyframes[0].1;
+    }
+    let last = keyframes.len() - 1;
+    if p >= keyframes[last].0 {
+        return keyframes[last].1;
+    }
+    for w in keyframes.windows(2) {
+        let (t0, q0) = w[0];
+        let (t1, q1) = w[1];
+        if p >= t0 && p <= t1 {
+            let span = t1 - t0;
+            if span <= 1e-6 {
+                return q1;
+            }
+            return quat_slerp(q0, q1, (p - t0) / span);
+        }
+    }
+    keyframes[last].1
+}
+
+fn pivot_local_matrix(pivot: [f32; 3], q: [f32; 4]) -> Mat4 {
+    let [x, y, z, w] = quat_normalize(q);
+    [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), pivot[0]],
+        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), pivot[1]],
+        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), pivot[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn mat4_to_raylib_matrix(m: Mat4) -> ffi::Matrix {
+    ffi::Matrix {
+        m0: m[0][0],
+        m4: m[0][1],
+        m8: m[0][2],
+        m12: m[0][3],
+        m1: m[1][0],
+        m5: m[1][1],
+        m9: m[1][2],
+        m13: m[1][3],
+        m2: m[2][0],
+        m6: m[2][1],
+        m10: m[2][2],
+        m14: m[2][3],
+        m3: m[3][0],
+        m7: m[3][1],
+        m11: m[3][2],
+        m15: m[3][3],
+    }
+}
+
+fn read_scalar_f32_accessor(
+    accessors: &[Json],
+    buffer_views: &[Json],
+    bin: &[u8],
+    acc_idx: usize,
+) -> Result<Vec<f32>, String> {
+    let acc = accessors.get(acc_idx).ok_or("accessor out of bounds")?;
+    let bv_idx = acc
+        .get("bufferView")
+        .and_then(Json::as_usize)
+        .ok_or("accessor missing bufferView")?;
+    let bv = buffer_views.get(bv_idx).ok_or("bufferView out of bounds")?;
+    let count = acc.get("count").and_then(Json::as_usize).ok_or("accessor missing count")?;
+    let comp_type = acc
+        .get("componentType")
+        .and_then(Json::as_usize)
+        .ok_or("accessor missing componentType")?;
+    if comp_type != 5126 {
+        return Err(format!("expected f32 SCALAR accessor, got componentType {comp_type}"));
+    }
+    let base_off = bv.get("byteOffset").and_then(Json::as_usize).unwrap_or(0)
+        + acc.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
+    let stride = bv.get("byteStride").and_then(Json::as_usize).unwrap_or(4);
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = base_off + i * stride;
+        if off + 4 > bin.len() {
+            return Err("SCALAR accessor reads past BIN buffer".into());
+        }
+        out.push(read_f32(bin, off));
+    }
+    Ok(out)
+}
+
+fn read_vec4_accessor(
+    accessors: &[Json],
+    buffer_views: &[Json],
+    bin: &[u8],
+    acc_idx: usize,
+) -> Result<Vec<[f32; 4]>, String> {
+    let acc = accessors.get(acc_idx).ok_or("accessor out of bounds")?;
+    let bv_idx = acc
+        .get("bufferView")
+        .and_then(Json::as_usize)
+        .ok_or("accessor missing bufferView")?;
+    let bv = buffer_views.get(bv_idx).ok_or("bufferView out of bounds")?;
+    let count = acc.get("count").and_then(Json::as_usize).ok_or("accessor missing count")?;
+    let comp_type = acc
+        .get("componentType")
+        .and_then(Json::as_usize)
+        .ok_or("accessor missing componentType")?;
+    if comp_type != 5126 {
+        return Err(format!("expected f32 VEC4 accessor, got componentType {comp_type}"));
+    }
+    let base_off = bv.get("byteOffset").and_then(Json::as_usize).unwrap_or(0)
+        + acc.get("byteOffset").and_then(Json::as_usize).unwrap_or(0);
+    let stride = bv.get("byteStride").and_then(Json::as_usize).unwrap_or(16);
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = base_off + i * stride;
+        if off + 16 > bin.len() {
+            return Err("VEC4 accessor reads past BIN buffer".into());
+        }
+        out.push([
+            read_f32(bin, off),
+            read_f32(bin, off + 4),
+            read_f32(bin, off + 8),
+            read_f32(bin, off + 12),
+        ]);
+    }
+    Ok(out)
 }
 
 fn read_vec3_accessor(
@@ -1229,5 +2137,123 @@ mod tests {
         assert!(muzzle[0].abs() < 0.02, "muzzle X should be centered, got {}", muzzle[0]);
         assert!(muzzle[1] > 0.5 && muzzle[1] < 0.75, "muzzle Y unexpected: {}", muzzle[1]);
         assert!(muzzle[2] > 1.2 && muzzle[2] < 1.45, "muzzle Z should point forward (+Z): {}", muzzle[2]);
+    }
+
+    #[test]
+    fn artillery_glb_parses_with_articulated_anchor_mechanism_and_aligned_muzzle() {
+        let bytes = std::fs::read(ARTILLERY_PATH)
+            .expect("assets/Artillery_blocky.glb should exist in workspace");
+        let set = parse_artillery_glb(&bytes).expect("Artillery_blocky.glb should parse cleanly");
+
+        assert!(!set.base.primary_armor.is_empty(), "base primary armor should be populated");
+        assert!(!set.base.fixed_details.is_empty(), "base details should be populated");
+        assert!(!set.base.emissive.is_empty(), "base emissive lights should be populated");
+
+        // All 6 animated anchor/barrel mechanisms should be parsed as articulated parts
+        assert_eq!(set.parts.len(), 6, "expected 6 articulated parts, got {:?}",
+            set.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
+        for expected in [
+            "Anchor_SideJack_L_Pivot",
+            "Anchor_SideJack_R_Pivot",
+            "Anchor_Spade_L_Pivot",
+            "Anchor_Spade_R_Pivot",
+            "TravelLock_Pivot",
+            "Gun_Elevation_Pivot",
+        ] {
+            let part = set
+                .parts
+                .iter()
+                .find(|p| p.name == expected)
+                .unwrap_or_else(|| panic!("missing articulated part {expected}"));
+            assert!(part.keyframes.len() >= 2, "{expected} should have deploy keyframes");
+            let q0 = sample_quat_track(&part.keyframes, 0.0);
+            let q1 = sample_quat_track(&part.keyframes, 1.0);
+            assert!(
+                quat_dot(q0, q1).abs() < 0.99,
+                "{expected} should rotate visibly between stowed (0.0) and deployed (1.0)"
+            );
+        }
+
+        // Verify all 14,308 Artillery_Root triangles are preserved (Artillery_DioramaBase excluded)
+        let count_tris = |b: &MeshBuckets| -> usize {
+            b.all_batches()
+                .map(|m| {
+                    assert_eq!(m.vertices.len(), m.normals.len());
+                    assert_eq!(m.vertices.len(), m.colors.len());
+                    assert_eq!(m.indices.len() % 3, 0);
+                    assert!(m.vertices.len() <= u16::MAX as usize);
+                    m.indices.len() / 3
+                })
+                .sum()
+        };
+        let total_tris = count_tris(&set.base)
+            + set.parts.iter().map(|p| count_tris(&p.meshes)).sum::<usize>();
+        assert_eq!(total_tris, 14_308, "all Artillery_Root triangles should be preserved");
+
+        // At progress = 1.0 (anchored), side jacks and rear spades plant cleanly onto Y ≈ 0
+        for anchor_name in [
+            "Anchor_SideJack_L_Pivot",
+            "Anchor_SideJack_R_Pivot",
+            "Anchor_Spade_L_Pivot",
+            "Anchor_Spade_R_Pivot",
+        ] {
+            let part = set.parts.iter().find(|p| p.name == anchor_name).unwrap();
+            let q_stowed = sample_quat_track(&part.keyframes, 0.0);
+            let q_deployed = sample_quat_track(&part.keyframes, 1.0);
+            let min_y_at = |q: [f32; 4]| {
+                let m = pivot_local_matrix(part.pivot, q);
+                part.meshes
+                    .all_batches()
+                    .flat_map(|b| b.vertices.iter())
+                    .map(|&v| mat4_transform_point(m, v)[1])
+                    .fold(f32::INFINITY, f32::min)
+            };
+            let y_stowed = min_y_at(q_stowed);
+            let y_deployed = min_y_at(q_deployed);
+            assert!(
+                y_stowed > 0.12,
+                "{anchor_name} should be lifted off ground when stowed (y={y_stowed})"
+            );
+            assert!(
+                y_deployed.abs() < 0.03,
+                "{anchor_name} should plant flush on ground when anchored (y={y_deployed})"
+            );
+        }
+
+        // Deployed howitzer muzzle points forward along +Z, elevated high for indirect fire
+        let muzzle = set
+            .deployed_muzzle_pos
+            .expect("deployed Artillery_Howitzer muzzle should be detected");
+        assert!(muzzle[0].abs() < 0.02, "muzzle X should be centered, got {}", muzzle[0]);
+        assert!(
+            (muzzle[1] - 1.11).abs() < 0.05,
+            "deployed muzzle Y ({}) should match Artillery WeaponDef::muzzle_height",
+            muzzle[1]
+        );
+        assert!(
+            (muzzle[2] - 1.07).abs() < 0.05,
+            "deployed muzzle Z ({}) should match Artillery WeaponDef::muzzle_forward",
+            muzzle[2]
+        );
+    }
+
+    #[test]
+    fn mat4_to_raylib_matrix_matches_raylib_transforms() {
+        let angle = -0.55_f32;
+        let pivot = [0.25_f32, 0.51, -0.14];
+        let q = [(angle * 0.5).sin(), 0.0, 0.0, (angle * 0.5).cos()];
+        let ours: Matrix = mat4_to_raylib_matrix(pivot_local_matrix(pivot, q)).into();
+
+        // Raylib `Matrix * Matrix` multiplies `left * right` applying `left` first, then `right`.
+        let expected = Matrix::rotate_x(angle) * Matrix::translate(pivot[0], pivot[1], pivot[2]);
+        let pt = Vector3::new(0.1, 0.2, 0.9);
+        let got = pt.transform_with(ours);
+        let exp = pt.transform_with(expected);
+        assert!(
+            (got.x - exp.x).abs() < 1e-5
+                && (got.y - exp.y).abs() < 1e-5
+                && (got.z - exp.z).abs() < 1e-5,
+            "got {got:?}, expected {exp:?}"
+        );
     }
 }

@@ -77,12 +77,12 @@ fn look(kind: UnitKind) -> Look {
             barrel: Some(BoxPart::flat((0.0, 0.46, 0.39), (0.12, 0.10, 0.48))),
         },
         UnitKind::Artillery => Look {
-            body: BoxPart::flat((0.0, 0.21, 0.0), (0.88, 0.42, 0.98)),
-            turret: Some(BoxPart::flat((0.0, 0.57, -0.14), (0.48, 0.30, 0.44))),
+            body: BoxPart::flat((0.0, 0.235, 0.04), (0.98, 0.47, 1.30)),
+            turret: Some(BoxPart::flat((0.0, 0.58, -0.20), (0.59, 0.45, 0.75))),
             barrel: Some(BoxPart {
-                center: (0.0, 0.78, 0.34),
-                size: (0.20, 0.18, 0.86),
-                pitch_deg: -30.0,
+                center: (0.0, 0.81, 0.56),
+                size: (0.20, 0.20, 1.19),
+                pitch_deg: -32.0,
             }),
         },
         UnitKind::MediumTank => Look {
@@ -349,6 +349,22 @@ fn draw_anchor_bar(
     );
 }
 
+/// Smooth sub-tick anchor deployment progress in `[0.0, 1.0]` for rendering articulated anchors.
+fn render_deploy_progress(anchor: &crate::sim::components::Anchor, alpha: f32) -> f32 {
+    let a = alpha.clamp(0.0, 1.0);
+    match anchor.phase {
+        AnchorPhase::Mobile | AnchorPhase::Anchored => anchor.deploy_progress(),
+        AnchorPhase::Anchoring { ticks_remaining, total_ticks } => {
+            let rem = (ticks_remaining as f32 - a).max(0.0);
+            (1.0 - rem / total_ticks.max(1) as f32).clamp(0.0, 1.0)
+        }
+        AnchorPhase::Detaching { ticks_remaining, total_ticks } => {
+            let rem = (ticks_remaining as f32 - a).max(0.0);
+            (rem / total_ticks.max(1) as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
 /// Draws all units, interpolated between the last two sim ticks.
 /// `alpha` is 0..1: how far we are into the current tick (computed in Application).
 pub fn draw_units(
@@ -373,19 +389,32 @@ pub fn draw_units(
         let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
         let ground = Vector3::new(at.x, world.map.height_at(at.x, at.z), at.z);
         let ammo = world.weapons.get(e).and_then(|w| w.ammo);
-        draw_unit_model_with_ammo(d3, kind, ground, yaw, color, is_selected, ammo, models);
+        let deploy_progress = world
+            .anchors
+            .get(e)
+            .map_or(0.0, |a| render_deploy_progress(a, alpha));
+        draw_unit_model_with_ammo(
+            d3,
+            kind,
+            ground,
+            yaw,
+            color,
+            is_selected,
+            ammo,
+            deploy_progress,
+            models,
+        );
         if let Some(anchor) = world.anchors.get(e) {
-            let progress = anchor.deploy_progress();
-            if progress > 0.0 {
+            if kind != UnitKind::Artillery && deploy_progress > 0.0 {
                 let locked = anchor.phase == AnchorPhase::Anchored;
-                draw_anchor_legs(d3, ground, yaw, progress, locked);
+                draw_anchor_legs(d3, ground, yaw, deploy_progress, locked);
             }
             match anchor.phase {
                 AnchorPhase::Anchoring { .. } => {
-                    draw_anchor_bar(d3, ground, kind, progress, Color::new(235, 160, 55, 255));
+                    draw_anchor_bar(d3, ground, kind, deploy_progress, Color::new(235, 160, 55, 255));
                 }
                 AnchorPhase::Detaching { .. } => {
-                    draw_anchor_bar(d3, ground, kind, progress, Color::new(95, 200, 210, 255));
+                    draw_anchor_bar(d3, ground, kind, deploy_progress, Color::new(95, 200, 210, 255));
                 }
                 AnchorPhase::Mobile | AnchorPhase::Anchored => {}
             }
@@ -418,7 +447,19 @@ pub fn draw_unit_model(
     models: &UnitModels,
 ) {
     let default_ammo = kind.def().weapon.and_then(|w| w.max_ammo);
-    draw_unit_model_with_ammo(d3, kind, ground, yaw, color, false, default_ammo, models);
+    // Showcase Artillery in its anchored firing stance (elevated barrel & deployed anchors) in portraits.
+    let portrait_deploy = if kind == UnitKind::Artillery { 1.0 } else { 0.0 };
+    draw_unit_model_with_ammo(
+        d3,
+        kind,
+        ground,
+        yaw,
+        color,
+        false,
+        default_ammo,
+        portrait_deploy,
+        models,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -430,10 +471,15 @@ fn draw_unit_model_with_ammo(
     color: Color,
     selected: bool,
     ammo: Option<u32>,
+    deploy_progress: f32,
     models: &UnitModels,
 ) {
     if kind == UnitKind::HeavyTank {
         models.draw_heavy_tank(d3, ground, yaw, color, selected);
+        return;
+    }
+    if kind == UnitKind::Artillery {
+        models.draw_artillery(d3, ground, yaw, color, selected, deploy_progress);
         return;
     }
     if kind == UnitKind::RocketLauncher {
