@@ -524,7 +524,7 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
         let count = world.transport_passenger_count(e);
         rows.push((
             "Cargo",
-            format!("{count} / {}", crate::sim::defs::TRANSPORTER_CAPACITY),
+            format!("{count} / {}", UnitKind::Transporter.transport_capacity()),
         ));
     }
     if let Some(anchor) = world.anchors.get(e) {
