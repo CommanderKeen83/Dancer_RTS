@@ -8,9 +8,9 @@ const ARTILLERY_PATH: &str = "assets/Artillery_blocky.glb";
 /// matches `UnitKind::HeavyTank`'s `0.5` collision radius and stands imposingly above MediumTank.
 pub const HEAVY_TANK_SCALE: f32 = 0.30;
 
-/// Uniform scale applied to `assets/Artillery_blocky.glb` so its hull width (~0.98 world units)
-/// matches `UnitKind::Artillery`'s `0.5` collision radius and deployed outriggers span ~1.33 units.
-pub const ARTILLERY_SCALE: f32 = 0.28;
+/// Uniform scale applied to `assets/Artillery_blocky.glb` so its hull width (~1.02 world units)
+/// matches `UnitKind::Artillery`'s `0.5` collision radius and deployed outriggers span ~1.32 units.
+pub const ARTILLERY_SCALE: f32 = 0.22;
 
 /// Directional-lit vertex shader for 3D unit models.
 /// Transforms normals into world space via `matModel` so lighting stays aligned with the terrain
@@ -128,14 +128,17 @@ pub struct HeavyTankMeshSet {
     pub muzzle_pos: Option<[f32; 3]>,
 }
 
-/// CPU geometry + keyframed pivot rotation track for one articulated part (e.g. spade, side jack,
-/// travel lock, or elevating howitzer barrel). Vertices live in scaled pivot-local space.
+/// CPU geometry + keyframed pivot transform tracks for one articulated part (e.g. spade, side jack,
+/// travel lock, elevating gun cradle, or telescoping barrel). Vertices live in scaled pivot-local space.
 #[derive(Debug)]
 pub struct ArticulatedPartData {
     #[allow(dead_code)]
     pub name: String,
-    pub pivot: [f32; 3],
-    pub keyframes: Vec<(f32, [f32; 4])>,
+    pub parent: Option<usize>,
+    pub base_translation: [f32; 3],
+    pub base_rotation: [f32; 4],
+    pub rotation_keys: Vec<(f32, [f32; 4])>,
+    pub translation_keys: Vec<(f32, [f32; 3])>,
     pub meshes: MeshBuckets,
 }
 
@@ -564,9 +567,9 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
     })
 }
 
-/// Parses `Artillery_blocky.glb` into static hull/tracks/turret geometry plus articulated
-/// anchor-mechanism and barrel-elevation parts driven by `deploy_progress` (`0.0..=1.0`).
-/// Automatically excludes `Artillery_DioramaBase` and keeps `Turret_Pivot` facing straight `+Z`.
+/// Parses `Artillery_blocky.glb` into static hull/tracks/platform geometry plus hierarchical
+/// articulated anchor-mechanism, barrel-elevation, and telescoping-barrel parts driven by
+/// `deploy_progress` (`0.0..=1.0`). Excludes `Artillery_DioramaBase` and keeps `Turret_Pivot` `+Z`.
 pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
     let (root, bin) = unpack_glb(bytes)?;
     let nodes = root.get("nodes").and_then(Json::as_arr).ok_or("GLB missing nodes")?;
@@ -585,8 +588,8 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    // Parse all rotation animation tracks (excluding `Turret_Pivot`, which stays straight `+Z`).
-    let raw_tracks = parse_rotation_tracks(&root, nodes, accessors, buffer_views, bin)?;
+    // Parse rotation and translation animation tracks (excluding `Turret_Pivot`, kept straight `+Z`).
+    let raw_tracks = parse_anim_tracks(&root, nodes, accessors, buffer_views, bin)?;
     let deploy_tracks = extract_deploy_window(&raw_tracks);
 
     let root_indices: Vec<usize> = if let Some(idx) = nodes
@@ -600,81 +603,31 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
 
     let mut base = MeshBuckets::default();
     let mut parts: Vec<ArticulatedPartData> = Vec::new();
-    let mut howitzer_local_points: Vec<[f32; 3]> = Vec::new();
-    let mut howitzer_part_idx: Option<usize> = None;
+    let mut barrel_local_points: Vec<[f32; 3]> = Vec::new();
+    let mut barrel_part_idx: Option<usize> = None;
 
-    // Collect geometry under an articulated pivot in that pivot's local unscaled coordinates.
+    // Single unified pre-order DFS:
+    // - If `current_part == None`, non-animated meshes go into `base` (in root space).
+    // - If `current_part == Some(pi)`, non-animated meshes go into `parts[pi].meshes` (in `pi`'s local space).
+    // - Whenever we hit an animated node, we create a new `ArticulatedPartData` whose `parent` is
+    //   `current_part`, ensuring topological parent-before-child order for arbitrary nesting depth
+    //   (e.g. `Gun_Slide_Pivot` nested inside `Gun_Elevation_Pivot`).
     #[allow(clippy::too_many_arguments)]
-    fn collect_pivot_subtree(
+    fn visit_node(
         node_idx: usize,
         rel_mat: Mat4,
+        current_part: Option<usize>,
         nodes: &[Json],
         meshes: &[Json],
         accessors: &[Json],
         buffer_views: &[Json],
         materials: &[Json],
         bin: &[u8],
-        out: &mut MeshBuckets,
-        howitzer_pts: &mut Vec<[f32; 3]>,
-    ) -> Result<(), String> {
-        let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
-        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
-        if name.to_ascii_lowercase().contains("diorama") {
-            return Ok(());
-        }
-        let world = mat4_mul(rel_mat, node_transform(node, false));
-        let normal_mat = normal_matrix_3x3(world);
-        if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
-            let record_howitzer = name == "Artillery_Howitzer";
-            append_mesh_to_buckets(
-                meshes,
-                mesh_idx,
-                world,
-                normal_mat,
-                accessors,
-                buffer_views,
-                materials,
-                bin,
-                out,
-                if record_howitzer { Some(howitzer_pts) } else { None },
-            )?;
-        }
-        if let Some(children) = node.get("children").and_then(Json::as_arr) {
-            for child in children {
-                if let Some(ci) = child.as_usize() {
-                    collect_pivot_subtree(
-                        ci,
-                        world,
-                        nodes,
-                        meshes,
-                        accessors,
-                        buffer_views,
-                        materials,
-                        bin,
-                        out,
-                        howitzer_pts,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit_static(
-        node_idx: usize,
-        parent: Mat4,
-        nodes: &[Json],
-        meshes: &[Json],
-        accessors: &[Json],
-        buffer_views: &[Json],
-        materials: &[Json],
-        bin: &[u8],
-        deploy_tracks: &[(usize, Vec<(f32, [f32; 4])>)],
+        deploy_tracks: &[DeployTrack],
         base: &mut MeshBuckets,
         parts: &mut Vec<ArticulatedPartData>,
-        howitzer_local_points: &mut Vec<[f32; 3]>,
-        howitzer_part_idx: &mut Option<usize>,
+        barrel_local_points: &mut Vec<[f32; 3]>,
+        barrel_part_idx: &mut Option<usize>,
     ) -> Result<(), String> {
         let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
         let name = node.get("name").and_then(Json::as_str).unwrap_or("");
@@ -682,14 +635,28 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
             return Ok(());
         }
 
-        // If this node has a deploy rotation track, detach its subtree as an articulated part
-        // positioned at the node's world translation (pivot origin).
-        if let Some((_, keyframes)) = deploy_tracks.iter().find(|(ni, _)| *ni == node_idx) {
-            let pivot_mat = mat4_mul(parent, node_transform(node, true));
-            let pivot = [pivot_mat[0][3], pivot_mat[1][3], pivot_mat[2][3]];
-            let mut part_meshes = MeshBuckets::default();
-            let mut local_howitzer = Vec::new();
+        if let Some(track) = deploy_tracks.iter().find(|t| t.node_idx == node_idx) {
+            let pivot_mat = mat4_mul(rel_mat, node_transform(node, true));
+            let base_translation = [pivot_mat[0][3], pivot_mat[1][3], pivot_mat[2][3]];
+            let base_rotation = node
+                .get("rotation")
+                .and_then(read_f32_array_4)
+                .map(quat_normalize)
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let part_idx = parts.len();
+            parts.push(ArticulatedPartData {
+                name: name.to_string(),
+                parent: current_part,
+                base_translation,
+                base_rotation,
+                rotation_keys: track.rotation_keys.clone(),
+                translation_keys: track.translation_keys.clone(),
+                meshes: MeshBuckets::default(),
+            });
+
             if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+                let record_barrel =
+                    name == "Artillery_TelescopingBarrel" || name == "Artillery_Howitzer";
                 append_mesh_to_buckets(
                     meshes,
                     mesh_idx,
@@ -699,45 +666,50 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
                     buffer_views,
                     materials,
                     bin,
-                    &mut part_meshes,
-                    None,
+                    &mut parts[part_idx].meshes,
+                    if record_barrel {
+                        *barrel_part_idx = Some(part_idx);
+                        Some(barrel_local_points)
+                    } else {
+                        None
+                    },
                 )?;
             }
             if let Some(children) = node.get("children").and_then(Json::as_arr) {
                 for child in children {
                     if let Some(ci) = child.as_usize() {
-                        collect_pivot_subtree(
+                        visit_node(
                             ci,
                             MAT4_IDENTITY,
+                            Some(part_idx),
                             nodes,
                             meshes,
                             accessors,
                             buffer_views,
                             materials,
                             bin,
-                            &mut part_meshes,
-                            &mut local_howitzer,
+                            deploy_tracks,
+                            base,
+                            parts,
+                            barrel_local_points,
+                            barrel_part_idx,
                         )?;
                     }
                 }
             }
-            if !local_howitzer.is_empty() {
-                *howitzer_part_idx = Some(parts.len());
-                howitzer_local_points.extend(local_howitzer);
-            }
-            parts.push(ArticulatedPartData {
-                name: name.to_string(),
-                pivot,
-                keyframes: keyframes.clone(),
-                meshes: part_meshes,
-            });
             return Ok(());
         }
 
         let zero_rotation = name == "Turret_Pivot";
-        let world = mat4_mul(parent, node_transform(node, zero_rotation));
+        let world = mat4_mul(rel_mat, node_transform(node, zero_rotation));
         let normal_mat = normal_matrix_3x3(world);
         if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+            let record_barrel =
+                name == "Artillery_TelescopingBarrel" || name == "Artillery_Howitzer";
+            let target = match current_part {
+                Some(pi) => &mut parts[pi].meshes,
+                None => base,
+            };
             append_mesh_to_buckets(
                 meshes,
                 mesh_idx,
@@ -747,16 +719,22 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
                 buffer_views,
                 materials,
                 bin,
-                base,
-                None,
+                target,
+                if record_barrel {
+                    *barrel_part_idx = current_part;
+                    Some(barrel_local_points)
+                } else {
+                    None
+                },
             )?;
         }
         if let Some(children) = node.get("children").and_then(Json::as_arr) {
             for child in children {
                 if let Some(ci) = child.as_usize() {
-                    visit_static(
+                    visit_node(
                         ci,
                         world,
+                        current_part,
                         nodes,
                         meshes,
                         accessors,
@@ -766,8 +744,8 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
                         deploy_tracks,
                         base,
                         parts,
-                        howitzer_local_points,
-                        howitzer_part_idx,
+                        barrel_local_points,
+                        barrel_part_idx,
                     )?;
                 }
             }
@@ -776,9 +754,10 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
     }
 
     for ri in root_indices {
-        visit_static(
+        visit_node(
             ri,
             MAT4_IDENTITY,
+            None,
             nodes,
             meshes,
             accessors,
@@ -788,8 +767,8 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
             &deploy_tracks,
             &mut base,
             &mut parts,
-            &mut howitzer_local_points,
-            &mut howitzer_part_idx,
+            &mut barrel_local_points,
+            &mut barrel_part_idx,
         )?;
     }
 
@@ -812,9 +791,15 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
         }
     }
     for part in &mut parts {
-        part.pivot[0] *= ARTILLERY_SCALE;
-        part.pivot[1] = (part.pivot[1] - raw_min_y) * ARTILLERY_SCALE;
-        part.pivot[2] *= ARTILLERY_SCALE;
+        let y_shift = if part.parent.is_none() { raw_min_y } else { 0.0 };
+        part.base_translation[0] *= ARTILLERY_SCALE;
+        part.base_translation[1] = (part.base_translation[1] - y_shift) * ARTILLERY_SCALE;
+        part.base_translation[2] *= ARTILLERY_SCALE;
+        for (_, t) in &mut part.translation_keys {
+            t[0] *= ARTILLERY_SCALE;
+            t[1] = (t[1] - y_shift) * ARTILLERY_SCALE;
+            t[2] *= ARTILLERY_SCALE;
+        }
         for batch in part.meshes.all_batches_mut() {
             for v in &mut batch.vertices {
                 v[0] *= ARTILLERY_SCALE;
@@ -824,14 +809,13 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
         }
     }
 
-    let deployed_muzzle_pos = howitzer_part_idx.and_then(|pi| {
-        if howitzer_local_points.is_empty() {
+    let deployed_muzzle_pos = barrel_part_idx.and_then(|pi| {
+        if barrel_local_points.is_empty() {
             return None;
         }
-        let part = &parts[pi];
-        let q = sample_quat_track(&part.keyframes, 1.0);
-        let m = pivot_local_matrix(part.pivot, q);
-        let world_pts: Vec<[f32; 3]> = howitzer_local_points
+        let mats = eval_articulated_data_matrices(&parts, 1.0);
+        let m = mats[pi];
+        let world_pts: Vec<[f32; 3]> = barrel_local_points
             .iter()
             .map(|&p| {
                 let sp = [p[0] * ARTILLERY_SCALE, p[1] * ARTILLERY_SCALE, p[2] * ARTILLERY_SCALE];
@@ -858,6 +842,29 @@ pub fn parse_artillery_glb(bytes: &[u8]) -> Result<ArtilleryMeshSet, String> {
         parts,
         deployed_muzzle_pos,
     })
+}
+
+fn eval_articulated_data_matrices(parts: &[ArticulatedPartData], progress: f32) -> Vec<Mat4> {
+    let mut mats = Vec::with_capacity(parts.len());
+    for part in parts {
+        let t = if part.translation_keys.is_empty() {
+            part.base_translation
+        } else {
+            sample_vec3_track(&part.translation_keys, progress)
+        };
+        let q = if part.rotation_keys.is_empty() {
+            part.base_rotation
+        } else {
+            sample_quat_track(&part.rotation_keys, progress)
+        };
+        let local = pivot_local_matrix(t, q);
+        let world = match part.parent {
+            Some(pi) => mat4_mul(mats[pi], local),
+            None => local,
+        };
+        mats.push(world);
+    }
+    mats
 }
 
 fn unpack_glb(bytes: &[u8]) -> Result<(Json, &[u8]), String> {
@@ -989,16 +996,28 @@ fn append_mesh_to_buckets(
     Ok(())
 }
 
-type RawTrack = (usize, Vec<f32>, Vec<[f32; 4]>);
+struct RawAnimTrack {
+    node_idx: usize,
+    rot_times: Vec<f32>,
+    rotations: Vec<[f32; 4]>,
+    trans_times: Vec<f32>,
+    translations: Vec<[f32; 3]>,
+}
 
-fn parse_rotation_tracks(
+struct DeployTrack {
+    node_idx: usize,
+    rotation_keys: Vec<(f32, [f32; 4])>,
+    translation_keys: Vec<(f32, [f32; 3])>,
+}
+
+fn parse_anim_tracks(
     root: &Json,
     nodes: &[Json],
     accessors: &[Json],
     buffer_views: &[Json],
     bin: &[u8],
-) -> Result<Vec<RawTrack>, String> {
-    let mut tracks = Vec::new();
+) -> Result<Vec<RawAnimTrack>, String> {
+    let mut tracks: Vec<RawAnimTrack> = Vec::new();
     let Some(animations) = root.get("animations").and_then(Json::as_arr) else {
         return Ok(tracks);
     };
@@ -1011,7 +1030,8 @@ fn parse_rotation_tracks(
         };
         for ch in channels {
             let Some(target) = ch.get("target") else { continue };
-            if target.get("path").and_then(Json::as_str) != Some("rotation") {
+            let Some(path) = target.get("path").and_then(Json::as_str) else { continue };
+            if path != "rotation" && path != "translation" {
                 continue;
             }
             let Some(node_idx) = target.get("node").and_then(Json::as_usize) else {
@@ -1039,9 +1059,34 @@ fn parse_rotation_tracks(
                 continue;
             };
             let times = read_scalar_f32_accessor(accessors, buffer_views, bin, in_acc)?;
-            let quats = read_vec4_accessor(accessors, buffer_views, bin, out_acc)?;
-            if !times.is_empty() && times.len() == quats.len() {
-                tracks.push((node_idx, times, quats));
+            if times.is_empty() {
+                continue;
+            }
+            let entry_idx = match tracks.iter().position(|t| t.node_idx == node_idx) {
+                Some(idx) => idx,
+                None => {
+                    tracks.push(RawAnimTrack {
+                        node_idx,
+                        rot_times: Vec::new(),
+                        rotations: Vec::new(),
+                        trans_times: Vec::new(),
+                        translations: Vec::new(),
+                    });
+                    tracks.len() - 1
+                }
+            };
+            if path == "rotation" {
+                let quats = read_vec4_accessor(accessors, buffer_views, bin, out_acc)?;
+                if times.len() == quats.len() {
+                    tracks[entry_idx].rot_times = times;
+                    tracks[entry_idx].rotations = quats;
+                }
+            } else {
+                let trans = read_vec3_accessor(accessors, buffer_views, bin, out_acc)?;
+                if times.len() == trans.len() {
+                    tracks[entry_idx].trans_times = times;
+                    tracks[entry_idx].translations = trans;
+                }
             }
         }
     }
@@ -1050,18 +1095,32 @@ fn parse_rotation_tracks(
 
 /// Trims a full deploy-hold-retract showcase loop down to the active deploy ramp
 /// (`[first_motion_time, first_peak_deployed_time]`) normalized onto `progress ∈ [0.0, 1.0]`.
-fn extract_deploy_window(tracks: &[RawTrack]) -> Vec<(usize, Vec<(f32, [f32; 4])>)> {
-    if tracks.is_empty() {
+fn extract_deploy_window(tracks: &[RawAnimTrack]) -> Vec<DeployTrack> {
+    let Some(ref_times) = tracks
+        .iter()
+        .map(|t| if !t.rot_times.is_empty() { &t.rot_times } else { &t.trans_times })
+        .find(|ts| !ts.is_empty())
+    else {
         return Vec::new();
-    }
-    let n = tracks[0].1.len();
-    let ref_times = &tracks[0].1;
+    };
+    let n = ref_times.len();
+
+    let vec3_dist = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let dz = b[2] - a[2];
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    };
 
     // Last keyframe index before any track departs from its stowed frame-0 pose
     let mut start_idx = 0usize;
     for i in 1..n {
-        let moved = tracks.iter().any(|(_, _, qs)| {
-            i < qs.len() && quat_dot(qs[0], qs[i]).abs() < 0.9999
+        let moved = tracks.iter().any(|t| {
+            let rot_moved = i < t.rotations.len()
+                && quat_dot(t.rotations[0], t.rotations[i]).abs() < 0.9999;
+            let trans_moved = i < t.translations.len()
+                && vec3_dist(t.translations[0], t.translations[i]) > 1e-4;
+            rot_moved || trans_moved
         });
         if moved {
             start_idx = i - 1;
@@ -1069,13 +1128,23 @@ fn extract_deploy_window(tracks: &[RawTrack]) -> Vec<(usize, Vec<(f32, [f32; 4])
         }
     }
 
-    // First keyframe index achieving peak combined angular deployment from frame 0
+    // First keyframe index achieving peak combined angular + linear deployment from frame 0
     let mut best_disp = 0.0_f32;
     let mut end_idx = n.saturating_sub(1);
     for i in start_idx..n {
         let disp: f32 = tracks
             .iter()
-            .filter_map(|(_, _, qs)| qs.get(i).map(|&q| 1.0 - quat_dot(qs[0], q).abs()))
+            .map(|t| {
+                let r = t
+                    .rotations
+                    .get(i)
+                    .map_or(0.0, |&q| 1.0 - quat_dot(t.rotations[0], q).abs());
+                let tr = t
+                    .translations
+                    .get(i)
+                    .map_or(0.0, |&v| vec3_dist(t.translations[0], v));
+                r + tr
+            })
             .sum();
         if disp > best_disp + 1e-4 {
             best_disp = disp;
@@ -1089,13 +1158,26 @@ fn extract_deploy_window(tracks: &[RawTrack]) -> Vec<(usize, Vec<(f32, [f32; 4])
 
     tracks
         .iter()
-        .map(|(node_idx, times, quats)| {
-            let mut kfs = Vec::with_capacity(end_idx.saturating_sub(start_idx) + 1);
-            for i in start_idx..=end_idx.min(times.len().saturating_sub(1)) {
-                let p = ((times[i] - t_start) / span).clamp(0.0, 1.0);
-                kfs.push((p, quat_normalize(quats[i])));
+        .map(|t| {
+            let mut rotation_keys = Vec::new();
+            if !t.rotations.is_empty() {
+                for i in start_idx..=end_idx.min(t.rot_times.len().saturating_sub(1)) {
+                    let p = ((t.rot_times[i] - t_start) / span).clamp(0.0, 1.0);
+                    rotation_keys.push((p, quat_normalize(t.rotations[i])));
+                }
             }
-            (*node_idx, kfs)
+            let mut translation_keys = Vec::new();
+            if !t.translations.is_empty() {
+                for i in start_idx..=end_idx.min(t.trans_times.len().saturating_sub(1)) {
+                    let p = ((t.trans_times[i] - t_start) / span).clamp(0.0, 1.0);
+                    translation_keys.push((p, t.translations[i]));
+                }
+            }
+            DeployTrack {
+                node_idx: t.node_idx,
+                rotation_keys,
+                translation_keys,
+            }
         })
         .collect()
 }
@@ -1202,8 +1284,11 @@ impl ModelGroup {
 }
 
 struct ArticulatedPart {
-    pivot: [f32; 3],
-    keyframes: Vec<(f32, [f32; 4])>,
+    parent: Option<usize>,
+    base_translation: [f32; 3],
+    base_rotation: [f32; 4],
+    rotation_keys: Vec<(f32, [f32; 4])>,
+    translation_keys: Vec<(f32, [f32; 3])>,
     models: ModelGroup,
 }
 
@@ -1274,8 +1359,11 @@ impl UnitModels {
             .parts
             .into_iter()
             .map(|p| ArticulatedPart {
-                pivot: p.pivot,
-                keyframes: p.keyframes,
+                parent: p.parent,
+                base_translation: p.base_translation,
+                base_rotation: p.base_rotation,
+                rotation_keys: p.rotation_keys,
+                translation_keys: p.translation_keys,
                 models: ModelGroup::upload(
                     rl,
                     thread,
@@ -1307,7 +1395,8 @@ impl UnitModels {
     }
 
     /// Draws the Artillery model with its anchor mechanism (side jacks, rear recoil spades,
-    /// front travel lock, and barrel elevation) posed at `deploy_progress` in `[0.0, 1.0]`.
+    /// front travel lock, barrel elevation, and telescoping barrel slide) posed at `deploy_progress`
+    /// in `[0.0, 1.0]`.
     pub fn draw_artillery(
         &self,
         d3: &mut impl RaylibDraw3D,
@@ -1319,11 +1408,31 @@ impl UnitModels {
     ) {
         let p = deploy_progress.clamp(0.0, 1.0);
         self.artillery_base.draw(d3, ground, yaw, color, selected);
+        let mut world_mats: Vec<Mat4> = Vec::with_capacity(self.artillery_parts.len());
         for part in &self.artillery_parts {
-            let q = sample_quat_track(&part.keyframes, p);
-            let local = mat4_to_raylib_matrix(pivot_local_matrix(part.pivot, q));
-            part.models
-                .draw_with_local_transform(local, ground, yaw, color, selected);
+            let t = if part.translation_keys.is_empty() {
+                part.base_translation
+            } else {
+                sample_vec3_track(&part.translation_keys, p)
+            };
+            let q = if part.rotation_keys.is_empty() {
+                part.base_rotation
+            } else {
+                sample_quat_track(&part.rotation_keys, p)
+            };
+            let local = pivot_local_matrix(t, q);
+            let world = match part.parent {
+                Some(pi) => mat4_mul(world_mats[pi], local),
+                None => local,
+            };
+            world_mats.push(world);
+            part.models.draw_with_local_transform(
+                mat4_to_raylib_matrix(world),
+                ground,
+                yaw,
+                color,
+                selected,
+            );
         }
     }
 }
@@ -1648,6 +1757,37 @@ fn sample_quat_track(keyframes: &[(f32, [f32; 4])], progress: f32) -> [f32; 4] {
                 return q1;
             }
             return quat_slerp(q0, q1, (p - t0) / span);
+        }
+    }
+    keyframes[last].1
+}
+
+fn sample_vec3_track(keyframes: &[(f32, [f32; 3])], progress: f32) -> [f32; 3] {
+    if keyframes.is_empty() {
+        return [0.0, 0.0, 0.0];
+    }
+    let p = progress.clamp(0.0, 1.0);
+    if p <= keyframes[0].0 || keyframes.len() == 1 {
+        return keyframes[0].1;
+    }
+    let last = keyframes.len() - 1;
+    if p >= keyframes[last].0 {
+        return keyframes[last].1;
+    }
+    for w in keyframes.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, v1) = w[1];
+        if p >= t0 && p <= t1 {
+            let span = t1 - t0;
+            if span <= 1e-6 {
+                return v1;
+            }
+            let u = (p - t0) / span;
+            return [
+                v0[0] + (v1[0] - v0[0]) * u,
+                v0[1] + (v1[1] - v0[1]) * u,
+                v0[2] + (v1[2] - v0[2]) * u,
+            ];
         }
     }
     keyframes[last].1
@@ -2149,9 +2289,13 @@ mod tests {
         assert!(!set.base.fixed_details.is_empty(), "base details should be populated");
         assert!(!set.base.emissive.is_empty(), "base emissive lights should be populated");
 
-        // All 6 animated anchor/barrel mechanisms should be parsed as articulated parts
-        assert_eq!(set.parts.len(), 6, "expected 6 articulated parts, got {:?}",
-            set.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
+        // All 7 animated anchor/barrel mechanisms should be parsed as articulated parts
+        assert_eq!(
+            set.parts.len(),
+            7,
+            "expected 7 articulated parts, got {:?}",
+            set.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+        );
         for expected in [
             "Anchor_SideJack_L_Pivot",
             "Anchor_SideJack_R_Pivot",
@@ -2165,16 +2309,38 @@ mod tests {
                 .iter()
                 .find(|p| p.name == expected)
                 .unwrap_or_else(|| panic!("missing articulated part {expected}"));
-            assert!(part.keyframes.len() >= 2, "{expected} should have deploy keyframes");
-            let q0 = sample_quat_track(&part.keyframes, 0.0);
-            let q1 = sample_quat_track(&part.keyframes, 1.0);
+            assert!(part.rotation_keys.len() >= 2, "{expected} should have rotation keyframes");
+            let q0 = sample_quat_track(&part.rotation_keys, 0.0);
+            let q1 = sample_quat_track(&part.rotation_keys, 1.0);
             assert!(
                 quat_dot(q0, q1).abs() < 0.99,
                 "{expected} should rotate visibly between stowed (0.0) and deployed (1.0)"
             );
         }
 
-        // Verify all 14,308 Artillery_Root triangles are preserved (Artillery_DioramaBase excluded)
+        // Verify nested telescoping barrel slides outward along +Z inside Gun_Elevation_Pivot
+        let elev_idx = set
+            .parts
+            .iter()
+            .position(|p| p.name == "Gun_Elevation_Pivot")
+            .expect("Gun_Elevation_Pivot present");
+        let slide = set
+            .parts
+            .iter()
+            .find(|p| p.name == "Gun_Slide_Pivot")
+            .expect("Gun_Slide_Pivot present");
+        assert_eq!(slide.parent, Some(elev_idx), "Gun_Slide_Pivot should be parented to Gun_Elevation_Pivot");
+        assert!(slide.translation_keys.len() >= 2, "Gun_Slide_Pivot should have translation keyframes");
+        let t0 = sample_vec3_track(&slide.translation_keys, 0.0);
+        let t1 = sample_vec3_track(&slide.translation_keys, 1.0);
+        assert!(
+            t1[2] - t0[2] > 0.25,
+            "telescoping barrel should extend along +Z when deploying ({} -> {})",
+            t0[2],
+            t1[2]
+        );
+
+        // Verify all 16,728 Artillery_Root triangles are preserved (Artillery_DioramaBase excluded)
         let count_tris = |b: &MeshBuckets| -> usize {
             b.all_batches()
                 .map(|m| {
@@ -2188,30 +2354,30 @@ mod tests {
         };
         let total_tris = count_tris(&set.base)
             + set.parts.iter().map(|p| count_tris(&p.meshes)).sum::<usize>();
-        assert_eq!(total_tris, 14_308, "all Artillery_Root triangles should be preserved");
+        assert_eq!(total_tris, 16_728, "all Artillery_Root triangles should be preserved");
 
         // At progress = 1.0 (anchored), side jacks and rear spades plant cleanly onto Y ≈ 0
+        let mats_stowed = eval_articulated_data_matrices(&set.parts, 0.0);
+        let mats_deployed = eval_articulated_data_matrices(&set.parts, 1.0);
         for anchor_name in [
             "Anchor_SideJack_L_Pivot",
             "Anchor_SideJack_R_Pivot",
             "Anchor_Spade_L_Pivot",
             "Anchor_Spade_R_Pivot",
         ] {
-            let part = set.parts.iter().find(|p| p.name == anchor_name).unwrap();
-            let q_stowed = sample_quat_track(&part.keyframes, 0.0);
-            let q_deployed = sample_quat_track(&part.keyframes, 1.0);
-            let min_y_at = |q: [f32; 4]| {
-                let m = pivot_local_matrix(part.pivot, q);
+            let pi = set.parts.iter().position(|p| p.name == anchor_name).unwrap();
+            let part = &set.parts[pi];
+            let min_y_at = |m: Mat4| {
                 part.meshes
                     .all_batches()
                     .flat_map(|b| b.vertices.iter())
                     .map(|&v| mat4_transform_point(m, v)[1])
                     .fold(f32::INFINITY, f32::min)
             };
-            let y_stowed = min_y_at(q_stowed);
-            let y_deployed = min_y_at(q_deployed);
+            let y_stowed = min_y_at(mats_stowed[pi]);
+            let y_deployed = min_y_at(mats_deployed[pi]);
             assert!(
-                y_stowed > 0.12,
+                y_stowed > 0.09,
                 "{anchor_name} should be lifted off ground when stowed (y={y_stowed})"
             );
             assert!(
@@ -2220,18 +2386,18 @@ mod tests {
             );
         }
 
-        // Deployed howitzer muzzle points forward along +Z, elevated high for indirect fire
+        // Deployed telescoping barrel muzzle points forward along +Z, elevated high for indirect fire
         let muzzle = set
             .deployed_muzzle_pos
-            .expect("deployed Artillery_Howitzer muzzle should be detected");
+            .expect("deployed Artillery_TelescopingBarrel muzzle should be detected");
         assert!(muzzle[0].abs() < 0.02, "muzzle X should be centered, got {}", muzzle[0]);
         assert!(
-            (muzzle[1] - 1.11).abs() < 0.05,
+            (muzzle[1] - 0.87).abs() < 0.05,
             "deployed muzzle Y ({}) should match Artillery WeaponDef::muzzle_height",
             muzzle[1]
         );
         assert!(
-            (muzzle[2] - 1.07).abs() < 0.05,
+            (muzzle[2] - 1.11).abs() < 0.05,
             "deployed muzzle Z ({}) should match Artillery WeaponDef::muzzle_forward",
             muzzle[2]
         );

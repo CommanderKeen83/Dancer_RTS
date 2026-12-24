@@ -77,12 +77,12 @@ fn look(kind: UnitKind) -> Look {
             barrel: Some(BoxPart::flat((0.0, 0.46, 0.39), (0.12, 0.10, 0.48))),
         },
         UnitKind::Artillery => Look {
-            body: BoxPart::flat((0.0, 0.235, 0.04), (0.98, 0.47, 1.30)),
-            turret: Some(BoxPart::flat((0.0, 0.58, -0.20), (0.59, 0.45, 0.75))),
+            body: BoxPart::flat((0.0, 0.14, 0.03), (1.02, 0.28, 1.02)),
+            turret: Some(BoxPart::flat((0.0, 0.46, -0.14), (0.59, 0.49, 0.59))),
             barrel: Some(BoxPart {
-                center: (0.0, 0.81, 0.56),
-                size: (0.20, 0.20, 1.19),
-                pitch_deg: -32.0,
+                center: (0.0, 0.62, 0.58),
+                size: (0.20, 0.20, 1.15),
+                pitch_deg: -28.0,
             }),
         },
         UnitKind::MediumTank => Look {
