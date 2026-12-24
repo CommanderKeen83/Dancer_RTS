@@ -1,10 +1,18 @@
+use std::collections::HashMap;
+
 use sola_raylib::ffi;
 use sola_raylib::prelude::*;
+
+use crate::sim::components::Facing;
+use crate::sim::defs::UnitKind;
+use crate::sim::ecs::Entity;
+use crate::sim::World;
 
 const LIGHT_TANK_PATH: &str = "assets/Light Tank_blocky.glb";
 const HEAVY_TANK_PATH: &str = "assets/Heavy Tank_blocky.glb";
 const ARTILLERY_PATH: &str = "assets/Artillery_blocky.glb";
 const ROCKET_LAUNCHER_PATH: &str = "assets/Rocket Launcher_blocky.glb";
+const SOLDIER_PATH: &str = "assets/Soldier_blocky.glb";
 
 /// Uniform scale applied to `assets/Light Tank_blocky.glb` (matches Heavy Tank's 0.30 voxel scale
 /// so hull width ~0.71 world units aligns with `UnitKind::LightTank`'s `0.45` collision radius).
@@ -21,6 +29,10 @@ pub const ARTILLERY_SCALE: f32 = 0.22;
 /// Uniform scale applied to `assets/Rocket Launcher_blocky.glb` so its 6-wheel truck width (~0.82
 /// world units) fits `UnitKind::RocketLauncher`'s `0.45` collision radius cleanly.
 pub const ROCKET_LAUNCHER_SCALE: f32 = 0.28;
+
+/// Uniform scale applied to `assets/Soldier_blocky.glb` so standing height (~0.53 world units)
+/// reads as infantry-sized next to tanks and trucks while staying crisp at low resolution.
+pub const SOLDIER_SCALE: f32 = 0.27;
 
 /// Directional-lit vertex shader for 3D unit models.
 /// Transforms normals into world space via `matModel` so lighting stays aligned with the terrain
@@ -172,6 +184,46 @@ pub struct RocketLauncherMeshSet {
     pub bounds_min: [f32; 3],
     #[allow(dead_code)]
     pub bounds_max: [f32; 3],
+}
+
+/// Animation pose state for rendering a Soldier (`Idle`, `Running` loop, or `Shooting` burst).
+#[derive(Clone, Copy, Debug)]
+pub enum SoldierAnimState {
+    Idle,
+    Running { phase: f32 },
+    Shooting { progress: f32 },
+}
+
+/// Per-clip TRS keyframe curves for one Soldier joint (normalized onto `0.0..=1.0`).
+#[derive(Clone, Debug, Default)]
+pub struct SoldierClipTracks {
+    pub translation_keys: Vec<(f32, [f32; 3])>,
+    pub rotation_keys: Vec<(f32, [f32; 4])>,
+    pub scale_keys: Vec<(f32, [f32; 3])>,
+}
+
+/// Hierarchical CPU geometry + run/idle/shoot animation tracks for one Soldier joint.
+#[derive(Debug)]
+pub struct SoldierPartData {
+    #[allow(dead_code)]
+    pub name: String,
+    pub parent: Option<usize>,
+    pub base_translation: [f32; 3],
+    pub base_rotation: [f32; 4],
+    pub base_scale: [f32; 3],
+    pub run: SoldierClipTracks,
+    pub idle_translation: [f32; 3],
+    pub idle_rotation: [f32; 4],
+    pub idle_scale: [f32; 3],
+    pub shoot: SoldierClipTracks,
+    pub meshes: MeshBuckets,
+}
+
+/// Parsed and scaled CPU geometry + run/idle/shoot clips for `Soldier_blocky.glb`.
+#[derive(Debug)]
+pub struct SoldierMeshSet {
+    pub base: MeshBuckets,
+    pub parts: Vec<SoldierPartData>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -651,6 +703,346 @@ pub fn parse_rocket_launcher_glb(bytes: &[u8]) -> Result<RocketLauncherMeshSet, 
         bounds_min,
         bounds_max,
     })
+}
+
+/// Parses `Soldier_blocky.glb` into hierarchical articulated body/rifle/muzzle-flash parts with
+/// separate Run (`frames 0..=24`), Idle (aim-ready combat stance), and Shoot (recoil + muzzle flash)
+/// animation clips. Excludes `Soldier_DioramaBase`.
+pub fn parse_soldier_glb(bytes: &[u8]) -> Result<SoldierMeshSet, String> {
+    let (root, bin) = unpack_glb(bytes)?;
+    let nodes = root.get("nodes").and_then(Json::as_arr).ok_or("GLB missing nodes")?;
+    let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("GLB missing meshes")?;
+    let accessors = root
+        .get("accessors")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing accessors")?;
+    let buffer_views = root
+        .get("bufferViews")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing bufferViews")?;
+    let materials = root
+        .get("materials")
+        .and_then(Json::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // Parse rotation, translation, and scale channels for all Soldier joints.
+    let raw_tracks = parse_trs_tracks(&root, accessors, buffer_views, bin)?;
+
+    // Determine clip frame ranges directly from the animation data:
+    // - Run loop: frames 0..=24 (seamless 1.0s sprint cycle)
+    // - First muzzle-flash peak: first frame where Muzzle_Flash_Pivot scale > 0.5 (frame 39)
+    // - Idle stance: settled aim-ready frame 3 frames before the first burst (frame 36)
+    // - Shoot burst: from peak flash frame through first recovered zero-flash frame (frames 39..=42)
+    let flash_node = nodes
+        .iter()
+        .position(|n| n.get("name").and_then(Json::as_str) == Some("Muzzle_Flash_Pivot"));
+    let total_frames = raw_tracks
+        .iter()
+        .map(|t| t.rot_times.len().max(t.trans_times.len()).max(t.scale_times.len()))
+        .max()
+        .unwrap_or(1);
+
+    let (shoot_start, shoot_end) = flash_node
+        .and_then(|fi| raw_tracks.iter().find(|t| t.node_idx == fi))
+        .and_then(|ft| {
+            let start = ft.scales.iter().position(|s| s[0] > 0.5)?;
+            let end = ((start + 1)..ft.scales.len())
+                .find(|&i| ft.scales[i][0] <= 0.01)
+                .unwrap_or((start + 3).min(ft.scales.len().saturating_sub(1)));
+            Some((start, end))
+        })
+        .unwrap_or((39.min(total_frames - 1), 42.min(total_frames - 1)));
+    let idle_frame = shoot_start.saturating_sub(3);
+    let run_end = 24.min(total_frames.saturating_sub(1));
+
+    let root_indices: Vec<usize> = if let Some(idx) = nodes
+        .iter()
+        .position(|n| n.get("name").and_then(Json::as_str) == Some("Soldier_Root"))
+    {
+        vec![idx]
+    } else {
+        scene_non_diorama_roots(&root, nodes)?
+    };
+
+    let mut base = MeshBuckets::default();
+    let mut parts: Vec<SoldierPartData> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_node(
+        node_idx: usize,
+        rel_mat: Mat4,
+        current_part: Option<usize>,
+        nodes: &[Json],
+        meshes: &[Json],
+        accessors: &[Json],
+        buffer_views: &[Json],
+        materials: &[Json],
+        bin: &[u8],
+        raw_tracks: &[RawTrsTrack],
+        run_end: usize,
+        idle_frame: usize,
+        shoot_start: usize,
+        shoot_end: usize,
+        base: &mut MeshBuckets,
+        parts: &mut Vec<SoldierPartData>,
+    ) -> Result<(), String> {
+        let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
+        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+        if name.to_ascii_lowercase().contains("diorama") {
+            return Ok(());
+        }
+
+        if let Some(track) = raw_tracks.iter().find(|t| t.node_idx == node_idx) {
+            let pivot_mat = mat4_mul(rel_mat, node_transform(node, true));
+            let base_translation = [pivot_mat[0][3], pivot_mat[1][3], pivot_mat[2][3]];
+            let base_rotation = node
+                .get("rotation")
+                .and_then(read_f32_array_4)
+                .map(quat_normalize)
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let base_scale = node
+                .get("scale")
+                .and_then(read_f32_array_3)
+                .unwrap_or([1.0, 1.0, 1.0]);
+
+            let run = slice_trs_clip(track, 0, run_end);
+            let shoot = slice_trs_clip(track, shoot_start, shoot_end);
+            let idle_translation = track
+                .translations
+                .get(idle_frame)
+                .copied()
+                .unwrap_or(base_translation);
+            let idle_rotation = track
+                .rotations
+                .get(idle_frame)
+                .copied()
+                .map(quat_normalize)
+                .unwrap_or(base_rotation);
+            let idle_scale = track
+                .scales
+                .get(idle_frame)
+                .copied()
+                .unwrap_or(base_scale);
+
+            let part_idx = parts.len();
+            parts.push(SoldierPartData {
+                name: name.to_string(),
+                parent: current_part,
+                base_translation,
+                base_rotation,
+                base_scale,
+                run,
+                idle_translation,
+                idle_rotation,
+                idle_scale,
+                shoot,
+                meshes: MeshBuckets::default(),
+            });
+
+            if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+                append_mesh_to_buckets(
+                    meshes,
+                    mesh_idx,
+                    MAT4_IDENTITY,
+                    normal_matrix_3x3(MAT4_IDENTITY),
+                    accessors,
+                    buffer_views,
+                    materials,
+                    bin,
+                    &mut parts[part_idx].meshes,
+                    None,
+                )?;
+            }
+            if let Some(children) = node.get("children").and_then(Json::as_arr) {
+                for child in children {
+                    if let Some(ci) = child.as_usize() {
+                        visit_node(
+                            ci,
+                            MAT4_IDENTITY,
+                            Some(part_idx),
+                            nodes,
+                            meshes,
+                            accessors,
+                            buffer_views,
+                            materials,
+                            bin,
+                            raw_tracks,
+                            run_end,
+                            idle_frame,
+                            shoot_start,
+                            shoot_end,
+                            base,
+                            parts,
+                        )?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Non-animated child mesh (e.g. `Muzzle_Flash` exported with frame-0 `[0, 0, 0]` scale
+        // under animated `Muzzle_Flash_Pivot`): ignore degenerate zero static scale so the parent's
+        // animated scale channel controls visibility cleanly.
+        let mut local = node_transform(node, false);
+        if let Some([sx, sy, sz]) = node.get("scale").and_then(read_f32_array_3) {
+            if sx.abs() < 1e-6 && sy.abs() < 1e-6 && sz.abs() < 1e-6 {
+                local = node_transform_no_scale(node);
+            }
+        }
+        let world = mat4_mul(rel_mat, local);
+        let normal_mat = normal_matrix_3x3(world);
+        if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+            let target = match current_part {
+                Some(pi) => &mut parts[pi].meshes,
+                None => base,
+            };
+            append_mesh_to_buckets(
+                meshes,
+                mesh_idx,
+                world,
+                normal_mat,
+                accessors,
+                buffer_views,
+                materials,
+                bin,
+                target,
+                None,
+            )?;
+        }
+        if let Some(children) = node.get("children").and_then(Json::as_arr) {
+            for child in children {
+                if let Some(ci) = child.as_usize() {
+                    visit_node(
+                        ci,
+                        world,
+                        current_part,
+                        nodes,
+                        meshes,
+                        accessors,
+                        buffer_views,
+                        materials,
+                        bin,
+                        raw_tracks,
+                        run_end,
+                        idle_frame,
+                        shoot_start,
+                        shoot_end,
+                        base,
+                        parts,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for ri in root_indices {
+        visit_node(
+            ri,
+            MAT4_IDENTITY,
+            None,
+            nodes,
+            meshes,
+            accessors,
+            buffer_views,
+            materials,
+            bin,
+            &raw_tracks,
+            run_end,
+            idle_frame,
+            shoot_start,
+            shoot_end,
+            &mut base,
+            &mut parts,
+        )?;
+    }
+
+    // Scale all meshes and translations uniformly by `SOLDIER_SCALE`.
+    let scale_v3 = |v: &mut [f32; 3]| {
+        v[0] *= SOLDIER_SCALE;
+        v[1] *= SOLDIER_SCALE;
+        v[2] *= SOLDIER_SCALE;
+    };
+    for batch in base.all_batches_mut() {
+        for v in &mut batch.vertices {
+            scale_v3(v);
+        }
+    }
+    for part in &mut parts {
+        scale_v3(&mut part.base_translation);
+        scale_v3(&mut part.idle_translation);
+        for (_, t) in &mut part.run.translation_keys {
+            scale_v3(t);
+        }
+        for (_, t) in &mut part.shoot.translation_keys {
+            scale_v3(t);
+        }
+        for batch in part.meshes.all_batches_mut() {
+            for v in &mut batch.vertices {
+                scale_v3(v);
+            }
+        }
+    }
+
+    Ok(SoldierMeshSet { base, parts })
+}
+
+#[allow(dead_code)]
+fn eval_soldier_data_matrices(parts: &[SoldierPartData], anim: SoldierAnimState) -> Vec<(Mat4, [f32; 3])> {
+    let mut out: Vec<(Mat4, [f32; 3])> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (t, q, s) = match anim {
+            SoldierAnimState::Idle => (part.idle_translation, part.idle_rotation, part.idle_scale),
+            SoldierAnimState::Running { phase } => {
+                let p = phase.rem_euclid(1.0);
+                (
+                    if part.run.translation_keys.is_empty() {
+                        part.base_translation
+                    } else {
+                        sample_vec3_track(&part.run.translation_keys, p)
+                    },
+                    if part.run.rotation_keys.is_empty() {
+                        part.base_rotation
+                    } else {
+                        sample_quat_track(&part.run.rotation_keys, p)
+                    },
+                    if part.run.scale_keys.is_empty() {
+                        part.base_scale
+                    } else {
+                        sample_vec3_track(&part.run.scale_keys, p)
+                    },
+                )
+            }
+            SoldierAnimState::Shooting { progress } => {
+                let p = progress.clamp(0.0, 1.0);
+                (
+                    if part.shoot.translation_keys.is_empty() {
+                        part.idle_translation
+                    } else {
+                        sample_vec3_track(&part.shoot.translation_keys, p)
+                    },
+                    if part.shoot.rotation_keys.is_empty() {
+                        part.idle_rotation
+                    } else {
+                        sample_quat_track(&part.shoot.rotation_keys, p)
+                    },
+                    if part.shoot.scale_keys.is_empty() {
+                        part.idle_scale
+                    } else {
+                        sample_vec3_track(&part.shoot.scale_keys, p)
+                    },
+                )
+            }
+        };
+        let local = pivot_local_matrix_trs(t, q, s);
+        let world = match part.parent {
+            Some(pi) => mat4_mul(out[pi].0, local),
+            None => local,
+        };
+        out.push((world, s));
+    }
+    out
 }
 
 /// Parses `Artillery_blocky.glb` into static hull/tracks/platform geometry plus hierarchical
@@ -1378,6 +1770,153 @@ struct ArticulatedPart {
     models: ModelGroup,
 }
 
+struct RawTrsTrack {
+    node_idx: usize,
+    rot_times: Vec<f32>,
+    rotations: Vec<[f32; 4]>,
+    trans_times: Vec<f32>,
+    translations: Vec<[f32; 3]>,
+    scale_times: Vec<f32>,
+    scales: Vec<[f32; 3]>,
+}
+
+fn parse_trs_tracks(
+    root: &Json,
+    accessors: &[Json],
+    buffer_views: &[Json],
+    bin: &[u8],
+) -> Result<Vec<RawTrsTrack>, String> {
+    let mut tracks: Vec<RawTrsTrack> = Vec::new();
+    let Some(animations) = root.get("animations").and_then(Json::as_arr) else {
+        return Ok(tracks);
+    };
+    for anim in animations {
+        let Some(channels) = anim.get("channels").and_then(Json::as_arr) else {
+            continue;
+        };
+        let Some(samplers) = anim.get("samplers").and_then(Json::as_arr) else {
+            continue;
+        };
+        for ch in channels {
+            let Some(target) = ch.get("target") else { continue };
+            let Some(path) = target.get("path").and_then(Json::as_str) else { continue };
+            if path != "rotation" && path != "translation" && path != "scale" {
+                continue;
+            }
+            let Some(node_idx) = target.get("node").and_then(Json::as_usize) else {
+                continue;
+            };
+            let Some(samp_idx) = ch.get("sampler").and_then(Json::as_usize) else {
+                continue;
+            };
+            let Some(samp) = samplers.get(samp_idx) else {
+                continue;
+            };
+            let Some(in_acc) = samp.get("input").and_then(Json::as_usize) else {
+                continue;
+            };
+            let Some(out_acc) = samp.get("output").and_then(Json::as_usize) else {
+                continue;
+            };
+            let times = read_scalar_f32_accessor(accessors, buffer_views, bin, in_acc)?;
+            if times.is_empty() {
+                continue;
+            }
+            let entry_idx = match tracks.iter().position(|t| t.node_idx == node_idx) {
+                Some(idx) => idx,
+                None => {
+                    tracks.push(RawTrsTrack {
+                        node_idx,
+                        rot_times: Vec::new(),
+                        rotations: Vec::new(),
+                        trans_times: Vec::new(),
+                        translations: Vec::new(),
+                        scale_times: Vec::new(),
+                        scales: Vec::new(),
+                    });
+                    tracks.len() - 1
+                }
+            };
+            match path {
+                "rotation" => {
+                    let quats = read_vec4_accessor(accessors, buffer_views, bin, out_acc)?;
+                    if times.len() == quats.len() {
+                        tracks[entry_idx].rot_times = times;
+                        tracks[entry_idx].rotations = quats;
+                    }
+                }
+                "translation" => {
+                    let trans = read_vec3_accessor(accessors, buffer_views, bin, out_acc)?;
+                    if times.len() == trans.len() {
+                        tracks[entry_idx].trans_times = times;
+                        tracks[entry_idx].translations = trans;
+                    }
+                }
+                "scale" => {
+                    let scales = read_vec3_accessor(accessors, buffer_views, bin, out_acc)?;
+                    if times.len() == scales.len() {
+                        tracks[entry_idx].scale_times = times;
+                        tracks[entry_idx].scales = scales;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(tracks)
+}
+
+fn slice_trs_clip(track: &RawTrsTrack, start_idx: usize, end_idx: usize) -> SoldierClipTracks {
+    let slice_v3 = |times: &[f32], vals: &[[f32; 3]]| -> Vec<(f32, [f32; 3])> {
+        if times.is_empty() || vals.is_empty() || start_idx >= times.len() {
+            return Vec::new();
+        }
+        let end = end_idx.min(times.len() - 1).min(vals.len() - 1);
+        let t0 = times[start_idx];
+        let span = (times[end] - t0).max(1e-6);
+        (start_idx..=end)
+            .map(|i| (((times[i] - t0) / span).clamp(0.0, 1.0), vals[i]))
+            .collect()
+    };
+    let slice_q = |times: &[f32], vals: &[[f32; 4]]| -> Vec<(f32, [f32; 4])> {
+        if times.is_empty() || vals.is_empty() || start_idx >= times.len() {
+            return Vec::new();
+        }
+        let end = end_idx.min(times.len() - 1).min(vals.len() - 1);
+        let t0 = times[start_idx];
+        let span = (times[end] - t0).max(1e-6);
+        (start_idx..=end)
+            .map(|i| (((times[i] - t0) / span).clamp(0.0, 1.0), quat_normalize(vals[i])))
+            .collect()
+    };
+    SoldierClipTracks {
+        translation_keys: slice_v3(&track.trans_times, &track.translations),
+        rotation_keys: slice_q(&track.rot_times, &track.rotations),
+        scale_keys: slice_v3(&track.scale_times, &track.scales),
+    }
+}
+
+struct SoldierPart {
+    parent: Option<usize>,
+    base_translation: [f32; 3],
+    base_rotation: [f32; 4],
+    base_scale: [f32; 3],
+    run: SoldierClipTracks,
+    idle_translation: [f32; 3],
+    idle_rotation: [f32; 4],
+    idle_scale: [f32; 3],
+    shoot: SoldierClipTracks,
+    models: ModelGroup,
+}
+
+#[derive(Clone, Copy)]
+struct SoldierVisualState {
+    yaw: f32,
+    run_phase: f32,
+    last_pos: (f32, f32),
+    moving: bool,
+}
+
 fn darken_armor(color: Color) -> Color {
     Color::new(
         color.r / 2 + color.r / 4,
@@ -1403,6 +1942,9 @@ pub struct UnitModels {
     rocket_launcher_rockets: Vec<ModelGroup>,
     artillery_base: ModelGroup,
     artillery_parts: Vec<ArticulatedPart>,
+    soldier_base: ModelGroup,
+    soldier_parts: Vec<SoldierPart>,
+    soldier_states: HashMap<Entity, SoldierVisualState>,
     default_shader: Option<ffi::Shader>,
     // Declared after models so Drop can restore `default_shader` before models unload
     // and then drop `_lit_shader` cleanly once.
@@ -1430,6 +1972,11 @@ impl UnitModels {
             .unwrap_or_else(|e| panic!("failed to read {ARTILLERY_PATH}: {e}"));
         let art_set = parse_artillery_glb(&art_bytes)
             .unwrap_or_else(|e| panic!("failed to parse {ARTILLERY_PATH}: {e}"));
+
+        let soldier_bytes = std::fs::read(SOLDIER_PATH)
+            .unwrap_or_else(|e| panic!("failed to read {SOLDIER_PATH}: {e}"));
+        let soldier_set = parse_soldier_glb(&soldier_bytes)
+            .unwrap_or_else(|e| panic!("failed to parse {SOLDIER_PATH}: {e}"));
 
         let lit_shader = rl
             .load_shader_from_memory(
@@ -1492,6 +2039,30 @@ impl UnitModels {
                 ),
             })
             .collect();
+        let soldier_base =
+            ModelGroup::upload(rl, thread, &soldier_set.base, lit_shader.as_ref(), &mut default_shader);
+        let soldier_parts = soldier_set
+            .parts
+            .into_iter()
+            .map(|p| SoldierPart {
+                parent: p.parent,
+                base_translation: p.base_translation,
+                base_rotation: p.base_rotation,
+                base_scale: p.base_scale,
+                run: p.run,
+                idle_translation: p.idle_translation,
+                idle_rotation: p.idle_rotation,
+                idle_scale: p.idle_scale,
+                shoot: p.shoot,
+                models: ModelGroup::upload(
+                    rl,
+                    thread,
+                    &p.meshes,
+                    lit_shader.as_ref(),
+                    &mut default_shader,
+                ),
+            })
+            .collect();
 
         Self {
             light_tank,
@@ -1500,9 +2071,91 @@ impl UnitModels {
             rocket_launcher_rockets,
             artillery_base,
             artillery_parts,
+            soldier_base,
+            soldier_parts,
+            soldier_states: HashMap::new(),
             default_shader,
             _lit_shader: lit_shader,
         }
+    }
+
+    /// Updates visual facing yaw and distance-driven run-cycle phase for all living Soldiers.
+    /// Must be called once per frame before `draw_units`.
+    pub fn update_soldier_anims(&mut self, world: &World, dt: f32) {
+        self.soldier_states
+            .retain(|&e, _| world.entities.is_alive(e) && world.kinds.get(e) == Some(&UnitKind::Soldier));
+
+        for (e, &pos) in world.positions.iter() {
+            if world.kinds.get(e) != Some(&UnitKind::Soldier) {
+                continue;
+            }
+            let prev_tick = world.prev_positions.get(e).map_or(pos, |p| p.0);
+            let tick_dx = pos.x - prev_tick.x;
+            let tick_dz = pos.z - prev_tick.z;
+            let tick_dist = (tick_dx * tick_dx + tick_dz * tick_dz).sqrt();
+
+            let state = self.soldier_states.entry(e).or_insert_with(|| {
+                let default_yaw = if tick_dist > 1e-4 {
+                    tick_dx.atan2(tick_dz)
+                } else {
+                    match world.owners.get(e).map(|o| o.0) {
+                        Some(0) => 0.0,
+                        _ => std::f32::consts::PI,
+                    }
+                };
+                SoldierVisualState {
+                    yaw: default_yaw,
+                    // Offset each soldier's initial stride phase so squads don't march in lockstep.
+                    run_phase: ((e.index as f32) * 0.37).fract(),
+                    last_pos: (pos.x, pos.z),
+                    moving: false,
+                }
+            });
+
+            // Advance stride smoothly using actual frame-to-frame velocity (or sim tick velocity)
+            let frame_dx = pos.x - state.last_pos.0;
+            let frame_dz = pos.z - state.last_pos.1;
+            let frame_dist = (frame_dx * frame_dx + frame_dz * frame_dz).sqrt();
+            state.last_pos = (pos.x, pos.z);
+
+            let is_moving = tick_dist > 1e-3 || frame_dist > 1e-4;
+            state.moving = is_moving;
+            if is_moving {
+                // ~0.78 run cycles per world unit matches Soldier's scaled stride length at 2.0 u/s.
+                let step = if frame_dist > 1e-5 {
+                    frame_dist * 0.78
+                } else {
+                    (tick_dist * crate::config::TICK_RATE * dt) * 0.78
+                };
+                state.run_phase = (state.run_phase + step).rem_euclid(1.0);
+            }
+
+            // Face target while engaged/firing; otherwise face direction of travel.
+            let weapon = world.weapons.get(e);
+            let aiming = weapon.is_some_and(|w| w.cooldown_ticks > 0 || w.engaged);
+            let target_yaw = if aiming {
+                weapon.and_then(|w| w.aim_yaw)
+            } else if tick_dist > 1e-3 {
+                Some(tick_dx.atan2(tick_dz))
+            } else if frame_dist > 1e-4 {
+                Some(frame_dx.atan2(frame_dz))
+            } else {
+                None
+            };
+
+            if let Some(ty) = target_yaw {
+                let turn_rate = if aiming { 24.0 } else { 16.0 };
+                let (next, _, _) = Facing(state.yaw).step_toward(Facing(ty), turn_rate * dt);
+                state.yaw = next.0;
+            }
+        }
+    }
+
+    /// Returns `(visual_yaw, is_moving, run_phase)` for a Soldier entity.
+    pub fn soldier_visual(&self, e: Entity) -> (f32, bool, f32) {
+        self.soldier_states
+            .get(&e)
+            .map_or((0.0, false, 0.0), |s| (s.yaw, s.moving, s.run_phase))
     }
 
     pub fn draw_light_tank(
@@ -1586,6 +2239,82 @@ impl UnitModels {
             );
         }
     }
+
+    /// Draws the articulated Soldier posed in Idle, Running, or Shooting (with muzzle flash).
+    pub fn draw_soldier(
+        &self,
+        d3: &mut impl RaylibDraw3D,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+        anim: SoldierAnimState,
+    ) {
+        self.soldier_base.draw(d3, ground, yaw, color, selected);
+        let mut world_mats: Vec<Mat4> = Vec::with_capacity(self.soldier_parts.len());
+        for part in &self.soldier_parts {
+            let (t, q, s) = match anim {
+                SoldierAnimState::Idle => (part.idle_translation, part.idle_rotation, part.idle_scale),
+                SoldierAnimState::Running { phase } => {
+                    let p = phase.rem_euclid(1.0);
+                    (
+                        if part.run.translation_keys.is_empty() {
+                            part.base_translation
+                        } else {
+                            sample_vec3_track(&part.run.translation_keys, p)
+                        },
+                        if part.run.rotation_keys.is_empty() {
+                            part.base_rotation
+                        } else {
+                            sample_quat_track(&part.run.rotation_keys, p)
+                        },
+                        if part.run.scale_keys.is_empty() {
+                            part.base_scale
+                        } else {
+                            sample_vec3_track(&part.run.scale_keys, p)
+                        },
+                    )
+                }
+                SoldierAnimState::Shooting { progress } => {
+                    let p = progress.clamp(0.0, 1.0);
+                    (
+                        if part.shoot.translation_keys.is_empty() {
+                            part.idle_translation
+                        } else {
+                            sample_vec3_track(&part.shoot.translation_keys, p)
+                        },
+                        if part.shoot.rotation_keys.is_empty() {
+                            part.idle_rotation
+                        } else {
+                            sample_quat_track(&part.shoot.rotation_keys, p)
+                        },
+                        if part.shoot.scale_keys.is_empty() {
+                            part.idle_scale
+                        } else {
+                            sample_vec3_track(&part.shoot.scale_keys, p)
+                        },
+                    )
+                }
+            };
+            let local = pivot_local_matrix_trs(t, q, s);
+            let world = match part.parent {
+                Some(pi) => mat4_mul(world_mats[pi], local),
+                None => local,
+            };
+            world_mats.push(world);
+            // Skip zero-scaled parts (e.g. muzzle flash when not firing).
+            if s[0].abs() < 1e-4 && s[1].abs() < 1e-4 && s[2].abs() < 1e-4 {
+                continue;
+            }
+            part.models.draw_with_local_transform(
+                mat4_to_raylib_matrix(world),
+                ground,
+                yaw,
+                color,
+                selected,
+            );
+        }
+    }
 }
 
 impl Drop for UnitModels {
@@ -1601,6 +2330,10 @@ impl Drop for UnitModels {
             }
             self.artillery_base.restore_default_shader(default_shader);
             for part in &mut self.artillery_parts {
+                part.models.restore_default_shader(default_shader);
+            }
+            self.soldier_base.restore_default_shader(default_shader);
+            for part in &mut self.soldier_parts {
                 part.models.restore_default_shader(default_shader);
             }
         }
@@ -1824,6 +2557,29 @@ fn node_transform(node: &Json, zero_rotation: bool) -> Mat4 {
     m
 }
 
+fn node_transform_no_scale(node: &Json) -> Mat4 {
+    let mut m = MAT4_IDENTITY;
+    if let Some(t) = node.get("translation").and_then(read_f32_array_3) {
+        let tm = [
+            [1.0, 0.0, 0.0, t[0]],
+            [0.0, 1.0, 0.0, t[1]],
+            [0.0, 0.0, 1.0, t[2]],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        m = mat4_mul(m, tm);
+    }
+    if let Some([x, y, z, w]) = node.get("rotation").and_then(read_f32_array_4) {
+        let rm = [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), 0.0],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), 0.0],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        m = mat4_mul(m, rm);
+    }
+    m
+}
+
 fn read_f32_array_3(v: &Json) -> Option<[f32; 3]> {
     let a = v.as_arr()?;
     if a.len() < 3 {
@@ -1955,6 +2711,17 @@ fn pivot_local_matrix(pivot: [f32; 3], q: [f32; 4]) -> Mat4 {
         [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), pivot[0]],
         [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), pivot[1]],
         [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), pivot[2]],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn pivot_local_matrix_trs(pivot: [f32; 3], q: [f32; 4], scale: [f32; 3]) -> Mat4 {
+    let [x, y, z, w] = quat_normalize(q);
+    let [sx, sy, sz] = scale;
+    [
+        [(1.0 - 2.0 * (y * y + z * z)) * sx, (2.0 * (x * y - z * w)) * sy, (2.0 * (x * z + y * w)) * sz, pivot[0]],
+        [(2.0 * (x * y + z * w)) * sx, (1.0 - 2.0 * (x * x + z * z)) * sy, (2.0 * (y * z - x * w)) * sz, pivot[1]],
+        [(2.0 * (x * z - y * w)) * sx, (2.0 * (y * z + x * w)) * sy, (1.0 - 2.0 * (x * x + y * y)) * sz, pivot[2]],
         [0.0, 0.0, 0.0, 1.0],
     ]
 }
@@ -2662,5 +3429,95 @@ mod tests {
                 && (got.z - exp.z).abs() < 1e-5,
             "got {got:?}, expected {exp:?}"
         );
+    }
+
+    #[test]
+    fn soldier_glb_parses_run_idle_and_shoot_with_muzzle_flash() {
+        let bytes = std::fs::read(SOLDIER_PATH)
+            .expect("assets/Soldier_blocky.glb should exist in workspace");
+        let set = parse_soldier_glb(&bytes).expect("Soldier_blocky.glb should parse cleanly");
+
+        assert_eq!(
+            set.parts.len(),
+            8,
+            "expected 8 articulated Soldier parts, got {:?}",
+            set.parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()
+        );
+
+        let count_tris = |b: &MeshBuckets| -> usize {
+            b.all_batches()
+                .map(|m| {
+                    assert_eq!(m.vertices.len(), m.normals.len());
+                    assert_eq!(m.vertices.len(), m.colors.len());
+                    assert_eq!(m.indices.len() % 3, 0);
+                    assert!(m.vertices.len() <= u16::MAX as usize);
+                    m.indices.len() / 3
+                })
+                .sum()
+        };
+        let total_tris = count_tris(&set.base)
+            + set.parts.iter().map(|p| count_tris(&p.meshes)).sum::<usize>();
+        assert_eq!(total_tris, 2_440, "all Soldier_Root triangles should be preserved");
+
+        // Muzzle_Flash_Pivot must be nested under Weapon_Pivot and contain non-empty emissive flash mesh
+        let weapon_idx = set.parts.iter().position(|p| p.name == "Weapon_Pivot").unwrap();
+        let flash_idx = set.parts.iter().position(|p| p.name == "Muzzle_Flash_Pivot").unwrap();
+        assert_eq!(set.parts[flash_idx].parent, Some(weapon_idx));
+        assert!(
+            !set.parts[flash_idx].meshes.emissive.is_empty(),
+            "Muzzle_Flash should be classified as emissive"
+        );
+        // Ensure zero static scale on Muzzle_Flash mesh node did NOT collapse its vertices to zero
+        let flash_extent = set.parts[flash_idx]
+            .meshes
+            .all_batches()
+            .flat_map(|b| b.vertices.iter())
+            .map(|v| v[0].abs().max(v[1].abs()).max(v[2].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(flash_extent > 0.05, "Muzzle_Flash geometry must remain non-degenerate ({flash_extent})");
+
+        // Idle & Run have zero muzzle flash; Shoot peaks at progress=0.0 and decays to 0 at progress=1.0
+        let idle_mats = eval_soldier_data_matrices(&set.parts, SoldierAnimState::Idle);
+        let run_mats = eval_soldier_data_matrices(&set.parts, SoldierAnimState::Running { phase: 0.25 });
+        let shoot_bang = eval_soldier_data_matrices(&set.parts, SoldierAnimState::Shooting { progress: 0.0 });
+        let shoot_end = eval_soldier_data_matrices(&set.parts, SoldierAnimState::Shooting { progress: 1.0 });
+
+        assert!(idle_mats[flash_idx].1[0] < 1e-3, "muzzle flash should be hidden when idle");
+        assert!(run_mats[flash_idx].1[0] < 1e-3, "muzzle flash should be hidden while running");
+        assert!(
+            shoot_bang[flash_idx].1[0] > 1.0,
+            "muzzle flash should pop at shot start (got {})",
+            shoot_bang[flash_idx].1[0]
+        );
+        assert!(
+            shoot_end[flash_idx].1[0] < 1e-3,
+            "muzzle flash should fade to zero by end of burst (got {})",
+            shoot_end[flash_idx].1[0]
+        );
+
+        // Aimed muzzle origin sits right around Soldier WeaponDef's muzzle_height/muzzle_forward
+        let weapon_def = UnitKind::Soldier.def().weapon.expect("soldier weapon");
+        let muzzle_m = idle_mats[flash_idx].0;
+        let muzzle = [muzzle_m[0][3], muzzle_m[1][3], muzzle_m[2][3]];
+        assert!(
+            (muzzle[1] - weapon_def.muzzle_height).abs() < 0.05,
+            "aimed muzzle Y ({}) should match Soldier WeaponDef::muzzle_height ({})",
+            muzzle[1],
+            weapon_def.muzzle_height
+        );
+        assert!(
+            (muzzle[2] - weapon_def.muzzle_forward).abs() < 0.05,
+            "aimed muzzle Z ({}) should match Soldier WeaponDef::muzzle_forward ({})",
+            muzzle[2],
+            weapon_def.muzzle_forward
+        );
+
+        // Run cycle loops seamlessly back to start pose
+        let leg_l = set.parts.iter().find(|p| p.name == "Leg_L_Pivot").unwrap();
+        let q_start = sample_quat_track(&leg_l.run.rotation_keys, 0.0);
+        let q_mid = sample_quat_track(&leg_l.run.rotation_keys, 0.5);
+        let q_end = sample_quat_track(&leg_l.run.rotation_keys, 1.0);
+        assert!(quat_dot(q_start, q_end).abs() > 0.999, "run loop should be seamless");
+        assert!(quat_dot(q_start, q_mid).abs() < 0.9, "legs should swing visibly during run cycle");
     }
 }

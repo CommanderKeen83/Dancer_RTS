@@ -396,6 +396,7 @@ fn fire_projectile(
     let depleted = if let Some(wpn) = w.weapons.get_mut(shooter) {
         wpn.cooldown_ticks = wpn.reload_ticks();
         wpn.shots_fired = wpn.shots_fired.wrapping_add(1);
+        wpn.aim_yaw = Some(fx.atan2(fz));
         wpn.resupply_ticks = 0;
         wpn.resupplying = false;
         if let Some(ammo) = wpn.ammo.as_mut() {
@@ -675,7 +676,7 @@ fn target_aim_height(kind: UnitKind) -> f32 {
     match kind {
         UnitKind::Scout => 0.30,
         UnitKind::RocketLauncher => 0.38,
-        UnitKind::Soldier => 0.40,
+        UnitKind::Soldier => 0.28,
         UnitKind::LightTank => 0.28,
         UnitKind::Artillery => 0.42,
         UnitKind::MediumTank => 0.36,
@@ -687,7 +688,7 @@ fn unit_hit_height(kind: UnitKind) -> f32 {
     match kind {
         UnitKind::Scout => 0.60,
         UnitKind::RocketLauncher => 0.85,
-        UnitKind::Soldier => 0.80,
+        UnitKind::Soldier => 0.56,
         UnitKind::LightTank => 0.55,
         UnitKind::Artillery => 0.95,
         UnitKind::MediumTank => 0.70,

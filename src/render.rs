@@ -119,6 +119,7 @@ impl Renderer {
         let rendered_groups = ui.rendered_portrait_groups(win);
         self.portraits.ensure_small(rl, thread, rendered_groups.len());
         self.terrain.update_fog(sim.world.fog.local(), dt);
+        self.unit_models.update_soldier_anims(&sim.world, dt);
 
         let mut d = rl.begin_drawing(thread);
 

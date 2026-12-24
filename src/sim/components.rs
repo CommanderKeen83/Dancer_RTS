@@ -97,6 +97,8 @@ pub struct Weapon {
     pub resupplying: bool,
     /// True when this unit automatically fires at visible approaching enemies without explicit orders.
     pub auto_attack: bool,
+    /// Yaw angle (radians, matching `Facing`) of the last shot fired, for rendering agile units.
+    pub aim_yaw: Option<f32>,
 }
 
 impl Weapon {
@@ -115,6 +117,7 @@ impl Weapon {
             resupply_ticks: 0,
             resupplying: false,
             auto_attack,
+            aim_yaw: None,
         }
     }
 

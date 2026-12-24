@@ -1,7 +1,7 @@
 use sola_raylib::prelude::*;
 
-use super::unit_models::UnitModels;
-use crate::config::LOCAL_PLAYER;
+use super::unit_models::{SoldierAnimState, UnitModels};
+use crate::config::{LOCAL_PLAYER, TICK_DURATION};
 use crate::selection::Selection;
 use crate::sim::components::{AnchorPhase, Position, Weapon};
 use crate::sim::defs::{EntityKind, UnitKind};
@@ -67,7 +67,7 @@ fn look(kind: UnitKind) -> Look {
             }),
         },
         UnitKind::Soldier => Look {
-            body: BoxPart::flat((0.0, 0.40, 0.0), (0.50, 0.80, 0.50)),
+            body: BoxPart::flat((0.0, 0.27, 0.0), (0.34, 0.54, 0.34)),
             turret: None,
             barrel: None,
         },
@@ -383,7 +383,31 @@ pub fn draw_units(
             continue;
         }
         let at = render_position(world, e, alpha);
-        let yaw = render_facing(world, e, alpha);
+        let (yaw, soldier_anim) = if kind == UnitKind::Soldier {
+            let (vis_yaw, moving, run_phase) = models.soldier_visual(e);
+            let anim = if let Some(wpn) = world.weapons.get(e) {
+                if wpn.cooldown_ticks > 0 {
+                    // Sync recoil & muzzle flash burst (~0.16s) directly to each bullet fired.
+                    let reload = wpn.reload_ticks().max(1);
+                    let elapsed = ((reload.saturating_sub(wpn.cooldown_ticks)) as f32 + alpha)
+                        * TICK_DURATION;
+                    SoldierAnimState::Shooting {
+                        progress: (elapsed / 0.16).clamp(0.0, 1.0),
+                    }
+                } else if moving {
+                    SoldierAnimState::Running { phase: run_phase }
+                } else {
+                    SoldierAnimState::Idle
+                }
+            } else if moving {
+                SoldierAnimState::Running { phase: run_phase }
+            } else {
+                SoldierAnimState::Idle
+            };
+            (vis_yaw, anim)
+        } else {
+            (render_facing(world, e, alpha), SoldierAnimState::Idle)
+        };
         let is_selected = selection.contains(e);
         let owner = world.owners.get(e).map(|o| o.0);
         let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
@@ -402,6 +426,7 @@ pub fn draw_units(
             is_selected,
             ammo,
             deploy_progress,
+            soldier_anim,
             models,
         );
         if let Some(anchor) = world.anchors.get(e) {
@@ -458,6 +483,7 @@ pub fn draw_unit_model(
         false,
         default_ammo,
         portrait_deploy,
+        SoldierAnimState::Idle,
         models,
     );
 }
@@ -472,8 +498,13 @@ fn draw_unit_model_with_ammo(
     selected: bool,
     ammo: Option<u32>,
     deploy_progress: f32,
+    soldier_anim: SoldierAnimState,
     models: &UnitModels,
 ) {
+    if kind == UnitKind::Soldier {
+        models.draw_soldier(d3, ground, yaw, color, selected, soldier_anim);
+        return;
+    }
     if kind == UnitKind::LightTank {
         models.draw_light_tank(d3, ground, yaw, color, selected);
         return;
