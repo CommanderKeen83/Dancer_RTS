@@ -48,6 +48,8 @@ pub struct World {
     pub weapons: SparseSet<Weapon>,
     pub anchors: SparseSet<Anchor>,
     pub attack_targets: SparseSet<AttackTarget>,
+    pub mounted_gunners: SparseSet<MountedGunner>,
+    pub mount_targets: SparseSet<MountTarget>,
     pub move_targets: SparseSet<MoveTarget>,
     pub move_queues: SparseSet<MoveQueue>,
     pub paths: SparseSet<Path>,
@@ -94,6 +96,8 @@ impl World {
             weapons: SparseSet::new(),
             anchors: SparseSet::new(),
             attack_targets: SparseSet::new(),
+            mounted_gunners: SparseSet::new(),
+            mount_targets: SparseSet::new(),
             move_targets: SparseSet::new(),
             move_queues: SparseSet::new(),
             paths: SparseSet::new(),
@@ -126,11 +130,14 @@ impl World {
             self.prev_facings.insert(e, PrevFacing(initial));
             self.turn_speeds.insert(e, TurnSpeed(turn_speed));
         }
-        if let Some(weapon_def) = def.weapon {
-            self.weapons.insert(
-                e,
-                Weapon::new_with_auto_attack(weapon_def, kind.default_auto_attack()),
-            );
+        // Scouts spawn unarmed; mounting a Soldier equips the roof .50-cal machine gun.
+        if kind != UnitKind::Scout {
+            if let Some(weapon_def) = def.weapon {
+                self.weapons.insert(
+                    e,
+                    Weapon::new_with_auto_attack(weapon_def, kind.default_auto_attack()),
+                );
+            }
         }
         if let Some(deploy_secs) = def.anchor_time {
             self.anchors.insert(e, Anchor::new(deploy_secs));
@@ -463,6 +470,8 @@ impl World {
             self.weapons.remove(e);
             self.anchors.remove(e);
             self.attack_targets.remove(e);
+            self.mounted_gunners.remove(e);
+            self.mount_targets.remove(e);
             self.move_targets.remove(e);
             self.move_queues.remove(e);
             self.paths.remove(e);
@@ -472,6 +481,113 @@ impl World {
             self.healths.remove(e);
             self.radii.remove(e);
         }
+    }
+
+    /// True if `e` is a living Scout currently manned by a mounted Soldier on its roof MG.
+    pub fn is_scout_mounted(&self, e: Entity) -> bool {
+        self.entities.is_alive(e)
+            && self.kinds.get(e) == Some(&UnitKind::Scout)
+            && self.mounted_gunners.get(e).is_some()
+    }
+
+    /// True if `soldier` is an alive Soldier eligible to board the alive, allied, unmounted `scout`.
+    pub fn can_mount_scout(&self, soldier: Entity, scout: Entity) -> bool {
+        if soldier == scout
+            || !self.entities.is_alive(soldier)
+            || !self.entities.is_alive(scout)
+            || self.kinds.get(soldier) != Some(&UnitKind::Soldier)
+            || self.kinds.get(scout) != Some(&UnitKind::Scout)
+            || self.mounted_gunners.get(scout).is_some()
+        {
+            return false;
+        }
+        if self.healths.get(soldier).is_some_and(|h| h.current <= 0)
+            || self.healths.get(scout).is_some_and(|h| h.current <= 0)
+        {
+            return false;
+        }
+        self.owners.get(soldier).map(|o| o.0) == self.owners.get(scout).map(|o| o.0)
+    }
+
+    /// Boards `soldier` onto `scout`, despawning the Soldier entity and equipping the Scout's
+    /// roof-mounted .50-cal machine gun while preserving the Soldier's health and fire stance.
+    pub fn mount_soldier_into_scout(&mut self, soldier: Entity, scout: Entity) -> bool {
+        if !self.can_mount_scout(soldier, scout) {
+            return false;
+        }
+        let soldier_def = UnitKind::Soldier.def();
+        let health = self
+            .healths
+            .get(soldier)
+            .copied()
+            .unwrap_or(Health { current: soldier_def.max_hp, max: soldier_def.max_hp });
+        let auto_attack = self
+            .weapons
+            .get(soldier)
+            .map_or(UnitKind::Soldier.default_auto_attack(), |w| w.auto_attack);
+
+        self.despawn(soldier);
+        self.mounted_gunners.insert(
+            scout,
+            MountedGunner {
+                hp: health.current.max(1),
+                max_hp: health.max.max(1),
+                auto_attack,
+            },
+        );
+        if let Some(wpn_def) = UnitKind::Scout.def().weapon {
+            self.weapons
+                .insert(scout, Weapon::new_with_auto_attack(wpn_def, auto_attack));
+        }
+        true
+    }
+
+    /// Unloads the roof gunner from a mounted `scout`, removing its machine gun and spawning
+    /// the Soldier beside the vehicle with its preserved health and fire stance.
+    pub fn dismount_scout(&mut self, scout: Entity) -> Option<Entity> {
+        if !self.is_scout_mounted(scout) || self.healths.get(scout).is_some_and(|h| h.current <= 0) {
+            return None;
+        }
+        let scout_pos = *self.positions.get(scout)?;
+        let owner = self.owners.get(scout)?.0;
+        let gunner = self.mounted_gunners.remove(scout)?;
+        let current_auto_attack = self
+            .weapons
+            .remove(scout)
+            .map_or(gunner.auto_attack, |w| w.auto_attack);
+        self.attack_targets.remove(scout);
+
+        let scout_r = self.radii.get(scout).map_or(UnitKind::Scout.def().radius, |r| r.0);
+        let soldier_r = UnitKind::Soldier.def().radius;
+        let offset = scout_r + soldier_r + 0.15;
+        let mut spawn_pos = None;
+        for i in 0..8 {
+            let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
+            let cand = self.map.clamp(
+                Position {
+                    x: scout_pos.x + angle.cos() * offset,
+                    z: scout_pos.z + angle.sin() * offset,
+                },
+                soldier_r,
+            );
+            if self.map.is_passable(cand) {
+                spawn_pos = Some(cand);
+                break;
+            }
+        }
+        let pos = spawn_pos
+            .or_else(|| self.map.nearest_passable(self.map.clamp(scout_pos, soldier_r)))
+            .unwrap_or(scout_pos);
+
+        let soldier = self.spawn_unit(UnitKind::Soldier, pos, owner);
+        if let Some(h) = self.healths.get_mut(soldier) {
+            h.max = gunner.max_hp.max(1);
+            h.current = gunner.hp.clamp(1, h.max);
+        }
+        if let Some(w) = self.weapons.get_mut(soldier) {
+            w.auto_attack = current_auto_attack;
+        }
+        Some(soldier)
     }
 
     /// True if `e` has movement speed and is not currently anchoring or anchored to the ground.
@@ -846,6 +962,7 @@ impl Sim {
         combat::snapshot_projectiles(&mut self.world);
         export_zone::snapshot_helicopter(&mut self.world);
         construction::update_construction(&mut self.world);
+        update_mounting(&mut self.world);
         combat::update_combat(&mut self.world);
         routing::assign_paths(&mut self.world);
         formation_sys::update_formations(&mut self.world);
@@ -857,6 +974,57 @@ impl Sim {
         fog_sys::update_fog(&mut self.world);
 
         self.tick_count += 1;
+    }
+}
+
+/// Advances Soldiers with an active `MountTarget`: tracks the target Scout as it moves and
+/// boards it once within range. Cancels cleanly if the Scout dies or is mounted by someone else.
+fn update_mounting(w: &mut World) {
+    let mut orders: Vec<(Entity, Entity)> = w
+        .mount_targets
+        .iter()
+        .map(|(soldier, mt)| (soldier, mt.0))
+        .collect();
+    orders.sort_by_key(|(s, _)| s.index);
+
+    for (soldier, scout) in orders {
+        if !w.can_mount_scout(soldier, scout) {
+            w.mount_targets.remove(soldier);
+            w.move_targets.remove(soldier);
+            w.paths.remove(soldier);
+            continue;
+        }
+        let (Some(&s_pos), Some(&v_pos)) = (w.positions.get(soldier), w.positions.get(scout)) else {
+            w.mount_targets.remove(soldier);
+            continue;
+        };
+        let s_r = w.radii.get(soldier).map_or(UnitKind::Soldier.def().radius, |r| r.0);
+        let v_r = w.radii.get(scout).map_or(UnitKind::Scout.def().radius, |r| r.0);
+        let board_range = s_r + v_r + 0.5;
+        let dx = v_pos.x - s_pos.x;
+        let dz = v_pos.z - s_pos.z;
+        if dx * dx + dz * dz <= board_range * board_range {
+            w.mount_soldier_into_scout(soldier, scout);
+            continue;
+        }
+
+        // Keep chasing the Scout; repath only when the target has shifted noticeably.
+        let needs_repath = match w.move_targets.get(soldier) {
+            None => true,
+            Some(mt) => {
+                let tdx = v_pos.x - mt.0.x;
+                let tdz = v_pos.z - mt.0.z;
+                tdx * tdx + tdz * tdz > 0.5 * 0.5
+            }
+        };
+        if needs_repath {
+            let dest = w
+                .map
+                .nearest_passable(w.map.clamp(v_pos, s_r))
+                .unwrap_or(v_pos);
+            w.move_targets.insert(soldier, MoveTarget(dest));
+            w.paths.remove(soldier);
+        }
     }
 }
 
@@ -1009,21 +1177,76 @@ mod tests {
         );
         assert_eq!(w.radii.get(e).unwrap().0, def.radius);
 
-        // Agile units (Scout, Soldier) do not get facing/turn components, and spawn with machine guns
+        // Agile units (Scout, Soldier) do not get facing/turn components; Scouts spawn unarmed until mounted
         let scout = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
         let soldier = w.spawn_unit(UnitKind::Soldier, Position { x: -8.5, z: -6.5 }, 0);
         assert!(w.facings.get(scout).is_none());
         assert!(w.turn_speeds.get(scout).is_none());
-        assert_eq!(
-            w.weapons.get(scout).unwrap().def.projectile,
-            defs::ProjectileKind::MachineGunBullet
-        );
+        assert!(w.weapons.get(scout).is_none(), "unmounted Scout should spawn unarmed");
         assert!(w.facings.get(soldier).is_none());
         assert!(w.turn_speeds.get(soldier).is_none());
         assert_eq!(
             w.weapons.get(soldier).unwrap().def.projectile,
             defs::ProjectileKind::MachineGunBullet
         );
+    }
+
+    #[test]
+    fn soldier_mounts_scout_to_equip_mg_and_dismounts_preserving_hp() {
+        let mut sim = Sim::new();
+        sim.world.map = map::generate::test_map();
+        let all: Vec<Entity> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+
+        let scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -6.0, z: -8.0 }, 0);
+        let s1 = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -10.0, z: -8.0 }, 0);
+        let s2 = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -11.5, z: -8.0 }, 0);
+        sim.world.healths.get_mut(s1).unwrap().current = 63;
+
+        assert!(!sim.world.is_scout_mounted(scout));
+        assert!(sim.world.weapons.get(scout).is_none());
+
+        // Order both Soldiers to mount the same Scout; closest arrives first and boards it
+        sim.push_command(Command::MountScout { units: vec![s1, s2], scout });
+        for _ in 0..80 {
+            sim.tick();
+            if sim.world.is_scout_mounted(scout) {
+                break;
+            }
+        }
+        // One extra tick so the second Soldier cancels its now-obsolete mount order
+        sim.tick();
+
+        assert!(sim.world.is_scout_mounted(scout), "Scout should be mounted once Soldier arrives");
+        assert!(!sim.world.entities.is_alive(s1), "boarding Soldier should enter the Scout");
+        assert!(sim.world.entities.is_alive(s2), "second Soldier should remain on foot");
+        assert!(sim.world.mount_targets.get(s2).is_none(), "second Soldier mount order should cancel");
+        assert_eq!(
+            sim.world.weapons.get(scout).expect("mounted Scout gets MG").def.projectile,
+            defs::ProjectileKind::MachineGunBullet
+        );
+
+        // Dismounting strips the Scout's MG and spawns the Soldier beside it with preserved HP
+        sim.push_command(Command::DismountScout { units: vec![scout] });
+        sim.tick();
+
+        assert!(!sim.world.is_scout_mounted(scout));
+        assert!(sim.world.weapons.get(scout).is_none(), "dismounted Scout should lose its MG");
+        let dismounted = sim
+            .world
+            .kinds
+            .iter()
+            .filter(|&(e, &k)| k == UnitKind::Soldier && e != s2)
+            .map(|(e, _)| e)
+            .next()
+            .expect("dismounted Soldier should spawn beside the Scout");
+        assert_eq!(sim.world.healths.get(dismounted).unwrap().current, 63);
+        let sp = *sim.world.positions.get(scout).unwrap();
+        let dp = *sim.world.positions.get(dismounted).unwrap();
+        let sep = (dp.x - sp.x).hypot(dp.z - sp.z);
+        assert!(sep > 0.3 && sep < 2.0, "dismounted Soldier should spawn right next to Scout (dist={sep})");
     }
 
     #[test]

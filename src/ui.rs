@@ -73,6 +73,7 @@ pub enum UiAction {
     RallyPoint,
     ProduceUnit(UnitKind),
     Extract,
+    Dismount,
 }
 
 /// Active map-targeting mode armed from the command card or build menu (local client state).
@@ -153,7 +154,7 @@ pub const BUILD_MENU_SLOTS: usize = BUILD_MENU_COLS * BUILD_MENU_ROWS;
 /// - slots 0..3 (row 0, cols 0..3): Move, Attack, Patrol (or Rally + Production for buildings)
 /// - slots 3..6 (row 1, cols 0..3): Anchor/Detach for Artillery, Formations for multi-unit, MG upgrade for tower
 /// - slot 6 (row 0, col 3): Dollar ($) Extract action for all non-structure units
-/// - slot 7 (row 1, col 3): reserved
+/// - slot 7 (row 1, col 3): Dismount action for mounted Scout vehicles
 const BASE_ACTION_SLOTS: [Option<ActionSlot>; 8] = [
     Some(ActionSlot {
         action: UiAction::Move,
@@ -185,6 +186,13 @@ const EXTRACT_SLOT: ActionSlot = ActionSlot {
     label: "EXT",
     hotkey: "G",
     accent: Color::new(248, 204, 68, 255),
+};
+
+const DISMOUNT_SLOT: ActionSlot = ActionSlot {
+    action: UiAction::Dismount,
+    label: "DSM",
+    hotkey: "F",
+    accent: Color::new(95, 200, 210, 255),
 };
 
 const ANCHOR_SLOTS: [ActionSlot; 2] = [
@@ -294,6 +302,7 @@ fn action_slots(
     show_rally: bool,
     producer_kind: Option<BuildingKind>,
     show_extract: bool,
+    show_dismount: bool,
     can_move: bool,
     can_attack: bool,
 ) -> [Option<ActionSlot>; 8] {
@@ -326,6 +335,9 @@ fn action_slots(
     }
     if show_extract {
         slots[6] = Some(EXTRACT_SLOT);
+    }
+    if show_dismount {
+        slots[7] = Some(DISMOUNT_SLOT);
     }
     slots
 }
@@ -504,6 +516,9 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
                 rows.push(("Reload", reload));
             }
         }
+    }
+    if world.mounted_gunners.get(e).is_some() {
+        rows.push(("Gunner", "Mounted".to_string()));
     }
     if let Some(anchor) = world.anchors.get(e) {
         let mode = match anchor.phase {
@@ -810,9 +825,10 @@ pub struct Ui {
     producer_credits: u32,      // available credits of the selected producer's owner
     queued_counts: Vec<(UnitKind, usize)>, // total queued count per UnitKind across selected producers
     show_extract: bool,         // true when at least one non-structure unit is selected
+    show_dismount: bool,        // true when at least one selected Scout has a mounted Soldier
     has_export_zone: bool,      // true when the map has at least one Extraction Point
     can_move: bool,             // false when all selected entities are buildings or anchored
-    can_attack: bool,           // false when all selected entities are unarmed buildings or unanchored Artillery
+    can_attack: bool,           // false when all selected entities are unarmed or unanchored Artillery
     auto_attack_active: bool,   // true when any selected armed entity has auto-attack enabled
     attack_active: bool,        // true when any selected entity has auto-attack enabled or an active AttackTarget
     has_selection: bool,        // true when 1+ entities are currently selected
@@ -853,6 +869,7 @@ impl Ui {
             producer_credits: 0,
             queued_counts: Vec::new(),
             show_extract: false,
+            show_dismount: false,
             has_export_zone: false,
             can_move: true,
             can_attack: true,
@@ -1042,12 +1059,12 @@ impl Ui {
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
             self.stats = build_stats(selected, world, &groups, hovered);
             self.show_extract = selected.iter().any(|&e| world.kinds.get(e).is_some());
+            self.show_dismount = selected.iter().any(|&e| world.is_scout_mounted(e));
             self.can_move = selected.iter().any(|&e| world.can_move(e));
             self.can_attack = selected.iter().any(|&e| {
                 world.construction.get(e).is_none()
-                    && world.buildings.get(e).is_none_or(|_| world.weapons.get(e).is_some())
+                    && world.weapons.get(e).is_some_and(Weapon::has_ammo)
                     && world.anchors.get(e).is_none_or(|a| a.phase == AnchorPhase::Anchored)
-                    && world.weapons.get(e).is_none_or(Weapon::has_ammo)
                     && !world.is_entity_in_armistice_zone(e)
             });
             self.auto_attack_active = selected
@@ -1171,8 +1188,13 @@ impl Ui {
                 let all_empty = selected
                     .iter()
                     .all(|&e| world.weapons.get(e).is_some_and(Weapon::is_empty));
+                let all_unmounted_scouts = selected.iter().all(|&e| {
+                    world.kinds.get(e) == Some(&UnitKind::Scout) && !world.is_scout_mounted(e)
+                });
                 let hovered_extract_hint = (self.hover_action == Some(6) && self.show_extract)
                     .then_some("G: Drive to nearest Extraction Point");
+                let hovered_dismount_hint = (self.hover_action == Some(7) && self.show_dismount)
+                    .then_some("F: Dismount Soldier");
                 let hovered_attack_hint = (self.hover_action == Some(1)
                     && self.can_attack
                     && self.producer_kind.is_none())
@@ -1201,6 +1223,7 @@ impl Ui {
                     }
                 });
                 self.stats.hint = hovered_extract_hint
+                    .or(hovered_dismount_hint)
                     .or(hovered_attack_hint)
                     .or(hovered_prod_hint)
                     .or_else(|| match self.upgrade_mg {
@@ -1213,6 +1236,7 @@ impl Ui {
                         _ if self.show_rally => Some("Y: Set collection point"),
                         _ if any_refilling => Some("Refilling at Depot..."),
                         _ if all_empty => Some("Empty - Refill at Depot"),
+                        _ if all_unmounted_scouts => Some("Right-click with Soldier to mount"),
                         _ => None,
                     });
             }
@@ -1493,6 +1517,8 @@ impl Ui {
                 self.pressed_action = Some(3);
             } else if can_extract && input.action_extract_down {
                 self.pressed_action = Some(6);
+            } else if self.show_dismount && input.action_dismount_down {
+                self.pressed_action = Some(7);
             } else if let (Some(pk), Some(idx)) = (self.producer_kind, input.build_hotkey_down) {
                 if let Some(slot) = production_slots_for(pk).get(idx) {
                     if let UiAction::ProduceUnit(kind) = slot.action {
@@ -1532,6 +1558,8 @@ impl Ui {
                 action = Some(UiAction::Upgrade(BuildingUpgrade::MachineGun));
             } else if can_extract && input.action_extract_pressed {
                 action = Some(UiAction::Extract);
+            } else if self.show_dismount && input.action_dismount_pressed {
+                action = Some(UiAction::Dismount);
             } else if let (Some(pk), Some(idx)) = (self.producer_kind, input.build_hotkey_pressed) {
                 if let Some(slot) = production_slots_for(pk).get(idx) {
                     if let UiAction::ProduceUnit(kind) = slot.action {
@@ -1571,6 +1599,7 @@ impl Ui {
                 self.show_rally,
                 self.producer_kind,
                 self.show_extract,
+                self.show_dismount,
                 self.can_move,
                 self.can_attack,
             );
@@ -1688,6 +1717,7 @@ impl Ui {
             self.producer_credits,
             &self.queued_counts,
             self.show_extract,
+            self.show_dismount,
             self.has_export_zone,
             self.can_move,
             self.can_attack,
@@ -1951,6 +1981,7 @@ fn draw_actions(
     producer_credits: u32,
     queued_counts: &[(UnitKind, usize)],
     show_extract: bool,
+    show_dismount: bool,
     has_export_zone: bool,
     can_move: bool,
     can_attack: bool,
@@ -1965,6 +1996,7 @@ fn draw_actions(
         show_rally,
         producer_kind,
         show_extract,
+        show_dismount,
         can_move,
         can_attack,
     );
@@ -2233,6 +2265,15 @@ fn draw_action_icon(
             // Upper-left and lower-right vertical connectors
             d.draw_rectangle(x_left, y_top, t, 4 * t, color);
             d.draw_rectangle(sx + sw, sy, t, 4 * t, color);
+        }
+        UiAction::Dismount => {
+            // Vehicle bracket on the left + downward/outward exit arrow on the right
+            d.draw_rectangle(cx - r, cy - r / 2, t, r + t, color);
+            d.draw_rectangle(cx - r, cy - r / 2, r, t, color);
+            d.draw_rectangle(cx - r, cy + r / 2, r, t, color);
+            d.draw_rectangle(cx - t, cy - t / 2, r + t, t, color);
+            d.draw_line(cx + r, cy, cx + r / 2, cy - r / 2, color);
+            d.draw_line(cx + r, cy, cx + r / 2, cy + r / 2, color);
         }
         UiAction::SelectGroup { .. } => {}
     }
@@ -2776,20 +2817,12 @@ mod tests {
         assert_eq!(overview.rows, vec![("Types", "2".to_string())]);
         assert!(overview.hint.is_some());
 
-        // Hovering the Scout portrait previews just the Scout group
+        // Hovering the Scout portrait previews just the Scout group (unmounted Scouts have no weapon yet)
         let scout_preview = build_stats(&sel, &w, &groups, Some(groups[0]));
         assert_eq!(scout_preview.title, "Scout x2");
         assert!(scout_preview.hovered);
         assert_eq!(scout_preview.health, Some((40 + 60, 60 + 60)));
-        let scout_wpn = UnitKind::Scout.def().weapon.unwrap();
-        assert_eq!(
-            scout_preview.rows,
-            vec![
-                ("Speed", "5.0".to_string()),
-                ("Damage", scout_wpn.damage.to_string()),
-                ("Reload", format!("{:.2}s", scout_wpn.cooldown)),
-            ]
-        );
+        assert_eq!(scout_preview.rows, vec![("Speed", "5.0".to_string())]);
     }
 
     #[test]
@@ -2899,6 +2932,9 @@ mod tests {
         let win = Vector2::new(1280.0, 720.0);
         let mut w = World::new();
         let u = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        let gunner = w.spawn_unit(UnitKind::Soldier, Position { x: -10.5, z: -8.5 }, 0);
+        w.weapons.get_mut(gunner).unwrap().auto_attack = false;
+        assert!(w.mount_soldier_into_scout(gunner, u));
 
         let mut ui = Ui::new();
         for _ in 0..60 {
@@ -2935,7 +2971,7 @@ mod tests {
             assert_eq!(ui.pressed_action, expected.map(|_| slot_idx));
         }
 
-        // Inactive Attack button (Scout): press starts hold, short release triggers manual Attack
+        // Inactive Attack button (mounted Scout on hold fire): press starts hold, short release triggers manual Attack
         let mut atk_press = make_click(center(btns[1]));
         assert_eq!(ui.handle_input(&mut atk_press), None, "slot 1 press starts hold");
         assert!(!atk_press.left_pressed, "panel must swallow press on slot 1");
@@ -2958,6 +2994,9 @@ mod tests {
         let map_pos = Vector2::new(640.0, 200.0); // over the map, outside the panel
         let mut w = World::new();
         let u1 = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
+        let gunner = w.spawn_unit(UnitKind::Soldier, Position { x: -10.5, z: -8.5 }, 0);
+        w.weapons.get_mut(gunner).unwrap().auto_attack = false;
+        assert!(w.mount_soldier_into_scout(gunner, u1));
         let u2 = w.spawn_unit(UnitKind::MediumTank, Position { x: -9.5, z: -8.5 }, 0);
 
         let key_input = |m: bool, a: bool, p: bool| FrameInput {
@@ -2981,7 +3020,7 @@ mod tests {
             assert_eq!(ui.pressed_action, None);
         }
 
-        // Single Scout selected (auto-attack OFF by default): M -> Move, P -> Patrol, short A tap -> Attack
+        // Mounted Scout on hold-fire: M -> Move, P -> Patrol, short A tap -> Attack
         ui.update(1.0 / 60.0, &[u1], &w, false, None);
         for (m, a, p, expected, slot) in [
             (true, false, false, UiAction::Move, 0),
@@ -3472,7 +3511,7 @@ mod tests {
         let win = Vector2::new(1280.0, 720.0);
         let mut sim = crate::sim::Sim::new();
         let tank = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -10.5, z: -8.5 }, 0);
-        let scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -9.5, z: -8.5 }, 0);
+        let scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -9.5, z: -6.5 }, 0);
 
         let mut ui = Ui::new();
         for _ in 0..60 {
@@ -3560,9 +3599,14 @@ mod tests {
         ui.update(1.0 / 60.0, &[tank], &sim.world, false, None);
         assert!(ui.attack_active && ui.auto_attack_active);
 
-        // 6. Scout starts with auto-attack DISABLED; holding A hotkey re-enables auto-attack
+        // 6. Unmounted Scout has no weapon (Attack hidden); once mounted on hold-fire, holding A re-enables auto-attack
         ui.update(1.0 / 60.0, &[scout], &sim.world, false, None);
-        assert!(!ui.attack_active && !ui.auto_attack_active);
+        assert!(!ui.can_attack && !ui.attack_active && !ui.auto_attack_active);
+        let gunner = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -9.5, z: -8.5 }, 0);
+        sim.world.weapons.get_mut(gunner).unwrap().auto_attack = false;
+        assert!(sim.world.mount_soldier_into_scout(gunner, scout));
+        ui.update(1.0 / 60.0, &[scout], &sim.world, false, None);
+        assert!(ui.can_attack && !ui.attack_active && !ui.auto_attack_active);
         let mut a_down_press = FrameInput {
             window_size: win,
             action_attack_pressed: true,
@@ -3579,6 +3623,69 @@ mod tests {
             ui.handle_input_timed(LONG_PRESS_DURATION + 0.05, &mut a_down_hold),
             Some(UiAction::EnableAutoAttack)
         );
+    }
+
+    #[test]
+    fn mounted_scout_shows_dismount_and_attack_buttons_and_unmounted_hides_them() {
+        use crate::sim::{commands::Command, Sim};
+        let win = Vector2::new(1280.0, 720.0);
+        let mut sim = Sim::new();
+        let all: Vec<Entity> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+        let scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -8.0, z: -8.0 }, 0);
+        let soldier = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -8.0, z: -8.0 }, 0);
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[scout], &sim.world, false, None);
+        }
+        let l = ui.layout(win);
+        let btns = action_button_rects(l.actions, l.scale);
+        let center = |r: Rectangle| Vector2::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+        let make_click = |pos: Vector2| FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            ..FrameInput::default()
+        };
+
+        // 1. Unmounted Scout: no Attack (slot 1) and no Dismount (slot 7)
+        assert!(!ui.can_attack);
+        assert!(!ui.show_dismount);
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[7]))), None);
+        let mut f_key = FrameInput {
+            window_size: win,
+            action_dismount_pressed: true,
+            action_dismount_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut f_key), None);
+
+        // 2. Mount Soldier -> Attack (slot 1) and Dismount (slot 7) both appear and respond to click & F
+        assert!(sim.world.mount_soldier_into_scout(soldier, scout));
+        ui.update(1.0 / 60.0, &[scout], &sim.world, false, None);
+        assert!(ui.can_attack);
+        assert!(ui.show_dismount);
+        assert!(ui.stats.rows.iter().any(|(k, v)| *k == "Gunner" && v == "Mounted"));
+        assert_eq!(ui.handle_input(&mut make_click(center(btns[7]))), Some(UiAction::Dismount));
+        let mut f_key2 = FrameInput {
+            window_size: win,
+            action_dismount_pressed: true,
+            action_dismount_down: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut f_key2), Some(UiAction::Dismount));
+        assert_eq!(ui.pressed_action, Some(7));
+
+        // 3. Apply DismountScout -> Dismount and Attack disappear cleanly again
+        sim.push_command(Command::DismountScout { units: vec![scout] });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[scout], &sim.world, false, None);
+        assert!(!ui.can_attack);
+        assert!(!ui.show_dismount);
     }
 
     #[test]

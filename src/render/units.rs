@@ -1,6 +1,6 @@
 use sola_raylib::prelude::*;
 
-use super::unit_models::{SoldierAnimState, UnitModels};
+use super::unit_models::{ScoutAnimState, SoldierAnimState, UnitModels};
 use crate::config::{LOCAL_PLAYER, TICK_DURATION};
 use crate::selection::Selection;
 use crate::sim::components::{AnchorPhase, Position, Weapon};
@@ -53,8 +53,8 @@ struct Look {
 fn look(kind: UnitKind) -> Look {
     match kind {
         UnitKind::Scout => Look {
-            body: BoxPart::flat((0.0, 0.30, 0.0), (0.45, 0.60, 0.45)),
-            turret: None,
+            body: BoxPart::flat((0.0, 0.21, 0.035), (0.67, 0.42, 1.02)),
+            turret: Some(BoxPart::flat((0.0, 0.51, -0.04), (0.25, 0.18, 0.35))),
             barrel: None,
         },
         UnitKind::RocketLauncher => Look {
@@ -383,7 +383,7 @@ pub fn draw_units(
             continue;
         }
         let at = render_position(world, e, alpha);
-        let (yaw, soldier_anim) = if kind == UnitKind::Soldier {
+        let (yaw, soldier_anim, scout_anim) = if kind == UnitKind::Soldier {
             let (vis_yaw, moving, run_phase) = models.soldier_visual(e);
             let anim = if let Some(wpn) = world.weapons.get(e) {
                 if wpn.cooldown_ticks > 0 {
@@ -404,9 +404,32 @@ pub fn draw_units(
             } else {
                 SoldierAnimState::Idle
             };
-            (vis_yaw, anim)
+            (vis_yaw, anim, ScoutAnimState::EMPTY)
+        } else if kind == UnitKind::Scout {
+            let (hull_yaw, wheel_angle, turret_yaw, mount_progress) = models.scout_visual(e);
+            let shoot_progress = world.weapons.get(e).and_then(|wpn| {
+                if wpn.cooldown_ticks > 0 {
+                    // Sync MG recoil & glowing pixel muzzle flash (~0.14s) to each 0.25s round.
+                    let reload = wpn.reload_ticks().max(1);
+                    let elapsed = ((reload.saturating_sub(wpn.cooldown_ticks)) as f32 + alpha)
+                        * TICK_DURATION;
+                    Some((elapsed / 0.14).clamp(0.0, 1.0))
+                } else {
+                    None
+                }
+            });
+            (
+                hull_yaw,
+                SoldierAnimState::Idle,
+                ScoutAnimState {
+                    wheel_angle,
+                    turret_yaw,
+                    mount_progress,
+                    shoot_progress,
+                },
+            )
         } else {
-            (render_facing(world, e, alpha), SoldierAnimState::Idle)
+            (render_facing(world, e, alpha), SoldierAnimState::Idle, ScoutAnimState::EMPTY)
         };
         let is_selected = selection.contains(e);
         let owner = world.owners.get(e).map(|o| o.0);
@@ -427,6 +450,7 @@ pub fn draw_units(
             ammo,
             deploy_progress,
             soldier_anim,
+            scout_anim,
             models,
         );
         if let Some(anchor) = world.anchors.get(e) {
@@ -484,6 +508,7 @@ pub fn draw_unit_model(
         default_ammo,
         portrait_deploy,
         SoldierAnimState::Idle,
+        ScoutAnimState::PORTRAIT,
         models,
     );
 }
@@ -499,8 +524,13 @@ fn draw_unit_model_with_ammo(
     ammo: Option<u32>,
     deploy_progress: f32,
     soldier_anim: SoldierAnimState,
+    scout_anim: ScoutAnimState,
     models: &UnitModels,
 ) {
+    if kind == UnitKind::Scout {
+        models.draw_scout(d3, ground, yaw, color, selected, scout_anim);
+        return;
+    }
     if kind == UnitKind::Soldier {
         models.draw_soldier(d3, ground, yaw, color, selected, soldier_anim);
         return;

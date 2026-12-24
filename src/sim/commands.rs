@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use super::components::{AnchorPhase, AttackTarget, MoveQueue, MoveTarget, Position};
+use super::components::{AnchorPhase, AttackTarget, MountTarget, MoveQueue, MoveTarget, Position};
 use super::defs::{BuildingKind, BuildingUpgrade, UnitKind, MAX_UNIT_RADIUS};
 use super::ecs::Entity;
 use super::formation::{
@@ -18,6 +18,8 @@ pub enum Command {
     SetAutoAttack { units: Vec<Entity>, enabled: bool },
     Anchor { units: Vec<Entity> },
     Detach { units: Vec<Entity> },
+    MountScout { units: Vec<Entity>, scout: Entity },
+    DismountScout { units: Vec<Entity> },
     SetFormation { units: Vec<Entity>, kind: FormationKind },
     ClearFormation { units: Vec<Entity> },
     PlaceBuilding { kind: BuildingKind, origin: TileCoord, owner: u8 },
@@ -38,6 +40,8 @@ pub fn apply(w: &mut World, commands: Vec<Command>) {
             Command::SetAutoAttack { units, enabled } => order_set_auto_attack(w, &units, enabled),
             Command::Anchor { units } => order_anchor(w, &units),
             Command::Detach { units } => order_detach(w, &units),
+            Command::MountScout { units, scout } => order_mount_scout(w, &units, scout),
+            Command::DismountScout { units } => order_dismount_scout(w, &units),
             Command::SetFormation { units, kind } => set_formation(w, &units, kind),
             Command::ClearFormation { units } => clear_formation(w, &units),
             Command::PlaceBuilding { kind, origin, owner } => {
@@ -131,6 +135,7 @@ fn set_formation(w: &mut World, units: &[Entity], kind: FormationKind) {
 
     for &e in &movers {
         w.detach_from_formation(e);
+        w.mount_targets.remove(e);
         w.move_targets.remove(e);
         w.move_queues.remove(e);
         w.paths.remove(e);
@@ -208,9 +213,10 @@ fn order_move(w: &mut World, units: &[Entity], target: Position, append: bool) {
         return;
     }
 
-    // Explicit Move overrides any active AttackTarget
+    // Explicit Move overrides any active AttackTarget or MountTarget
     for &e in &movers {
         w.attack_targets.remove(e);
+        w.mount_targets.remove(e);
     }
 
     // If multiple units are selected and all share the same FormationKind, maintain that formation
@@ -297,6 +303,7 @@ fn order_attack_unit(w: &mut World, units: &[Entity], target: Entity) {
             continue;
         }
         w.detach_from_formation(e);
+        w.mount_targets.remove(e);
         w.move_queues.remove(e);
         w.move_targets.remove(e);
         w.paths.remove(e);
@@ -314,6 +321,7 @@ fn order_attack_ground(w: &mut World, units: &[Entity], target: Position) {
             continue;
         }
         w.detach_from_formation(e);
+        w.mount_targets.remove(e);
         w.move_queues.remove(e);
         w.move_targets.remove(e);
         w.paths.remove(e);
@@ -409,6 +417,41 @@ fn order_detach(w: &mut World, units: &[Entity]) {
     }
 }
 
+fn order_mount_scout(w: &mut World, units: &[Entity], scout: Entity) {
+    let Some(&scout_pos) = w.positions.get(scout) else {
+        return;
+    };
+    if !w.entities.is_alive(scout)
+        || w.kinds.get(scout) != Some(&UnitKind::Scout)
+        || w.is_scout_mounted(scout)
+    {
+        return;
+    }
+
+    for &e in units {
+        if !w.can_mount_scout(e, scout) {
+            continue;
+        }
+        w.detach_from_formation(e);
+        w.attack_targets.remove(e);
+        w.move_queues.remove(e);
+        w.paths.remove(e);
+        let radius = w.radii.get(e).map_or(UnitKind::Soldier.def().radius, |r| r.0);
+        let dest = w
+            .map
+            .nearest_passable(w.map.clamp(scout_pos, radius))
+            .unwrap_or(scout_pos);
+        w.move_targets.insert(e, MoveTarget(dest));
+        w.mount_targets.insert(e, MountTarget(scout));
+    }
+}
+
+fn order_dismount_scout(w: &mut World, units: &[Entity]) {
+    for &e in units {
+        w.dismount_scout(e);
+    }
+}
+
 fn order_move_normal(w: &mut World, movers: &[Entity], target: Position, append: bool) {
     // Simple grid formation centered on the target
     let n = movers.len();
@@ -479,6 +522,7 @@ fn order_extract(w: &mut World, units: &[Entity]) {
 
     for &e in &movers {
         w.attack_targets.remove(e);
+        w.mount_targets.remove(e);
     }
 
     if selection_formation(&movers, w).is_some() {

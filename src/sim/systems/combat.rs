@@ -1177,16 +1177,21 @@ mod tests {
 
     #[test]
     fn units_auto_attack_by_default_except_scout_and_artillery_and_can_toggle_hold_fire() {
-        // 1. Default auto_attack flags match spec: enabled for all units except Artillery and Scout
+        // 1. Default auto_attack flags match spec: enabled for all armed units except Artillery;
+        //    unmounted Scouts spawn unarmed until a Soldier mounts them.
         for kind in UnitKind::ALL {
             let mut sim = empty_sim();
             let u = sim.world.spawn_unit(kind, Position { x: -10.5, z: -8.5 }, 0);
-            let expected = !matches!(kind, UnitKind::Artillery | UnitKind::Scout);
-            assert_eq!(
-                sim.world.weapons.get(u).unwrap().auto_attack,
-                expected,
-                "{kind:?} default auto_attack should be {expected}"
-            );
+            if kind == UnitKind::Scout {
+                assert!(sim.world.weapons.get(u).is_none(), "unmounted Scout should spawn unarmed");
+            } else {
+                let expected = kind != UnitKind::Artillery;
+                assert_eq!(
+                    sim.world.weapons.get(u).unwrap().auto_attack,
+                    expected,
+                    "{kind:?} default auto_attack should be {expected}"
+                );
+            }
         }
 
         // 2. Combat unit (MediumTank) automatically shoots approaching visible enemy by default
@@ -1237,7 +1242,8 @@ mod tests {
             "taking damage should activate retaliate_ticks"
         );
 
-        // 4. Scout and anchored Artillery hold fire by default, and fire once auto-attack is re-enabled
+        // 4. Unmounted Scout and anchored Artillery hold fire by default; mounting a Soldier arms
+        //    the Scout and enabling auto-attack makes Artillery fire on sight.
         let mut sim3 = empty_sim();
         let scout = sim3.world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
         let art = sim3.world.spawn_unit(UnitKind::Artillery, Position { x: -18.5, z: -8.5 }, 0);
@@ -1249,17 +1255,19 @@ mod tests {
             sim3.tick();
             assert!(
                 sim3.world.projectiles.is_empty(),
-                "Scout and Artillery must hold fire by default"
+                "unmounted Scout and Artillery must not fire by default"
             );
         }
 
+        let gunner = sim3.world.spawn_unit(UnitKind::Soldier, Position { x: -10.5, z: -8.5 }, 0);
+        assert!(sim3.world.mount_soldier_into_scout(gunner, scout));
         sim3.push_command(Command::SetAutoAttack { units: vec![scout, art], enabled: true });
         for _ in 0..30 {
             sim3.tick();
         }
         assert!(
             sim3.world.healths.get(dummy).unwrap().current < UnitKind::HeavyTank.def().max_hp,
-            "re-enabling auto-attack on Scout/Artillery should make them fire on sight"
+            "mounted Scout and auto-attacking Artillery should fire on sight"
         );
     }
 
@@ -1623,6 +1631,10 @@ mod tests {
             // 7.5 units east: inside LightTank range (8.0), but outside Soldier/Scout short range
             let enemy_pos = Position { x: -6.0, z: -8.5 };
             let unit = sim.world.spawn_unit(kind, start, 0);
+            if kind == UnitKind::Scout {
+                let gunner = sim.world.spawn_unit(UnitKind::Soldier, start, 0);
+                assert!(sim.world.mount_soldier_into_scout(gunner, unit));
+            }
             let enemy = sim.world.spawn_unit(UnitKind::HeavyTank, enemy_pos, 1);
             sim.world.weapons.remove(enemy);
             let enemy_hp0 = sim.world.healths.get(enemy).unwrap().current;
@@ -1687,17 +1699,23 @@ mod tests {
             let enemy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -7.5, z: -8.5 }, 1);
             sim.world.weapons.remove(enemy);
             let unit = sim.world.spawn_unit(kind, start, 0);
-
-            if kind == UnitKind::Soldier {
-                // Soldier auto-attacks on sight by default; disabling auto-attack makes it hold fire
-                sim.tick();
-                assert_eq!(sim.world.projectiles.len(), 1, "Soldier should auto-fire on sight by default");
-                sim.world.projectiles.clear();
-                sim.push_command(Command::SetAutoAttack { units: vec![unit], enabled: false });
-                sim.tick();
+            if kind == UnitKind::Scout {
+                let gunner = sim.world.spawn_unit(UnitKind::Soldier, start, 0);
+                assert!(sim.world.mount_soldier_into_scout(gunner, unit));
             }
 
-            // 1. Holds fire when auto-attack is off (default for Scout, toggled off for Soldier)
+            // Both Soldier and mounted Scout auto-attack on sight by default; disabling auto-attack makes them hold fire
+            sim.tick();
+            assert_eq!(
+                sim.world.projectiles.len(),
+                1,
+                "{kind:?} should auto-fire on sight by default when armed"
+            );
+            sim.world.projectiles.clear();
+            sim.push_command(Command::SetAutoAttack { units: vec![unit], enabled: false });
+            sim.tick();
+
+            // 1. Holds fire when auto-attack is disabled
             for _ in 0..15 {
                 sim.tick();
                 assert!(
@@ -1715,6 +1733,10 @@ mod tests {
             // 3. Explicit AttackGround fires MachineGunBullet at a ground position in range
             let mut sim2 = empty_sim();
             let unit2 = sim2.world.spawn_unit(kind, start, 0);
+            if kind == UnitKind::Scout {
+                let gunner = sim2.world.spawn_unit(UnitKind::Soldier, start, 0);
+                assert!(sim2.world.mount_soldier_into_scout(gunner, unit2));
+            }
             let ground = Position { x: -7.5, z: -8.5 };
             sim2.push_command(Command::AttackGround { units: vec![unit2], target: ground });
             sim2.tick();

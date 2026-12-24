@@ -8,12 +8,12 @@ use crate::{
         units::render_position,
         Renderer,
     },
-    selection::{pick_any_unit_at, pick_enemy_at, Selection},
+    selection::{pick_any_unit_at, pick_enemy_at, pick_friendly_at, Selection},
     sim::{
         ai::{apply_ai_difficulty, AiController, AiDifficulty, AI_PLAYER},
         commands::Command,
         components::Position,
-        defs::{BuildingKind, MAX_UNIT_RADIUS},
+        defs::{BuildingKind, UnitKind, MAX_UNIT_RADIUS},
         ecs::Entity,
         formation::selection_formation,
         Sim, World,
@@ -175,6 +175,14 @@ impl Application {
                 let units = self.selection.sorted();
                 if !units.is_empty() {
                     self.sim.push_command(Command::Extract { units });
+                    self.pending_order = None;
+                    self.order_queued_any = false;
+                }
+            }
+            UiAction::Dismount => {
+                let units = self.selection.sorted();
+                if !units.is_empty() {
+                    self.sim.push_command(Command::DismountScout { units });
                     self.pending_order = None;
                     self.order_queued_any = false;
                 }
@@ -396,6 +404,8 @@ impl Application {
             action_rally_down: self.rl.is_key_down(KeyboardKey::KEY_Y),
             action_extract_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_G),
             action_extract_down: self.rl.is_key_down(KeyboardKey::KEY_G),
+            action_dismount_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_F),
+            action_dismount_down: self.rl.is_key_down(KeyboardKey::KEY_F),
             build_hotkey_pressed: build_keys.iter().position(|&k| self.rl.is_key_pressed(k)),
             build_hotkey_down: build_keys.iter().position(|&k| self.rl.is_key_down(k)),
             escape_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),
@@ -484,6 +494,34 @@ impl Application {
                     units: selected.clone(),
                     target: enemy,
                 });
+            } else if let Some(scout) = pick_friendly_at(
+                &self.sim.world,
+                &self.renderer.camera,
+                input.window_size,
+                alpha,
+                input.mouse_pos,
+            )
+            .filter(|&e| {
+                self.sim.world.kinds.get(e) == Some(&UnitKind::Scout)
+                    && !self.sim.world.is_scout_mounted(e)
+                    && selected
+                        .iter()
+                        .any(|&u| self.sim.world.kinds.get(u) == Some(&UnitKind::Soldier))
+            }) {
+                let (soldiers, others): (Vec<Entity>, Vec<Entity>) = selected
+                    .iter()
+                    .copied()
+                    .partition(|&u| self.sim.world.kinds.get(u) == Some(&UnitKind::Soldier));
+                self.sim.push_command(Command::MountScout { units: soldiers, scout });
+                if !others.is_empty() {
+                    if let Some(&scout_pos) = self.sim.world.positions.get(scout) {
+                        self.sim.push_command(Command::Move {
+                            units: others,
+                            target: scout_pos,
+                            append: input.shift_down,
+                        });
+                    }
+                }
             } else if let Some(p) = self.renderer.window_to_ground(
                 input.mouse_pos,
                 input.window_size,

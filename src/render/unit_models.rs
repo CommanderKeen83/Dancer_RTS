@@ -13,6 +13,7 @@ const HEAVY_TANK_PATH: &str = "assets/Heavy Tank_blocky.glb";
 const ARTILLERY_PATH: &str = "assets/Artillery_blocky.glb";
 const ROCKET_LAUNCHER_PATH: &str = "assets/Rocket Launcher_blocky.glb";
 const SOLDIER_PATH: &str = "assets/Soldier_blocky.glb";
+const SCOUT_PATH: &str = "assets/Scout_blocky.glb";
 
 /// Uniform scale applied to `assets/Light Tank_blocky.glb` (matches Heavy Tank's 0.30 voxel scale
 /// so hull width ~0.71 world units aligns with `UnitKind::LightTank`'s `0.45` collision radius).
@@ -33,6 +34,11 @@ pub const ROCKET_LAUNCHER_SCALE: f32 = 0.28;
 /// Uniform scale applied to `assets/Soldier_blocky.glb` so standing height (~0.53 world units)
 /// reads as infantry-sized next to tanks and trucks while staying crisp at low resolution.
 pub const SOLDIER_SCALE: f32 = 0.27;
+
+/// Uniform scale applied to `assets/Scout_blocky.glb` so the armored Humvee jeep (~0.67 wide,
+/// ~1.02 long, ~0.42 roof / ~0.64 mounted gunner) fits `UnitKind::Scout`'s `0.35` collision radius
+/// and reads as a nimble 4x4 lighter than the Light Tank.
+pub const SCOUT_SCALE: f32 = 0.25;
 
 /// Directional-lit vertex shader for 3D unit models.
 /// Transforms normals into world space via `matModel` so lighting stays aligned with the terrain
@@ -224,6 +230,58 @@ pub struct SoldierPartData {
 pub struct SoldierMeshSet {
     pub base: MeshBuckets,
     pub parts: Vec<SoldierPartData>,
+}
+
+/// Animation state for rendering the Armored Scout Jeep (spinning axles, roof MG turret aim,
+/// empty vs. mounted roof gunner transition, and firing recoil + emissive muzzle flash).
+#[derive(Clone, Copy, Debug)]
+pub struct ScoutAnimState {
+    /// Wheel spin angle in radians around local `+X` (rolls forward with distance traveled).
+    pub wheel_angle: f32,
+    /// Roof MG turret yaw relative to the jeep chassis in radians around `+Y`.
+    pub turret_yaw: f32,
+    /// Roof gunner mount progress (`0.0` = empty recessed hatch, `1.0` = gunner mounted on MG).
+    pub mount_progress: f32,
+    /// Shot burst progress (`Some(0.0..=1.0)` during firing recoil + muzzle flash, `None` when idle).
+    pub shoot_progress: Option<f32>,
+}
+
+impl ScoutAnimState {
+    pub const EMPTY: Self = Self {
+        wheel_angle: 0.0,
+        turret_yaw: 0.0,
+        mount_progress: 0.0,
+        shoot_progress: None,
+    };
+
+    /// Posed portrait showcase: gunner mounted on the roof .50-cal with slight turret angle.
+    pub const PORTRAIT: Self = Self {
+        wheel_angle: 0.0,
+        turret_yaw: -0.25,
+        mount_progress: 1.0,
+        shoot_progress: None,
+    };
+}
+
+/// Parsed and scaled CPU geometry + animation curves for `Scout_blocky.glb`.
+#[derive(Debug)]
+pub struct ScoutMeshSet {
+    pub body: MeshBuckets,
+    pub front_axle_pivot: [f32; 3],
+    pub front_axle: MeshBuckets,
+    pub rear_axle_pivot: [f32; 3],
+    pub rear_axle: MeshBuckets,
+    pub wheel_radius: f32,
+    pub turret_pivot: [f32; 3],
+    pub turret: MeshBuckets,
+    pub turret_recoil_keys: Vec<(f32, f32)>,
+    pub gunner_base_translation: [f32; 3],
+    pub gunner_mount_translation_keys: Vec<(f32, [f32; 3])>,
+    pub gunner_mount_scale_keys: Vec<(f32, [f32; 3])>,
+    pub gunner: MeshBuckets,
+    pub muzzle_flash_pivot: [f32; 3],
+    pub muzzle_flash_scale_keys: Vec<(f32, [f32; 3])>,
+    pub muzzle_flash: MeshBuckets,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1043,6 +1101,451 @@ fn eval_soldier_data_matrices(parts: &[SoldierPartData], anim: SoldierAnimState)
         out.push((world, s));
     }
     out
+}
+
+/// Evaluates local-space transforms for all articulated Scout Jeep sub-parts from `ScoutAnimState`.
+#[derive(Clone, Copy, Debug)]
+struct ScoutEvaluatedTransforms {
+    front_axle: Mat4,
+    rear_axle: Mat4,
+    turret: Mat4,
+    gunner: Option<Mat4>,
+    muzzle_flash: Option<Mat4>,
+}
+
+fn sample_scalar_track(keyframes: &[(f32, f32)], progress: f32) -> f32 {
+    if keyframes.is_empty() {
+        return 0.0;
+    }
+    let p = progress.clamp(0.0, 1.0);
+    if p <= keyframes[0].0 || keyframes.len() == 1 {
+        return keyframes[0].1;
+    }
+    let last = keyframes.len() - 1;
+    if p >= keyframes[last].0 {
+        return keyframes[last].1;
+    }
+    for w in keyframes.windows(2) {
+        let (t0, v0) = w[0];
+        let (t1, v1) = w[1];
+        if p >= t0 && p <= t1 {
+            let span = t1 - t0;
+            if span <= 1e-6 {
+                return v1;
+            }
+            return v0 + (v1 - v0) * ((p - t0) / span);
+        }
+    }
+    keyframes[last].1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_scout_transforms(
+    front_axle_pivot: [f32; 3],
+    rear_axle_pivot: [f32; 3],
+    turret_pivot: [f32; 3],
+    turret_recoil_keys: &[(f32, f32)],
+    gunner_base_translation: [f32; 3],
+    gunner_mount_translation_keys: &[(f32, [f32; 3])],
+    gunner_mount_scale_keys: &[(f32, [f32; 3])],
+    muzzle_flash_pivot: [f32; 3],
+    muzzle_flash_scale_keys: &[(f32, [f32; 3])],
+    anim: ScoutAnimState,
+) -> ScoutEvaluatedTransforms {
+    let half_w = anim.wheel_angle * 0.5;
+    let q_wheel = [half_w.sin(), 0.0, 0.0, half_w.cos()];
+    let front_axle = pivot_local_matrix(front_axle_pivot, q_wheel);
+    let rear_axle = pivot_local_matrix(rear_axle_pivot, q_wheel);
+
+    let half_y = anim.turret_yaw * 0.5;
+    let q_turret = [0.0, half_y.sin(), 0.0, half_y.cos()];
+    let recoil_z = anim
+        .shoot_progress
+        .map_or(0.0, |p| sample_scalar_track(turret_recoil_keys, p));
+    let turret_rot = pivot_local_matrix(turret_pivot, q_turret);
+    let recoil_mat = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, recoil_z],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let turret = mat4_mul(turret_rot, recoil_mat);
+
+    let mount_p = anim.mount_progress.clamp(0.0, 1.0);
+    let gunner = if mount_p <= 0.01 {
+        None
+    } else {
+        let g_trans = if gunner_mount_translation_keys.is_empty() {
+            gunner_base_translation
+        } else {
+            sample_vec3_track(gunner_mount_translation_keys, mount_p)
+        };
+        let g_scale = if gunner_mount_scale_keys.is_empty() {
+            [mount_p, mount_p, mount_p]
+        } else {
+            sample_vec3_track(gunner_mount_scale_keys, mount_p)
+        };
+        if g_scale[0].abs() < 0.01 && g_scale[1].abs() < 0.01 && g_scale[2].abs() < 0.01 {
+            None
+        } else {
+            let local = pivot_local_matrix_trs(g_trans, [0.0, 0.0, 0.0, 1.0], g_scale);
+            Some(mat4_mul(turret, local))
+        }
+    };
+
+    let muzzle_flash = anim.shoot_progress.and_then(|p| {
+        let f_scale = sample_vec3_track(muzzle_flash_scale_keys, p);
+        if f_scale[0].abs() < 0.01 && f_scale[1].abs() < 0.01 && f_scale[2].abs() < 0.01 {
+            None
+        } else {
+            let local = pivot_local_matrix_trs(muzzle_flash_pivot, [0.0, 0.0, 0.0, 1.0], f_scale);
+            Some(mat4_mul(turret, local))
+        }
+    });
+
+    ScoutEvaluatedTransforms {
+        front_axle,
+        rear_axle,
+        turret,
+        gunner,
+        muzzle_flash,
+    }
+}
+
+/// Parses `Scout_blocky.glb` into armored Humvee chassis, spin-ready front/rear axles,
+/// yaw-tracking + recoiling roof MG turret, mountable roof gunner, and emissive muzzle flash.
+/// Excludes `Scout_DioramaBase`.
+pub fn parse_scout_glb(bytes: &[u8]) -> Result<ScoutMeshSet, String> {
+    let (root, bin) = unpack_glb(bytes)?;
+    let nodes = root.get("nodes").and_then(Json::as_arr).ok_or("GLB missing nodes")?;
+    let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("GLB missing meshes")?;
+    let accessors = root
+        .get("accessors")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing accessors")?;
+    let buffer_views = root
+        .get("bufferViews")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing bufferViews")?;
+    let materials = root
+        .get("materials")
+        .and_then(Json::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let raw_tracks = parse_trs_tracks(&root, accessors, buffer_views, bin)?;
+
+    let find_node = |target: &str| -> Option<usize> {
+        nodes
+            .iter()
+            .position(|n| n.get("name").and_then(Json::as_str) == Some(target))
+    };
+
+    let turret_node = find_node("Turret_MG_Pivot");
+    let gunner_node = find_node("Mounted_Gunner_Pivot");
+    let flash_node = find_node("MG_Muzzle_Flash_Pivot");
+
+    let total_frames = raw_tracks
+        .iter()
+        .map(|t| t.rot_times.len().max(t.trans_times.len()).max(t.scale_times.len()))
+        .max()
+        .unwrap_or(1);
+
+    // Slice mounting ramp from Mounted_Gunner_PivotAction (empty 0.001 -> mounted 1.0).
+    let (gunner_mount_translation_keys_raw, gunner_mount_scale_keys) = gunner_node
+        .and_then(|gi| raw_tracks.iter().find(|t| t.node_idx == gi))
+        .map(|gt| {
+            let start = gt
+                .scales
+                .iter()
+                .position(|s| s[0] > 0.01)
+                .map(|i| i.saturating_sub(1))
+                .unwrap_or(19.min(total_frames.saturating_sub(1)));
+            let end = ((start + 1)..gt.scales.len())
+                .find(|&i| gt.scales[i][0] >= 0.99)
+                .unwrap_or((start + 10).min(gt.scales.len().saturating_sub(1)));
+            let clip = slice_trs_clip(gt, start, end);
+            (clip.translation_keys, clip.scale_keys)
+        })
+        .unwrap_or_default();
+
+    // Slice single-round muzzle flash + turret recoil burst from the first shot peak.
+    let (shoot_start, shoot_end) = flash_node
+        .and_then(|fi| raw_tracks.iter().find(|t| t.node_idx == fi))
+        .and_then(|ft| {
+            let start = ft.scales.iter().position(|s| s[0] > 0.5)?;
+            let end = ((start + 1)..ft.scales.len())
+                .find(|&i| ft.scales[i][0] <= 0.01)
+                .unwrap_or((start + 5).min(ft.scales.len().saturating_sub(1)));
+            Some((start, end))
+        })
+        .unwrap_or((37.min(total_frames.saturating_sub(1)), 42.min(total_frames.saturating_sub(1))));
+
+    let muzzle_flash_scale_keys = flash_node
+        .and_then(|fi| raw_tracks.iter().find(|t| t.node_idx == fi))
+        .map(|ft| slice_trs_clip(ft, shoot_start, shoot_end).scale_keys)
+        .unwrap_or_default();
+
+    let root_indices: Vec<usize> = if let Some(idx) = find_node("ScoutJeep_Root") {
+        vec![idx]
+    } else {
+        scene_non_diorama_roots(&root, nodes)?
+    };
+
+    #[derive(Clone, Copy)]
+    enum ScoutBucketTarget {
+        Body,
+        FrontAxle,
+        RearAxle,
+        Turret,
+        Gunner,
+        MuzzleFlash,
+    }
+
+    struct ScoutCollector {
+        body: MeshBuckets,
+        front_axle_pivot: [f32; 3],
+        front_axle: MeshBuckets,
+        rear_axle_pivot: [f32; 3],
+        rear_axle: MeshBuckets,
+        turret_pivot: [f32; 3],
+        turret: MeshBuckets,
+        gunner_base_translation: [f32; 3],
+        gunner: MeshBuckets,
+        muzzle_flash_pivot: [f32; 3],
+        muzzle_flash: MeshBuckets,
+    }
+
+    let mut col = ScoutCollector {
+        body: MeshBuckets::default(),
+        front_axle_pivot: [0.0, 0.35, 1.26],
+        front_axle: MeshBuckets::default(),
+        rear_axle_pivot: [0.0, 0.35, -1.12],
+        rear_axle: MeshBuckets::default(),
+        turret_pivot: [0.0, 1.61, -0.14],
+        turret: MeshBuckets::default(),
+        gunner_base_translation: [0.0, 0.0, -0.119],
+        gunner: MeshBuckets::default(),
+        muzzle_flash_pivot: [0.0, 0.28, 1.54],
+        muzzle_flash: MeshBuckets::default(),
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_scout_node(
+        node_idx: usize,
+        rel_mat: Mat4,
+        target: ScoutBucketTarget,
+        nodes: &[Json],
+        meshes: &[Json],
+        accessors: &[Json],
+        buffer_views: &[Json],
+        materials: &[Json],
+        bin: &[u8],
+        col: &mut ScoutCollector,
+    ) -> Result<(), String> {
+        let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
+        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+        if name.to_ascii_lowercase().contains("diorama") {
+            return Ok(());
+        }
+
+        // Pivot nodes reset local transform to identity so their child meshes live in pivot space
+        // (and ignore tiny exported frame-0 static scale like 0.001 on Mounted_Gunner / Muzzle_Flash).
+        let (next_target, next_mat) = match name {
+            "Scout_Axle_Front_Pivot" => {
+                let m = mat4_mul(rel_mat, node_transform_no_scale(node));
+                col.front_axle_pivot = [m[0][3], m[1][3], m[2][3]];
+                (ScoutBucketTarget::FrontAxle, MAT4_IDENTITY)
+            }
+            "Scout_Axle_Rear_Pivot" => {
+                let m = mat4_mul(rel_mat, node_transform_no_scale(node));
+                col.rear_axle_pivot = [m[0][3], m[1][3], m[2][3]];
+                (ScoutBucketTarget::RearAxle, MAT4_IDENTITY)
+            }
+            "Turret_MG_Pivot" => {
+                let m = mat4_mul(rel_mat, node_transform_no_scale(node));
+                col.turret_pivot = [m[0][3], m[1][3], m[2][3]];
+                (ScoutBucketTarget::Turret, MAT4_IDENTITY)
+            }
+            "Mounted_Gunner_Pivot" => {
+                let m = mat4_mul(rel_mat, node_transform_no_scale(node));
+                col.gunner_base_translation = [m[0][3], m[1][3], m[2][3]];
+                (ScoutBucketTarget::Gunner, MAT4_IDENTITY)
+            }
+            "MG_Muzzle_Flash_Pivot" => {
+                let m = mat4_mul(rel_mat, node_transform_no_scale(node));
+                col.muzzle_flash_pivot = [m[0][3], m[1][3], m[2][3]];
+                (ScoutBucketTarget::MuzzleFlash, MAT4_IDENTITY)
+            }
+            _ => {
+                let mut local = node_transform(node, false);
+                if let Some([sx, sy, sz]) = node.get("scale").and_then(read_f32_array_3) {
+                    if sx.abs() < 1e-2 && sy.abs() < 1e-2 && sz.abs() < 1e-2 {
+                        local = node_transform_no_scale(node);
+                    }
+                }
+                (target, mat4_mul(rel_mat, local))
+            }
+        };
+
+        if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+            let normal_mat = normal_matrix_3x3(next_mat);
+            let bucket = match next_target {
+                ScoutBucketTarget::Body => &mut col.body,
+                ScoutBucketTarget::FrontAxle => &mut col.front_axle,
+                ScoutBucketTarget::RearAxle => &mut col.rear_axle,
+                ScoutBucketTarget::Turret => &mut col.turret,
+                ScoutBucketTarget::Gunner => &mut col.gunner,
+                ScoutBucketTarget::MuzzleFlash => &mut col.muzzle_flash,
+            };
+            append_mesh_to_buckets(
+                meshes,
+                mesh_idx,
+                next_mat,
+                normal_mat,
+                accessors,
+                buffer_views,
+                materials,
+                bin,
+                bucket,
+                None,
+            )?;
+        }
+
+        if let Some(children) = node.get("children").and_then(Json::as_arr) {
+            for child in children {
+                if let Some(ci) = child.as_usize() {
+                    visit_scout_node(
+                        ci,
+                        next_mat,
+                        next_target,
+                        nodes,
+                        meshes,
+                        accessors,
+                        buffer_views,
+                        materials,
+                        bin,
+                        col,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for ri in root_indices {
+        visit_scout_node(
+            ri,
+            MAT4_IDENTITY,
+            ScoutBucketTarget::Body,
+            nodes,
+            meshes,
+            accessors,
+            buffer_views,
+            materials,
+            bin,
+            &mut col,
+        )?;
+    }
+
+    // Extract turret recoil curve relative to its un-recoiled rest Z.
+    let turret_rest_z = col.turret_pivot[2];
+    let turret_recoil_keys: Vec<(f32, f32)> = turret_node
+        .and_then(|ti| raw_tracks.iter().find(|t| t.node_idx == ti))
+        .map(|tt| {
+            slice_trs_clip(tt, shoot_start, shoot_end)
+                .translation_keys
+                .into_iter()
+                .map(|(p, t)| (p, (t[2] - turret_rest_z) * SCOUT_SCALE))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Ground the entire vehicle using the lowest tire/body point so tires rest flush on Y = 0
+    // while preserving chassis ground clearance above the axles.
+    let mut raw_min_y = f32::INFINITY;
+    for batch in col.body.all_batches() {
+        for v in &batch.vertices {
+            raw_min_y = raw_min_y.min(v[1]);
+        }
+    }
+    let mut axle_min_y = f32::INFINITY;
+    let mut axle_max_y = f32::NEG_INFINITY;
+    for (pivot_y, buckets) in [
+        (col.front_axle_pivot[1], &col.front_axle),
+        (col.rear_axle_pivot[1], &col.rear_axle),
+    ] {
+        for batch in buckets.all_batches() {
+            for v in &batch.vertices {
+                raw_min_y = raw_min_y.min(pivot_y + v[1]);
+                axle_min_y = axle_min_y.min(v[1]);
+                axle_max_y = axle_max_y.max(v[1]);
+            }
+        }
+    }
+    if !raw_min_y.is_finite() {
+        return Err("Scout GLB produced no geometry".into());
+    }
+    let wheel_radius = if axle_min_y.is_finite() && axle_max_y > axle_min_y {
+        ((axle_max_y - axle_min_y) * 0.5 * SCOUT_SCALE).max(0.02)
+    } else {
+        0.35 * SCOUT_SCALE
+    };
+
+    // Scale body (grounded by raw_min_y) and all pivot-local meshes uniformly by SCOUT_SCALE.
+    for batch in col.body.all_batches_mut() {
+        for v in &mut batch.vertices {
+            v[0] *= SCOUT_SCALE;
+            v[1] = (v[1] - raw_min_y) * SCOUT_SCALE;
+            v[2] *= SCOUT_SCALE;
+        }
+    }
+    for buckets in [
+        &mut col.front_axle,
+        &mut col.rear_axle,
+        &mut col.turret,
+        &mut col.gunner,
+        &mut col.muzzle_flash,
+    ] {
+        for batch in buckets.all_batches_mut() {
+            for v in &mut batch.vertices {
+                v[0] *= SCOUT_SCALE;
+                v[1] *= SCOUT_SCALE;
+                v[2] *= SCOUT_SCALE;
+            }
+        }
+    }
+
+    let scale_root_pivot = |p: [f32; 3]| -> [f32; 3] {
+        [p[0] * SCOUT_SCALE, (p[1] - raw_min_y) * SCOUT_SCALE, p[2] * SCOUT_SCALE]
+    };
+    let scale_child_pivot = |p: [f32; 3]| -> [f32; 3] {
+        [p[0] * SCOUT_SCALE, p[1] * SCOUT_SCALE, p[2] * SCOUT_SCALE]
+    };
+
+    let gunner_mount_translation_keys: Vec<(f32, [f32; 3])> = gunner_mount_translation_keys_raw
+        .into_iter()
+        .map(|(p, t)| (p, scale_child_pivot(t)))
+        .collect();
+
+    Ok(ScoutMeshSet {
+        body: col.body,
+        front_axle_pivot: scale_root_pivot(col.front_axle_pivot),
+        front_axle: col.front_axle,
+        rear_axle_pivot: scale_root_pivot(col.rear_axle_pivot),
+        rear_axle: col.rear_axle,
+        wheel_radius,
+        turret_pivot: scale_root_pivot(col.turret_pivot),
+        turret: col.turret,
+        turret_recoil_keys,
+        gunner_base_translation: scale_child_pivot(col.gunner_base_translation),
+        gunner_mount_translation_keys,
+        gunner_mount_scale_keys,
+        gunner: col.gunner,
+        muzzle_flash_pivot: scale_child_pivot(col.muzzle_flash_pivot),
+        muzzle_flash_scale_keys,
+        muzzle_flash: col.muzzle_flash,
+    })
 }
 
 /// Parses `Artillery_blocky.glb` into static hull/tracks/platform geometry plus hierarchical
@@ -1917,6 +2420,45 @@ struct SoldierVisualState {
     moving: bool,
 }
 
+struct ScoutModel {
+    body: ModelGroup,
+    front_axle_pivot: [f32; 3],
+    front_axle: ModelGroup,
+    rear_axle_pivot: [f32; 3],
+    rear_axle: ModelGroup,
+    wheel_radius: f32,
+    turret_pivot: [f32; 3],
+    turret: ModelGroup,
+    turret_recoil_keys: Vec<(f32, f32)>,
+    gunner_base_translation: [f32; 3],
+    gunner_mount_translation_keys: Vec<(f32, [f32; 3])>,
+    gunner_mount_scale_keys: Vec<(f32, [f32; 3])>,
+    gunner: ModelGroup,
+    muzzle_flash_pivot: [f32; 3],
+    muzzle_flash_scale_keys: Vec<(f32, [f32; 3])>,
+    muzzle_flash: ModelGroup,
+}
+
+impl ScoutModel {
+    fn restore_default_shader(&mut self, default_shader: ffi::Shader) {
+        self.body.restore_default_shader(default_shader);
+        self.front_axle.restore_default_shader(default_shader);
+        self.rear_axle.restore_default_shader(default_shader);
+        self.turret.restore_default_shader(default_shader);
+        self.gunner.restore_default_shader(default_shader);
+        self.muzzle_flash.restore_default_shader(default_shader);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScoutVisualState {
+    hull_yaw: f32,
+    wheel_angle: f32,
+    turret_local_yaw: f32,
+    mount_progress: f32,
+    last_pos: (f32, f32),
+}
+
 fn darken_armor(color: Color) -> Color {
     Color::new(
         color.r / 2 + color.r / 4,
@@ -1945,6 +2487,8 @@ pub struct UnitModels {
     soldier_base: ModelGroup,
     soldier_parts: Vec<SoldierPart>,
     soldier_states: HashMap<Entity, SoldierVisualState>,
+    scout: ScoutModel,
+    scout_states: HashMap<Entity, ScoutVisualState>,
     default_shader: Option<ffi::Shader>,
     // Declared after models so Drop can restore `default_shader` before models unload
     // and then drop `_lit_shader` cleanly once.
@@ -1977,6 +2521,11 @@ impl UnitModels {
             .unwrap_or_else(|e| panic!("failed to read {SOLDIER_PATH}: {e}"));
         let soldier_set = parse_soldier_glb(&soldier_bytes)
             .unwrap_or_else(|e| panic!("failed to parse {SOLDIER_PATH}: {e}"));
+
+        let scout_bytes = std::fs::read(SCOUT_PATH)
+            .unwrap_or_else(|e| panic!("failed to read {SCOUT_PATH}: {e}"));
+        let scout_set = parse_scout_glb(&scout_bytes)
+            .unwrap_or_else(|e| panic!("failed to parse {SCOUT_PATH}: {e}"));
 
         let lit_shader = rl
             .load_shader_from_memory(
@@ -2063,6 +2612,42 @@ impl UnitModels {
                 ),
             })
             .collect();
+        let scout = ScoutModel {
+            body: ModelGroup::upload(rl, thread, &scout_set.body, lit_shader.as_ref(), &mut default_shader),
+            front_axle_pivot: scout_set.front_axle_pivot,
+            front_axle: ModelGroup::upload(
+                rl,
+                thread,
+                &scout_set.front_axle,
+                lit_shader.as_ref(),
+                &mut default_shader,
+            ),
+            rear_axle_pivot: scout_set.rear_axle_pivot,
+            rear_axle: ModelGroup::upload(
+                rl,
+                thread,
+                &scout_set.rear_axle,
+                lit_shader.as_ref(),
+                &mut default_shader,
+            ),
+            wheel_radius: scout_set.wheel_radius,
+            turret_pivot: scout_set.turret_pivot,
+            turret: ModelGroup::upload(rl, thread, &scout_set.turret, lit_shader.as_ref(), &mut default_shader),
+            turret_recoil_keys: scout_set.turret_recoil_keys,
+            gunner_base_translation: scout_set.gunner_base_translation,
+            gunner_mount_translation_keys: scout_set.gunner_mount_translation_keys,
+            gunner_mount_scale_keys: scout_set.gunner_mount_scale_keys,
+            gunner: ModelGroup::upload(rl, thread, &scout_set.gunner, lit_shader.as_ref(), &mut default_shader),
+            muzzle_flash_pivot: scout_set.muzzle_flash_pivot,
+            muzzle_flash_scale_keys: scout_set.muzzle_flash_scale_keys,
+            muzzle_flash: ModelGroup::upload(
+                rl,
+                thread,
+                &scout_set.muzzle_flash,
+                lit_shader.as_ref(),
+                &mut default_shader,
+            ),
+        };
 
         Self {
             light_tank,
@@ -2074,6 +2659,8 @@ impl UnitModels {
             soldier_base,
             soldier_parts,
             soldier_states: HashMap::new(),
+            scout,
+            scout_states: HashMap::new(),
             default_shader,
             _lit_shader: lit_shader,
         }
@@ -2156,6 +2743,101 @@ impl UnitModels {
         self.soldier_states
             .get(&e)
             .map_or((0.0, false, 0.0), |s| (s.yaw, s.moving, s.run_phase))
+    }
+
+    /// Updates visual chassis yaw, wheel spin, roof gunner mounting transition, and roof MG turret
+    /// aim yaw for all living Scout jeeps. Must be called once per frame before `draw_units`.
+    pub fn update_scout_anims(&mut self, world: &World, dt: f32) {
+        self.scout_states
+            .retain(|&e, _| world.entities.is_alive(e) && world.kinds.get(e) == Some(&UnitKind::Scout));
+
+        let wheel_radius = self.scout.wheel_radius.max(0.02);
+
+        for (e, &pos) in world.positions.iter() {
+            if world.kinds.get(e) != Some(&UnitKind::Scout) {
+                continue;
+            }
+            let prev_tick = world.prev_positions.get(e).map_or(pos, |p| p.0);
+            let tick_dx = pos.x - prev_tick.x;
+            let tick_dz = pos.z - prev_tick.z;
+            let tick_dist = (tick_dx * tick_dx + tick_dz * tick_dz).sqrt();
+
+            let weapon = world.weapons.get(e);
+            let want_mounted = world.is_scout_mounted(e);
+
+            let state = self.scout_states.entry(e).or_insert_with(|| {
+                let default_yaw = if tick_dist > 1e-4 {
+                    tick_dx.atan2(tick_dz)
+                } else {
+                    match world.owners.get(e).map(|o| o.0) {
+                        Some(0) => 0.0,
+                        _ => std::f32::consts::PI,
+                    }
+                };
+                ScoutVisualState {
+                    hull_yaw: default_yaw,
+                    wheel_angle: 0.0,
+                    turret_local_yaw: 0.0,
+                    mount_progress: if want_mounted { 1.0 } else { 0.0 },
+                    last_pos: (pos.x, pos.z),
+                }
+            });
+
+            let frame_dx = pos.x - state.last_pos.0;
+            let frame_dz = pos.z - state.last_pos.1;
+            let frame_dist = (frame_dx * frame_dx + frame_dz * frame_dz).sqrt();
+            state.last_pos = (pos.x, pos.z);
+
+            let is_moving = tick_dist > 1e-3 || frame_dist > 1e-4;
+            if is_moving {
+                let travel = if frame_dist > 1e-5 {
+                    frame_dist
+                } else {
+                    tick_dist * crate::config::TICK_RATE * dt
+                };
+                state.wheel_angle = (state.wheel_angle + travel / wheel_radius)
+                    .rem_euclid(std::f32::consts::TAU);
+
+                let move_yaw = if tick_dist > 1e-3 {
+                    tick_dx.atan2(tick_dz)
+                } else {
+                    frame_dx.atan2(frame_dz)
+                };
+                let (next_hull, _, _) = Facing(state.hull_yaw).step_toward(Facing(move_yaw), 10.0 * dt);
+                state.hull_yaw = next_hull.0;
+            }
+
+            // Smoothly pop the roof gunner up when a Soldier mounts, or duck back into the empty
+            // roof hatch immediately when dismounted.
+            if want_mounted {
+                state.mount_progress = (state.mount_progress + dt / 0.42).min(1.0);
+            } else {
+                state.mount_progress = (state.mount_progress - dt / 0.33).max(0.0);
+            }
+
+            // Track target with the roof .50-cal MG when engaged/firing; otherwise re-center forward.
+            let aiming = weapon.is_some_and(|w| w.engaged || w.cooldown_ticks > 0);
+            let desired_local_yaw = if aiming {
+                weapon
+                    .and_then(|w| w.aim_yaw)
+                    .map_or(0.0, |ay| ay - state.hull_yaw)
+            } else {
+                0.0
+            };
+            let turret_turn_rate = if aiming { 14.0 } else { 5.0 };
+            let (next_turret, _, _) =
+                Facing(state.turret_local_yaw).step_toward(Facing(desired_local_yaw), turret_turn_rate * dt);
+            state.turret_local_yaw = next_turret.0;
+        }
+    }
+
+    /// Returns `(hull_yaw, wheel_angle, turret_local_yaw, mount_progress)` for a Scout entity.
+    pub fn scout_visual(&self, e: Entity) -> (f32, f32, f32, f32) {
+        self.scout_states
+            .get(&e)
+            .map_or((0.0, 0.0, 0.0, 0.0), |s| {
+                (s.hull_yaw, s.wheel_angle, s.turret_local_yaw, s.mount_progress)
+            })
     }
 
     pub fn draw_light_tank(
@@ -2315,6 +2997,71 @@ impl UnitModels {
             );
         }
     }
+
+    /// Draws the Armored Scout Jeep with spinning axles, roof MG turret yaw/recoil,
+    /// empty vs. mounted roof gunner state, and emissive muzzle flash.
+    pub fn draw_scout(
+        &self,
+        d3: &mut impl RaylibDraw3D,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+        anim: ScoutAnimState,
+    ) {
+        self.scout.body.draw(d3, ground, yaw, color, selected);
+        let xforms = eval_scout_transforms(
+            self.scout.front_axle_pivot,
+            self.scout.rear_axle_pivot,
+            self.scout.turret_pivot,
+            &self.scout.turret_recoil_keys,
+            self.scout.gunner_base_translation,
+            &self.scout.gunner_mount_translation_keys,
+            &self.scout.gunner_mount_scale_keys,
+            self.scout.muzzle_flash_pivot,
+            &self.scout.muzzle_flash_scale_keys,
+            anim,
+        );
+        self.scout.front_axle.draw_with_local_transform(
+            mat4_to_raylib_matrix(xforms.front_axle),
+            ground,
+            yaw,
+            color,
+            selected,
+        );
+        self.scout.rear_axle.draw_with_local_transform(
+            mat4_to_raylib_matrix(xforms.rear_axle),
+            ground,
+            yaw,
+            color,
+            selected,
+        );
+        self.scout.turret.draw_with_local_transform(
+            mat4_to_raylib_matrix(xforms.turret),
+            ground,
+            yaw,
+            color,
+            selected,
+        );
+        if let Some(gunner_mat) = xforms.gunner {
+            self.scout.gunner.draw_with_local_transform(
+                mat4_to_raylib_matrix(gunner_mat),
+                ground,
+                yaw,
+                color,
+                selected,
+            );
+        }
+        if let Some(flash_mat) = xforms.muzzle_flash {
+            self.scout.muzzle_flash.draw_with_local_transform(
+                mat4_to_raylib_matrix(flash_mat),
+                ground,
+                yaw,
+                color,
+                selected,
+            );
+        }
+    }
 }
 
 impl Drop for UnitModels {
@@ -2336,6 +3083,7 @@ impl Drop for UnitModels {
             for part in &mut self.soldier_parts {
                 part.models.restore_default_shader(default_shader);
             }
+            self.scout.restore_default_shader(default_shader);
         }
     }
 }
@@ -3519,5 +4267,131 @@ mod tests {
         let q_end = sample_quat_track(&leg_l.run.rotation_keys, 1.0);
         assert!(quat_dot(q_start, q_end).abs() > 0.999, "run loop should be seamless");
         assert!(quat_dot(q_start, q_mid).abs() < 0.9, "legs should swing visibly during run cycle");
+    }
+
+    #[test]
+    fn scout_glb_parses_jeep_axles_turret_gunner_and_muzzle_flash() {
+        let bytes = std::fs::read(SCOUT_PATH)
+            .expect("assets/Scout_blocky.glb should exist in workspace");
+        let set = parse_scout_glb(&bytes).expect("Scout_blocky.glb should parse cleanly");
+
+        let count_tris = |b: &MeshBuckets| -> usize {
+            b.all_batches()
+                .map(|m| {
+                    assert_eq!(m.vertices.len(), m.normals.len());
+                    assert_eq!(m.vertices.len(), m.colors.len());
+                    assert_eq!(m.indices.len() % 3, 0);
+                    assert!(m.vertices.len() <= u16::MAX as usize);
+                    m.indices.len() / 3
+                })
+                .sum()
+        };
+
+        assert_eq!(count_tris(&set.body), 3_812, "Scout_JeepBody tris should match");
+        assert_eq!(count_tris(&set.front_axle), 572, "Scout_Axle_Front tris should match");
+        assert_eq!(count_tris(&set.rear_axle), 572, "Scout_Axle_Rear tris should match");
+        assert_eq!(count_tris(&set.turret), 472, "Scout_RoofMG_Turret tris should match");
+        assert_eq!(count_tris(&set.gunner), 1_192, "Mounted_Gunner tris should match");
+        assert_eq!(count_tris(&set.muzzle_flash), 116, "MG_Muzzle_Flash tris should match");
+        assert!(
+            !set.muzzle_flash.emissive.is_empty(),
+            "MG_Muzzle_Flash should be classified as emissive"
+        );
+        assert!(
+            !set.body.emissive.is_empty(),
+            "Scout headlights/windshield/taillights should be classified as emissive"
+        );
+
+        // Tires must sit flush on Y = 0 while chassis preserves ground clearance above axles
+        let tire_min_y = set
+            .front_axle
+            .all_batches()
+            .flat_map(|b| b.vertices.iter())
+            .map(|v| set.front_axle_pivot[1] + v[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            tire_min_y.abs() < 1e-4,
+            "Scout tires should rest flush at Y = 0 (got {tire_min_y})"
+        );
+        let body_min_y = set
+            .body
+            .all_batches()
+            .flat_map(|b| b.vertices.iter())
+            .map(|v| v[1])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            body_min_y > 0.05,
+            "Scout chassis should retain ground clearance above axles (got {body_min_y})"
+        );
+
+        // Ensure exported 0.001 static pivot scale did NOT collapse gunner or muzzle flash geometry
+        let max_extent = |b: &MeshBuckets| -> f32 {
+            b.all_batches()
+                .flat_map(|m| m.vertices.iter())
+                .map(|v| v[0].abs().max(v[1].abs()).max(v[2].abs()))
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(max_extent(&set.gunner) > 0.15, "Mounted_Gunner geometry must remain full-size");
+        assert!(max_extent(&set.muzzle_flash) > 0.04, "MG_Muzzle_Flash geometry must remain non-degenerate");
+
+        let eval = |anim: ScoutAnimState| {
+            eval_scout_transforms(
+                set.front_axle_pivot,
+                set.rear_axle_pivot,
+                set.turret_pivot,
+                &set.turret_recoil_keys,
+                set.gunner_base_translation,
+                &set.gunner_mount_translation_keys,
+                &set.gunner_mount_scale_keys,
+                set.muzzle_flash_pivot,
+                &set.muzzle_flash_scale_keys,
+                anim,
+            )
+        };
+
+        // Empty driving state hides both gunner and muzzle flash
+        let empty = eval(ScoutAnimState::EMPTY);
+        assert!(empty.gunner.is_none(), "gunner should be hidden when unmounted");
+        assert!(empty.muzzle_flash.is_none(), "muzzle flash should be hidden when idle");
+
+        // Mounted firing state pops gunner up, recoils turret back, and shows glowing muzzle flash
+        let firing = eval(ScoutAnimState {
+            wheel_angle: 0.0,
+            turret_yaw: 0.0,
+            mount_progress: 1.0,
+            shoot_progress: Some(0.0),
+        });
+        assert!(firing.gunner.is_some(), "gunner should be visible when mounted");
+        let flash_m = firing.muzzle_flash.expect("muzzle flash should appear at shot start");
+        assert!(
+            firing.turret[2][3] < empty.turret[2][3] - 0.003,
+            "turret should recoil backward on shot ({} vs {})",
+            firing.turret[2][3],
+            empty.turret[2][3]
+        );
+
+        // End of shot burst hides muzzle flash cleanly
+        let burst_end = eval(ScoutAnimState {
+            wheel_angle: 0.0,
+            turret_yaw: 0.0,
+            mount_progress: 1.0,
+            shoot_progress: Some(1.0),
+        });
+        assert!(burst_end.muzzle_flash.is_none(), "muzzle flash should fade by end of burst");
+
+        // Roof MG muzzle origin matches Scout WeaponDef muzzle_height / muzzle_forward
+        let weapon_def = UnitKind::Scout.def().weapon.expect("scout weapon");
+        assert!(
+            (flash_m[1][3] - weapon_def.muzzle_height).abs() < 0.05,
+            "Scout MG muzzle Y ({}) should match WeaponDef::muzzle_height ({})",
+            flash_m[1][3],
+            weapon_def.muzzle_height
+        );
+        assert!(
+            (flash_m[2][3] - weapon_def.muzzle_forward).abs() < 0.05,
+            "Scout MG muzzle Z ({}) should match WeaponDef::muzzle_forward ({})",
+            flash_m[2][3],
+            weapon_def.muzzle_forward
+        );
     }
 }

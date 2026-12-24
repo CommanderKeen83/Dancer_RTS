@@ -163,6 +163,17 @@ fn pick_unit_at(
     pick_unit_matching(world, camera, win, alpha, mouse, |owner| owner == LOCAL_PLAYER)
 }
 
+/// Picks the single best local-player unit or building under `mouse`, for friendly right-click actions (e.g. mounting a Scout).
+pub fn pick_friendly_at(
+    world: &World,
+    camera: &GameCamera,
+    win: Vector2,
+    alpha: f32,
+    mouse: Vector2,
+) -> Option<Entity> {
+    pick_unit_at(world, camera, win, alpha, mouse)
+}
+
 /// Picks the single best enemy (non-local-player) unit or building under `mouse`, for right-click targeting.
 pub fn pick_enemy_at(
     world: &World,

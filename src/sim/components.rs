@@ -207,6 +207,18 @@ pub enum AttackTarget {
     Ground(Position),
 }
 
+/// Soldier currently manning a Scout's roof-mounted .50-cal machine gun.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountedGunner {
+    pub hp: i32,
+    pub max_hp: i32,
+    pub auto_attack: bool,
+}
+
+/// Active order for a Soldier to walk over and board an allied unmounted Scout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountTarget(pub Entity);
+
 #[derive(Clone, Copy)]
 pub struct MoveTarget(pub Position);
 
