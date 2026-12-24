@@ -570,7 +570,7 @@ impl AiController {
                     scouts_assigned += 1;
                     UnitRole::Scout
                 } else if has_export_zone
-                    && matches!(kind, UnitKind::LightTank | UnitKind::MediumTank)
+                    && matches!(kind, UnitKind::LightTank | UnitKind::HeavyTank)
                     && guards_assigned < 2
                 {
                     guards_assigned += 1;
@@ -938,14 +938,12 @@ impl AiController {
 
         let mut scouts_alive = 0usize;
         let mut light_tanks = 0usize;
-        let mut medium_tanks = 0usize;
         let mut heavy_tanks = 0usize;
         let mut rocket_launchers = 0usize;
         for &e in own_units {
             match world.kinds.get(e) {
                 Some(UnitKind::Scout) => scouts_alive += 1,
                 Some(UnitKind::LightTank) => light_tanks += 1,
-                Some(UnitKind::MediumTank) => medium_tanks += 1,
                 Some(UnitKind::HeavyTank) => heavy_tanks += 1,
                 Some(UnitKind::RocketLauncher) => rocket_launchers += 1,
                 _ => {}
@@ -982,11 +980,11 @@ impl AiController {
                 // Economy boost: pick the best-ROI affordable factory unit on the current market
                 best_market_unit(
                     world,
-                    &[UnitKind::LightTank, UnitKind::RocketLauncher, UnitKind::MediumTank],
+                    &[UnitKind::LightTank, UnitKind::RocketLauncher, UnitKind::Transporter],
                     available_credits,
                 )
             } else if available_credits >= UnitKind::HeavyTank.def().cost
-                && heavy_tanks * 2 < medium_tanks + light_tanks
+                && heavy_tanks * 2 < light_tanks + 1
             {
                 Some(UnitKind::HeavyTank)
             } else if has_depot
@@ -994,10 +992,6 @@ impl AiController {
                 && rocket_launchers < 2
             {
                 Some(UnitKind::RocketLauncher)
-            } else if available_credits >= UnitKind::MediumTank.def().cost
-                && medium_tanks <= light_tanks + 1
-            {
-                Some(UnitKind::MediumTank)
             } else if available_credits >= UnitKind::LightTank.def().cost {
                 Some(UnitKind::LightTank)
             } else {
@@ -1014,7 +1008,6 @@ impl AiController {
                     available_credits -= cost;
                     match kind {
                         UnitKind::LightTank => light_tanks += 1,
-                        UnitKind::MediumTank => medium_tanks += 1,
                         UnitKind::HeavyTank => heavy_tanks += 1,
                         UnitKind::RocketLauncher => rocket_launchers += 1,
                         _ => {}
@@ -2181,7 +2174,7 @@ mod tests {
         // AI sits far SE with a large staging army (enough to launch a wave!) but NO scouts
         for i in 0..8 {
             sim.world.spawn_unit(
-                UnitKind::MediumTank,
+                UnitKind::LightTank,
                 Position { x: 20.5 + (i % 4) as f32 * 1.5, z: 20.5 + (i / 4) as f32 * 1.5 },
                 1,
             );
@@ -2285,10 +2278,11 @@ mod tests {
         sim.world
             .spawn_building(BuildingKind::Barracks, TileCoord { x: 8, z: 8 }, 0)
             .unwrap();
-        // AI staging force in SE (7 Medium Tanks -> well above threshold) + 1 Scout already spotting player
+        // AI staging force in SE (4 Light Tanks + 3 Heavy Tanks -> well above threshold) + 1 Scout already spotting player
         for i in 0..7 {
+            let kind = if i < 3 { UnitKind::HeavyTank } else { UnitKind::LightTank };
             sim.world.spawn_unit(
-                UnitKind::MediumTank,
+                kind,
                 Position { x: 14.5 + (i % 4) as f32 * 1.5, z: 14.5 + (i / 4) as f32 * 1.5 },
                 1,
             );
@@ -2324,7 +2318,7 @@ mod tests {
             .unwrap();
         sim.world.construction.remove(depot);
 
-        // Empty RocketLauncher outside Depot resupply range (dist ~6.3 from (9, 1)) + MediumTank + Artillery defending base
+        // Empty RocketLauncher outside Depot resupply range (dist ~6.3 from (9, 1)) + HeavyTank + Artillery defending base
         let rl = sim
             .world
             .spawn_unit(UnitKind::RocketLauncher, Position { x: 4.5, z: -3.5 }, 1);
@@ -2333,7 +2327,7 @@ mod tests {
             .world
             .spawn_unit(UnitKind::Artillery, Position { x: 8.5, z: 2.5 }, 1);
         sim.world
-            .spawn_unit(UnitKind::MediumTank, Position { x: 5.5, z: 2.5 }, 1);
+            .spawn_unit(UnitKind::HeavyTank, Position { x: 5.5, z: 2.5 }, 1);
 
         // Player intruder close to AI base (within vision and artillery range)
         let intruder = sim

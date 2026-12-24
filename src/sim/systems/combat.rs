@@ -679,7 +679,7 @@ fn target_aim_height(kind: UnitKind) -> f32 {
         UnitKind::Soldier => 0.28,
         UnitKind::LightTank => 0.28,
         UnitKind::Artillery => 0.42,
-        UnitKind::MediumTank => 0.36,
+        UnitKind::Transporter => 0.36,
         UnitKind::HeavyTank => 0.48,
     }
 }
@@ -691,7 +691,7 @@ fn unit_hit_height(kind: UnitKind) -> f32 {
         UnitKind::Soldier => 0.56,
         UnitKind::LightTank => 0.55,
         UnitKind::Artillery => 0.95,
-        UnitKind::MediumTank => 0.70,
+        UnitKind::Transporter => 0.70,
         UnitKind::HeavyTank => 0.95,
     }
 }
@@ -721,10 +721,9 @@ mod tests {
     }
 
     #[test]
-    fn tank_cooldowns_enforce_exact_4s_5s_6s_intervals() {
+    fn tank_cooldowns_enforce_exact_4s_and_6s_intervals() {
         for (kind, expected_secs, expected_proj) in [
             (UnitKind::LightTank, 4.0_f32, ProjectileKind::LightShell),
-            (UnitKind::MediumTank, 5.0_f32, ProjectileKind::MediumShell),
             (UnitKind::HeavyTank, 6.0_f32, ProjectileKind::HeavyShell),
         ] {
             let mut sim = empty_sim();
@@ -777,7 +776,7 @@ mod tests {
         let primary = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -5.5, z: -8.5 }, 1);
         let nearby_enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -7.3 }, 1);
         let far_enemy = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -4.5 }, 1);
-        let nearby_ally = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -5.5, z: -9.7 }, 0);
+        let nearby_ally = sim.world.spawn_unit(UnitKind::Transporter, Position { x: -5.5, z: -9.7 }, 0);
         let far_ally = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -5.5, z: -12.5 }, 0);
         // Disarm the other nearby units so only our player HeavyTank shoots
         sim.world.weapons.remove(primary);
@@ -861,7 +860,7 @@ mod tests {
 
         // 2. AttackGround right in front of shooter damages both a nearby ally and the shooter itself
         let shooter2 = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -11.5, z: -4.5 }, 0);
-        let close_ally = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -10.0, z: -3.5 }, 0);
+        let close_ally = sim.world.spawn_unit(UnitKind::Transporter, Position { x: -10.0, z: -3.5 }, 0);
         sim.world.weapons.remove(close_ally);
         let shooter2_hp0 = sim.world.healths.get(shooter2).unwrap().current;
         let close_ally_hp0 = sim.world.healths.get(close_ally).unwrap().current;
@@ -942,11 +941,11 @@ mod tests {
     #[test]
     fn attack_ground_drives_until_in_range_then_stops_and_fires_at_position() {
         let mut sim = empty_sim();
-        // MediumTank has range 9.5; spawn 12 units West of target ground position on open grass
+        // LightTank has range 8.0; spawn 12 units West of target ground position on open grass
         let start = Position { x: -14.5, z: -12.5 };
         let target = Position { x: -2.5, z: -12.5 };
-        let tank = sim.world.spawn_unit(UnitKind::MediumTank, start, 0);
-        let range = UnitKind::MediumTank.def().weapon.unwrap().range;
+        let tank = sim.world.spawn_unit(UnitKind::LightTank, start, 0);
+        let range = UnitKind::LightTank.def().weapon.unwrap().range;
 
         sim.push_command(Command::AttackGround { units: vec![tank], target });
 
@@ -1182,8 +1181,8 @@ mod tests {
         for kind in UnitKind::ALL {
             let mut sim = empty_sim();
             let u = sim.world.spawn_unit(kind, Position { x: -10.5, z: -8.5 }, 0);
-            if kind == UnitKind::Scout {
-                assert!(sim.world.weapons.get(u).is_none(), "unmounted Scout should spawn unarmed");
+            if matches!(kind, UnitKind::Scout | UnitKind::Transporter) {
+                assert!(sim.world.weapons.get(u).is_none(), "{kind:?} should spawn unarmed");
             } else {
                 let expected = kind != UnitKind::Artillery;
                 assert_eq!(
@@ -1194,10 +1193,10 @@ mod tests {
             }
         }
 
-        // 2. Combat unit (MediumTank) automatically shoots approaching visible enemy by default
+        // 2. Combat unit (LightTank) automatically shoots approaching visible enemy by default
         let mut sim = empty_sim();
-        let player_tank = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
-        let enemy_tank = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -4.5, z: -8.5 }, 1);
+        let player_tank = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -10.5, z: -8.5 }, 0);
+        let enemy_tank = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -4.5, z: -8.5 }, 1);
         sim.world.weapons.remove(enemy_tank);
         let e_hp0 = sim.world.healths.get(enemy_tank).unwrap().current;
 
@@ -1206,14 +1205,14 @@ mod tests {
         }
         assert!(
             sim.world.healths.get(enemy_tank).unwrap().current < e_hp0,
-            "MediumTank should auto-fire at visible enemies in range by default"
+            "LightTank should auto-fire at visible enemies in range by default"
         );
         assert!(sim.world.entities.is_alive(player_tank));
 
         // 3. Disabling auto-attack makes units hold fire until damaged (retaliation) or re-enabled
         let mut sim2 = empty_sim();
-        let p_tank = sim2.world.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
-        let e_tank = sim2.world.spawn_unit(UnitKind::MediumTank, Position { x: -4.5, z: -8.5 }, 1);
+        let p_tank = sim2.world.spawn_unit(UnitKind::LightTank, Position { x: -10.5, z: -8.5 }, 0);
+        let e_tank = sim2.world.spawn_unit(UnitKind::LightTank, Position { x: -4.5, z: -8.5 }, 1);
         sim2.push_command(Command::SetAutoAttack { units: vec![p_tank, e_tank], enabled: false });
         for _ in 0..40 {
             sim2.tick();
@@ -1362,7 +1361,7 @@ mod tests {
         // Tank 1: in range of ground target (fires repeatedly until cancelled)
         let bombardier = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -10.5, z: -8.5 }, 0);
         // Tank 2: out of range of ground target (drives toward it until cancelled)
-        let approacher = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -14.5, z: -12.5 }, 0);
+        let approacher = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -14.5, z: -12.5 }, 0);
         // Tank 3: on a regular Move order (must not be interrupted by CancelAttack)
         let mover = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -14.5, z: -5.5 }, 0);
         let move_dest = Position { x: -11.5, z: -5.5 };

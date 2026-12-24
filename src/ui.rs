@@ -268,10 +268,10 @@ const FACTORY_PRODUCTION_SLOTS: [ActionSlot; 4] = [
         accent: Color::new(238, 198, 78, 255),
     },
     ActionSlot {
-        action: UiAction::ProduceUnit(UnitKind::MediumTank),
-        label: "MTK",
+        action: UiAction::ProduceUnit(UnitKind::Transporter),
+        label: "TRP",
         hotkey: "2",
-        accent: Color::new(238, 152, 62, 255),
+        accent: Color::new(112, 214, 152, 255),
     },
     ActionSlot {
         action: UiAction::ProduceUnit(UnitKind::HeavyTank),
@@ -519,6 +519,13 @@ fn unit_component_rows(e: Entity, world: &World) -> Vec<(&'static str, String)> 
     }
     if world.mounted_gunners.get(e).is_some() {
         rows.push(("Gunner", "Mounted".to_string()));
+    }
+    if world.kinds.get(e) == Some(&UnitKind::Transporter) {
+        let count = world.transport_passenger_count(e);
+        rows.push((
+            "Cargo",
+            format!("{count} / {}", crate::sim::defs::TRANSPORTER_CAPACITY),
+        ));
     }
     if let Some(anchor) = world.anchors.get(e) {
         let mode = match anchor.phase {
@@ -1059,7 +1066,7 @@ impl Ui {
             let hovered = self.hover_tile.and_then(|i| groups.get(i).copied());
             self.stats = build_stats(selected, world, &groups, hovered);
             self.show_extract = selected.iter().any(|&e| world.kinds.get(e).is_some());
-            self.show_dismount = selected.iter().any(|&e| world.is_scout_mounted(e));
+            self.show_dismount = selected.iter().any(|&e| world.has_boarded_soldiers(e));
             self.can_move = selected.iter().any(|&e| world.can_move(e));
             self.can_attack = selected.iter().any(|&e| {
                 world.construction.get(e).is_none()
@@ -1191,10 +1198,21 @@ impl Ui {
                 let all_unmounted_scouts = selected.iter().all(|&e| {
                     world.kinds.get(e) == Some(&UnitKind::Scout) && !world.is_scout_mounted(e)
                 });
+                let all_empty_transporters = selected.iter().all(|&e| {
+                    world.kinds.get(e) == Some(&UnitKind::Transporter)
+                        && !world.has_transport_passengers(e)
+                });
+                let any_loaded_transporter = selected
+                    .iter()
+                    .any(|&e| world.has_transport_passengers(e));
                 let hovered_extract_hint = (self.hover_action == Some(6) && self.show_extract)
                     .then_some("G: Drive to nearest Extraction Point");
                 let hovered_dismount_hint = (self.hover_action == Some(7) && self.show_dismount)
-                    .then_some("F: Dismount Soldier");
+                    .then_some(if any_loaded_transporter {
+                        "F: Unload Soldiers"
+                    } else {
+                        "F: Dismount Soldier"
+                    });
                 let hovered_attack_hint = (self.hover_action == Some(1)
                     && self.can_attack
                     && self.producer_kind.is_none())
@@ -1214,7 +1232,7 @@ impl Ui {
                         UiAction::ProduceUnit(UnitKind::Soldier) => Some("Soldier: $50 (10s)"),
                         UiAction::ProduceUnit(UnitKind::Scout) => Some("Scout: $65 (6s)"),
                         UiAction::ProduceUnit(UnitKind::LightTank) => Some("Light Tank: $120 (12s)"),
-                        UiAction::ProduceUnit(UnitKind::MediumTank) => Some("Medium Tank: $200 (20s)"),
+                        UiAction::ProduceUnit(UnitKind::Transporter) => Some("Transporter: $180 (20s)"),
                         UiAction::ProduceUnit(UnitKind::HeavyTank) => Some("Heavy Tank: $350 (36s)"),
                         UiAction::ProduceUnit(UnitKind::RocketLauncher) => {
                             Some("Rocket Launcher: $150 (8s)")
@@ -1237,6 +1255,7 @@ impl Ui {
                         _ if any_refilling => Some("Refilling at Depot..."),
                         _ if all_empty => Some("Empty - Refill at Depot"),
                         _ if all_unmounted_scouts => Some("Right-click with Soldier to mount"),
+                        _ if all_empty_transporters => Some("Right-click with Soldiers to board"),
                         _ => None,
                     });
             }
@@ -2222,11 +2241,13 @@ fn draw_action_icon(
                 d.draw_rectangle(cx - 2 * t, cy - t, 3 * t, 2 * t, color);
                 d.draw_rectangle(cx + t, cy - t, r - t, t, color);
             }
-            UnitKind::MediumTank => {
-                // Balanced tank hull + turret + cannon
-                d.draw_rectangle(cx - r, cy + t, 2 * r, 3 * t, color);
-                d.draw_rectangle(cx - 2 * t, cy - 2 * t, 4 * t, 3 * t, color);
-                d.draw_rectangle(cx + 2 * t, cy - t, r - t, t, color);
+            UnitKind::Transporter => {
+                // Chunky 8x8 armored troop transporter: cab + long troop bay + 4 wheels
+                d.draw_rectangle(cx - r, cy - 2 * t, 2 * r - t, 4 * t, color);
+                d.draw_rectangle(cx + r - t, cy - t, 2 * t, 3 * t, color);
+                for wx in [cx - r + t, cx - 2 * t, cx + t, cx + r - t] {
+                    d.draw_circle(wx, cy + 3 * t, (t + 1) as f32, color);
+                }
             }
             UnitKind::HeavyTank => {
                 // Heavy wide armored hull + bulky turret + thick gun barrel
@@ -2997,7 +3018,7 @@ mod tests {
         let gunner = w.spawn_unit(UnitKind::Soldier, Position { x: -10.5, z: -8.5 }, 0);
         w.weapons.get_mut(gunner).unwrap().auto_attack = false;
         assert!(w.mount_soldier_into_scout(gunner, u1));
-        let u2 = w.spawn_unit(UnitKind::MediumTank, Position { x: -9.5, z: -8.5 }, 0);
+        let u2 = w.spawn_unit(UnitKind::LightTank, Position { x: -9.5, z: -8.5 }, 0);
 
         let key_input = |m: bool, a: bool, p: bool| FrameInput {
             mouse_pos: map_pos,
@@ -3070,7 +3091,7 @@ mod tests {
         let sel = [
             w.spawn_unit(UnitKind::Scout, p, 0),
             w.spawn_unit(UnitKind::Scout, p, 0),
-            w.spawn_unit(UnitKind::MediumTank, p, 0),
+            w.spawn_unit(UnitKind::Transporter, p, 0),
         ];
 
         let mut ui = Ui::new();
@@ -3094,12 +3115,12 @@ mod tests {
         assert_eq!(
             ui.handle_input(&mut click),
             Some(UiAction::SelectGroup {
-                kind: EntityKind::Unit(UnitKind::MediumTank),
+                kind: EntityKind::Unit(UnitKind::Transporter),
                 owner: 0,
                 remove: false,
             })
         );
-        assert_eq!(ui.hovered_group(), Some((EntityKind::Unit(UnitKind::MediumTank), 0)));
+        assert_eq!(ui.hovered_group(), Some((EntityKind::Unit(UnitKind::Transporter), 0)));
         assert!(!click.left_pressed, "panel must swallow press");
         assert_eq!(click.scroll, 0.0);
 
@@ -3109,7 +3130,7 @@ mod tests {
         assert_eq!(
             ui.handle_input(&mut click),
             Some(UiAction::SelectGroup {
-                kind: EntityKind::Unit(UnitKind::MediumTank),
+                kind: EntityKind::Unit(UnitKind::Transporter),
                 owner: 0,
                 remove: true,
             })
@@ -3192,7 +3213,7 @@ mod tests {
         let mut selected = Vec::new();
         // Add in mixed order: 3 Tanks (owner 0), 7 Scouts (owner 0), 1 Scout (owner 1)
         for _ in 0..3 {
-            selected.push(w.spawn_unit(UnitKind::MediumTank, p, 0));
+            selected.push(w.spawn_unit(UnitKind::Transporter, p, 0));
         }
         selected.push(w.spawn_unit(UnitKind::Scout, p, 1));
         for _ in 0..7 {
@@ -3205,7 +3226,7 @@ mod tests {
             vec![
                 PortraitGroup { kind: EntityKind::Unit(UnitKind::Scout), owner: 0, count: 7 },
                 PortraitGroup { kind: EntityKind::Unit(UnitKind::Scout), owner: 1, count: 1 },
-                PortraitGroup { kind: EntityKind::Unit(UnitKind::MediumTank), owner: 0, count: 3 },
+                PortraitGroup { kind: EntityKind::Unit(UnitKind::Transporter), owner: 0, count: 3 },
             ]
         );
     }
@@ -3219,7 +3240,7 @@ mod tests {
             w.spawn_unit(UnitKind::HeavyTank, p, 0),
             w.spawn_unit(UnitKind::LightTank, p, 0),
             w.spawn_unit(UnitKind::Scout, p, 0),
-            w.spawn_unit(UnitKind::MediumTank, p, 0),
+            w.spawn_unit(UnitKind::Transporter, p, 0),
             w.spawn_unit(UnitKind::Soldier, p, 0),
         ];
 
@@ -3273,7 +3294,7 @@ mod tests {
         let sel = [
             w.spawn_unit(UnitKind::Scout, p, 0),
             w.spawn_unit(UnitKind::Scout, p, 0),
-            w.spawn_unit(UnitKind::MediumTank, p, 0),
+            w.spawn_unit(UnitKind::Transporter, p, 0),
         ];
 
         let mut ui = Ui::new();
@@ -4371,7 +4392,7 @@ mod tests {
 
         let mut sim = Sim::new();
         let zone = *sim.world.export_zones.first().expect("default ExportZone exists");
-        sim.world.spawn_unit(UnitKind::MediumTank, zone.center, LOCAL_PLAYER);
+        sim.world.spawn_unit(UnitKind::Transporter, zone.center, LOCAL_PLAYER);
 
         let mut ui = Ui::new();
         ui.update(1.0 / 60.0, &[], &sim.world, false, None);
@@ -4388,7 +4409,7 @@ mod tests {
         assert!(matches!(ui.cargo_status, Some(CargoHudStatus::Inbound(_))));
 
         // Advance to pickup tick (1 minute)
-        let expected_payout = sim.world.export_market.price_for(UnitKind::MediumTank);
+        let expected_payout = sim.world.export_market.price_for(UnitKind::Transporter);
         for _ in launch_tick..HELICOPTER_INTERVAL_TICKS {
             sim.tick();
         }
@@ -4545,7 +4566,7 @@ mod tests {
         let fac_buttons = action_button_rects(l_fac.actions, l_fac.scale);
         for (slot_idx, expected_unit) in [
             (1, UnitKind::LightTank),
-            (2, UnitKind::MediumTank),
+            (2, UnitKind::Transporter),
             (3, UnitKind::HeavyTank),
             (4, UnitKind::RocketLauncher),
         ] {
@@ -4694,6 +4715,65 @@ mod tests {
             assert_eq!(ui.handle_input(&mut hk_b), None, "{bkind:?} G hotkey");
             w.despawn(b);
         }
+    }
+
+    #[test]
+    fn transporter_ui_shows_cargo_count_and_dismount_unloads_soldiers() {
+        use crate::sim::commands::Command;
+        use crate::sim::Sim;
+
+        let win = Vector2::new(1280.0, 720.0);
+        let mut sim = Sim::new();
+        let all: Vec<Entity> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+
+        let tp = sim.world.spawn_unit(UnitKind::Transporter, Position { x: -8.0, z: -8.0 }, 0);
+        let s1 = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -8.0, z: -8.0 }, 0);
+        let s2 = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -8.0, z: -8.0 }, 0);
+
+        let mut ui = Ui::new();
+        for _ in 0..60 {
+            ui.update(1.0 / 60.0, &[tp], &sim.world, false, None);
+        }
+        assert!(!ui.show_dismount, "empty Transporter hides Unload/Dismount");
+        assert!(!ui.can_attack, "unarmed Transporter cannot attack");
+        assert!(
+            ui.stats.rows.iter().any(|(k, v)| *k == "Cargo" && v == "0 / 12"),
+            "empty Transporter should display Cargo 0 / 12, got {:?}",
+            ui.stats.rows
+        );
+        assert_eq!(ui.stats.hint, Some("Right-click with Soldiers to board"));
+
+        // Board 2 Soldiers -> Cargo shows 2 / 12 and Dismount/Unload button activates
+        assert!(sim.world.board_soldier_into_transport(s1, tp));
+        assert!(sim.world.board_soldier_into_transport(s2, tp));
+        ui.update(1.0 / 60.0, &[tp], &sim.world, false, None);
+        assert!(ui.show_dismount, "loaded Transporter shows Unload/Dismount");
+        assert!(
+            ui.stats.rows.iter().any(|(k, v)| *k == "Cargo" && v == "2 / 12"),
+            "loaded Transporter should display Cargo 2 / 12, got {:?}",
+            ui.stats.rows
+        );
+
+        // Press F hotkey -> triggers UiAction::Dismount
+        let mut hk = FrameInput {
+            window_size: win,
+            action_dismount_pressed: true,
+            ..FrameInput::default()
+        };
+        assert_eq!(ui.handle_input(&mut hk), Some(UiAction::Dismount));
+
+        // Execute DismountScout -> unloads both Soldiers and hides Dismount button
+        sim.push_command(Command::DismountScout { units: vec![tp] });
+        sim.tick();
+        ui.update(1.0 / 60.0, &[tp], &sim.world, false, None);
+        assert!(!ui.show_dismount);
+        assert!(
+            ui.stats.rows.iter().any(|(k, v)| *k == "Cargo" && v == "0 / 12"),
+            "unloaded Transporter should return to Cargo 0 / 12"
+        );
     }
 }
 

@@ -18,7 +18,7 @@ use std::f32::consts::FRAC_PI_2;
 use crate::config::{LOCAL_PLAYER, TILE_SIZE};
 use commands::Command;
 use components::*;
-use defs::{BuildingKind, BuildingUpgrade, EntityKind, UnitKind, MAX_UNIT_RADIUS};
+use defs::{BuildingKind, BuildingUpgrade, EntityKind, UnitKind, MAX_UNIT_RADIUS, TRANSPORTER_CAPACITY};
 use ecs::*;
 use export_zone::{CargoHelicopterState, ExportMarket, ExportZone};
 use fog::FogOfWar;
@@ -49,6 +49,7 @@ pub struct World {
     pub anchors: SparseSet<Anchor>,
     pub attack_targets: SparseSet<AttackTarget>,
     pub mounted_gunners: SparseSet<MountedGunner>,
+    pub transport_cargo: SparseSet<TransportCargo>,
     pub mount_targets: SparseSet<MountTarget>,
     pub move_targets: SparseSet<MoveTarget>,
     pub move_queues: SparseSet<MoveQueue>,
@@ -97,6 +98,7 @@ impl World {
             anchors: SparseSet::new(),
             attack_targets: SparseSet::new(),
             mounted_gunners: SparseSet::new(),
+            transport_cargo: SparseSet::new(),
             mount_targets: SparseSet::new(),
             move_targets: SparseSet::new(),
             move_queues: SparseSet::new(),
@@ -471,6 +473,7 @@ impl World {
             self.anchors.remove(e);
             self.attack_targets.remove(e);
             self.mounted_gunners.remove(e);
+            self.transport_cargo.remove(e);
             self.mount_targets.remove(e);
             self.move_targets.remove(e);
             self.move_queues.remove(e);
@@ -490,6 +493,26 @@ impl World {
             && self.mounted_gunners.get(e).is_some()
     }
 
+    /// Number of Soldiers currently boarded inside `e` (0 if not a Transporter or empty).
+    pub fn transport_passenger_count(&self, e: Entity) -> usize {
+        if !self.entities.is_alive(e) || self.kinds.get(e) != Some(&UnitKind::Transporter) {
+            return 0;
+        }
+        self.transport_cargo
+            .get(e)
+            .map_or(0, |cargo| cargo.passengers.len())
+    }
+
+    /// True if `e` is a living Transporter carrying at least one Soldier.
+    pub fn has_transport_passengers(&self, e: Entity) -> bool {
+        self.transport_passenger_count(e) > 0
+    }
+
+    /// True if `e` currently holds at least one boarded Soldier (either a mounted Scout or a loaded Transporter).
+    pub fn has_boarded_soldiers(&self, e: Entity) -> bool {
+        self.is_scout_mounted(e) || self.has_transport_passengers(e)
+    }
+
     /// True if `soldier` is an alive Soldier eligible to board the alive, allied, unmounted `scout`.
     pub fn can_mount_scout(&self, soldier: Entity, scout: Entity) -> bool {
         if soldier == scout
@@ -507,6 +530,46 @@ impl World {
             return false;
         }
         self.owners.get(soldier).map(|o| o.0) == self.owners.get(scout).map(|o| o.0)
+    }
+
+    /// True if `soldier` is an alive Soldier eligible to board the alive, allied `transporter`
+    /// with at least one free seat (< `TRANSPORTER_CAPACITY` = 12).
+    pub fn can_board_transport(&self, soldier: Entity, transporter: Entity) -> bool {
+        if soldier == transporter
+            || !self.entities.is_alive(soldier)
+            || !self.entities.is_alive(transporter)
+            || self.kinds.get(soldier) != Some(&UnitKind::Soldier)
+            || self.kinds.get(transporter) != Some(&UnitKind::Transporter)
+            || self.transport_passenger_count(transporter) >= TRANSPORTER_CAPACITY
+        {
+            return false;
+        }
+        if self.healths.get(soldier).is_some_and(|h| h.current <= 0)
+            || self.healths.get(transporter).is_some_and(|h| h.current <= 0)
+        {
+            return false;
+        }
+        self.owners.get(soldier).map(|o| o.0) == self.owners.get(transporter).map(|o| o.0)
+    }
+
+    /// True if `soldier` can board `vehicle` (either an unmounted Scout or a Transporter with free seats).
+    pub fn can_board_vehicle(&self, soldier: Entity, vehicle: Entity) -> bool {
+        self.can_mount_scout(soldier, vehicle) || self.can_board_transport(soldier, vehicle)
+    }
+
+    /// True if `vehicle` is an alive vehicle owned by `owner` that currently has room for a Soldier.
+    pub fn is_vehicle_accepting_soldiers(&self, vehicle: Entity, owner: u8) -> bool {
+        if !self.entities.is_alive(vehicle)
+            || self.healths.get(vehicle).is_some_and(|h| h.current <= 0)
+            || self.owners.get(vehicle).map(|o| o.0) != Some(owner)
+        {
+            return false;
+        }
+        match self.kinds.get(vehicle) {
+            Some(UnitKind::Scout) => !self.is_scout_mounted(vehicle),
+            Some(UnitKind::Transporter) => self.transport_passenger_count(vehicle) < TRANSPORTER_CAPACITY,
+            _ => false,
+        }
     }
 
     /// Boards `soldier` onto `scout`, despawning the Soldier entity and equipping the Scout's
@@ -538,6 +601,40 @@ impl World {
         if let Some(wpn_def) = UnitKind::Scout.def().weapon {
             self.weapons
                 .insert(scout, Weapon::new_with_auto_attack(wpn_def, auto_attack));
+        }
+        true
+    }
+
+    /// Boards `soldier` into `transporter`'s troop bay (up to `TRANSPORTER_CAPACITY` = 12),
+    /// despawning the Soldier entity while preserving its exact health and auto-attack stance.
+    pub fn board_soldier_into_transport(&mut self, soldier: Entity, transporter: Entity) -> bool {
+        if !self.can_board_transport(soldier, transporter) {
+            return false;
+        }
+        let soldier_def = UnitKind::Soldier.def();
+        let health = self
+            .healths
+            .get(soldier)
+            .copied()
+            .unwrap_or(Health { current: soldier_def.max_hp, max: soldier_def.max_hp });
+        let auto_attack = self
+            .weapons
+            .get(soldier)
+            .map_or(UnitKind::Soldier.default_auto_attack(), |w| w.auto_attack);
+
+        self.despawn(soldier);
+        let passenger = TransportedSoldier {
+            hp: health.current.max(1),
+            max_hp: health.max.max(1),
+            auto_attack,
+        };
+        if let Some(cargo) = self.transport_cargo.get_mut(transporter) {
+            cargo.passengers.push(passenger);
+        } else {
+            self.transport_cargo.insert(
+                transporter,
+                TransportCargo { passengers: vec![passenger] },
+            );
         }
         true
     }
@@ -588,6 +685,90 @@ impl World {
             w.auto_attack = current_auto_attack;
         }
         Some(soldier)
+    }
+
+    /// Unloads all Soldiers currently boarded inside `transporter`, spawning them in a neat
+    /// passable ring around the vehicle (starting behind the rear boarding ramp) with preserved
+    /// health and fire stance.
+    pub fn unload_transport(&mut self, transporter: Entity) -> Vec<Entity> {
+        if !self.has_transport_passengers(transporter)
+            || self.healths.get(transporter).is_some_and(|h| h.current <= 0)
+        {
+            return Vec::new();
+        }
+        let Some(&tp_pos) = self.positions.get(transporter) else {
+            return Vec::new();
+        };
+        let Some(owner) = self.owners.get(transporter).map(|o| o.0) else {
+            return Vec::new();
+        };
+        let Some(cargo) = self.transport_cargo.remove(transporter) else {
+            return Vec::new();
+        };
+
+        let tp_r = self
+            .radii
+            .get(transporter)
+            .map_or(UnitKind::Transporter.def().radius, |r| r.0);
+        let soldier_r = UnitKind::Soldier.def().radius;
+        // Start unloading behind the Transporter's rear ramp (`-forward = (-sin(yaw), -cos(yaw))`), fanning symmetrically.
+        let rear_angle = self
+            .facings
+            .get(transporter)
+            .map(|f| (-f.0.cos()).atan2(-f.0.sin()))
+            .unwrap_or(std::f32::consts::PI);
+
+        // Two concentric rings of candidate unload slots (8 inner + 12 outer = 20 candidates for up to 12 Soldiers).
+        let rings = [
+            (8usize, tp_r + soldier_r + 0.18),
+            (12usize, tp_r + soldier_r + 0.85),
+        ];
+        let mut slots: Vec<Position> = Vec::with_capacity(20);
+        for (count, radius) in rings {
+            for i in 0..count {
+                // Alternate left/right around rear_angle: 0, +1, -1, +2, -2, ...
+                let step = if i == 0 {
+                    0.0
+                } else {
+                    let k = ((i + 1) / 2) as f32;
+                    if i % 2 == 1 { k } else { -k }
+                };
+                let angle = rear_angle + step * (std::f32::consts::TAU / count as f32);
+                let cand = self.map.clamp(
+                    Position {
+                        x: tp_pos.x + angle.cos() * radius,
+                        z: tp_pos.z + angle.sin() * radius,
+                    },
+                    soldier_r,
+                );
+                if self.map.is_passable(cand) {
+                    slots.push(cand);
+                }
+            }
+        }
+        let fallback = self
+            .map
+            .nearest_passable(self.map.clamp(tp_pos, soldier_r))
+            .unwrap_or(tp_pos);
+
+        let mut spawned = Vec::with_capacity(cargo.passengers.len());
+        for (idx, p) in cargo.passengers.into_iter().enumerate() {
+            let pos = if slots.is_empty() {
+                fallback
+            } else {
+                slots[idx % slots.len()]
+            };
+            let soldier = self.spawn_unit(UnitKind::Soldier, pos, owner);
+            if let Some(h) = self.healths.get_mut(soldier) {
+                h.max = p.max_hp.max(1);
+                h.current = p.hp.clamp(1, h.max);
+            }
+            if let Some(w) = self.weapons.get_mut(soldier) {
+                w.auto_attack = p.auto_attack;
+            }
+            spawned.push(soldier);
+        }
+        spawned
     }
 
     /// True if `e` has movement speed and is not currently anchoring or anchored to the ground.
@@ -920,12 +1101,12 @@ impl Sim {
         world.add_credits(0, STARTING_CREDITS);
         world.add_credits(1, STARTING_CREDITS);
 
-        // Player (owner 0): all 7 kinds (3 Scouts, 2 Soldiers, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery, 1 Rocket Launcher)
+        // Player (owner 0): all 7 kinds (3 Scouts, 2 Soldiers, 1 Transporter, 2 Light Tanks, 1 Heavy Tank, 1 Artillery, 1 Rocket Launcher)
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
         world.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -4.5 }, 0);
-        world.spawn_unit(UnitKind::MediumTank, Position { x: -8.5, z: -7.5 }, 0);
-        world.spawn_unit(UnitKind::MediumTank, Position { x: -8.5, z: -5.5 }, 0);
+        world.spawn_unit(UnitKind::Transporter, Position { x: -8.5, z: -7.5 }, 0);
+        world.spawn_unit(UnitKind::LightTank, Position { x: -8.5, z: -5.5 }, 0);
         world.spawn_unit(UnitKind::Soldier, Position { x: -6.5, z: -9.5 }, 0);
         world.spawn_unit(UnitKind::Soldier, Position { x: -6.5, z: -7.5 }, 0);
         world.spawn_unit(UnitKind::LightTank, Position { x: -6.5, z: -5.5 }, 0);
@@ -933,11 +1114,11 @@ impl Sim {
         world.spawn_unit(UnitKind::Artillery, Position { x: -12.5, z: -7.5 }, 0);
         world.spawn_unit(UnitKind::RocketLauncher, Position { x: -12.5, z: -5.5 }, 0);
 
-        // Enemy (owner 1): 2 Scouts, 1 Light Tank, 2 Medium Tanks, 1 Heavy Tank, 1 Artillery, 1 Rocket Launcher
+        // Enemy (owner 1): 2 Scouts, 2 Light Tanks, 1 Transporter, 1 Heavy Tank, 1 Artillery, 1 Rocket Launcher
         world.spawn_unit(UnitKind::Scout, Position { x: 12.5, z: 6.5 }, 1);
         world.spawn_unit(UnitKind::Scout, Position { x: 14.5, z: 6.5 }, 1);
-        world.spawn_unit(UnitKind::MediumTank, Position { x: 12.5, z: 8.5 }, 1);
-        world.spawn_unit(UnitKind::MediumTank, Position { x: 14.5, z: 8.5 }, 1);
+        world.spawn_unit(UnitKind::Transporter, Position { x: 12.5, z: 8.5 }, 1);
+        world.spawn_unit(UnitKind::LightTank, Position { x: 14.5, z: 8.5 }, 1);
         world.spawn_unit(UnitKind::LightTank, Position { x: 13.5, z: 7.5 }, 1);
         world.spawn_unit(UnitKind::HeavyTank, Position { x: 13.5, z: 9.5 }, 1);
         world.spawn_unit(UnitKind::Artillery, Position { x: 15.5, z: 8.5 }, 1);
@@ -977,8 +1158,8 @@ impl Sim {
     }
 }
 
-/// Advances Soldiers with an active `MountTarget`: tracks the target Scout as it moves and
-/// boards it once within range. Cancels cleanly if the Scout dies or is mounted by someone else.
+/// Advances Soldiers with an active `MountTarget`: tracks the target Scout or Transporter as it moves
+/// and boards it once within range. Cancels cleanly if the vehicle dies or fills up.
 fn update_mounting(w: &mut World) {
     let mut orders: Vec<(Entity, Entity)> = w
         .mount_targets
@@ -987,28 +1168,38 @@ fn update_mounting(w: &mut World) {
         .collect();
     orders.sort_by_key(|(s, _)| s.index);
 
-    for (soldier, scout) in orders {
-        if !w.can_mount_scout(soldier, scout) {
+    for (soldier, vehicle) in orders {
+        if !w.can_board_vehicle(soldier, vehicle) {
             w.mount_targets.remove(soldier);
             w.move_targets.remove(soldier);
             w.paths.remove(soldier);
             continue;
         }
-        let (Some(&s_pos), Some(&v_pos)) = (w.positions.get(soldier), w.positions.get(scout)) else {
+        let (Some(&s_pos), Some(&v_pos)) = (w.positions.get(soldier), w.positions.get(vehicle)) else {
             w.mount_targets.remove(soldier);
             continue;
         };
         let s_r = w.radii.get(soldier).map_or(UnitKind::Soldier.def().radius, |r| r.0);
-        let v_r = w.radii.get(scout).map_or(UnitKind::Scout.def().radius, |r| r.0);
+        let v_r = w.radii.get(vehicle).map_or(MAX_UNIT_RADIUS, |r| r.0);
         let board_range = s_r + v_r + 0.5;
         let dx = v_pos.x - s_pos.x;
         let dz = v_pos.z - s_pos.z;
         if dx * dx + dz * dz <= board_range * board_range {
-            w.mount_soldier_into_scout(soldier, scout);
+            match w.kinds.get(vehicle) {
+                Some(UnitKind::Scout) => {
+                    w.mount_soldier_into_scout(soldier, vehicle);
+                }
+                Some(UnitKind::Transporter) => {
+                    w.board_soldier_into_transport(soldier, vehicle);
+                }
+                _ => {
+                    w.mount_targets.remove(soldier);
+                }
+            }
             continue;
         }
 
-        // Keep chasing the Scout; repath only when the target has shifted noticeably.
+        // Keep chasing the vehicle; repath only when the target has shifted noticeably.
         let needs_repath = match w.move_targets.get(soldier) {
             None => true,
             Some(mt) => {
@@ -1158,8 +1349,8 @@ mod tests {
     #[test]
     fn spawn_assembles_all_components() {
         let mut w = World::new();
-        let e = w.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 1);
-        let def = UnitKind::MediumTank.def();
+        let e = w.spawn_unit(UnitKind::LightTank, Position { x: -10.5, z: -8.5 }, 1);
+        let def = UnitKind::LightTank.def();
 
         assert!(w.entities.is_alive(e));
         assert!(w.positions.get(e).is_some());
@@ -1170,12 +1361,19 @@ mod tests {
         assert!(w.weapons.get(e).is_some());
         assert_eq!(w.speeds.get(e).unwrap().0, def.speed);
         assert_eq!(w.owners.get(e).unwrap().0, 1);
-        assert_eq!(*w.kinds.get(e).unwrap(), UnitKind::MediumTank);
+        assert_eq!(*w.kinds.get(e).unwrap(), UnitKind::LightTank);
         assert_eq!(
             *w.healths.get(e).unwrap(),
             Health { current: def.max_hp, max: def.max_hp }
         );
         assert_eq!(w.radii.get(e).unwrap().0, def.radius);
+
+        // Transporter turns like a vehicle, spawns unarmed, and starts with 0 passengers
+        let tp = w.spawn_unit(UnitKind::Transporter, Position { x: -8.5, z: -8.5 }, 0);
+        assert!(w.facings.get(tp).is_some());
+        assert_eq!(w.turn_speeds.get(tp).unwrap().0, UnitKind::Transporter.def().turn_speed.unwrap());
+        assert!(w.weapons.get(tp).is_none(), "Transporter should spawn unarmed");
+        assert_eq!(w.transport_passenger_count(tp), 0);
 
         // Agile units (Scout, Soldier) do not get facing/turn components; Scouts spawn unarmed until mounted
         let scout = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
@@ -1250,11 +1448,104 @@ mod tests {
     }
 
     #[test]
+    fn transporter_boards_up_to_12_soldiers_and_unloads_preserving_hp_and_stance() {
+        let mut sim = Sim::new();
+        sim.world.map = map::generate::test_map();
+        let all: Vec<Entity> = sim.world.positions.iter().map(|(e, _)| e).collect();
+        for e in all {
+            sim.world.despawn(e);
+        }
+
+        let tp = sim.world.spawn_unit(UnitKind::Transporter, Position { x: -4.0, z: -8.0 }, 0);
+        // Spawn 14 allied Soldiers nearby + 1 enemy Soldier (which must be rejected)
+        let mut soldiers = Vec::new();
+        for i in 0..14 {
+            let col = (i % 5) as f32;
+            let row = (i / 5) as f32;
+            let s = sim.world.spawn_unit(
+                UnitKind::Soldier,
+                Position { x: -8.0 - col * 0.9, z: -9.5 + row * 1.1 },
+                0,
+            );
+            sim.world.healths.get_mut(s).unwrap().current = 40 + (i as i32) * 4;
+            sim.world.weapons.get_mut(s).unwrap().auto_attack = i % 2 == 0;
+            soldiers.push(s);
+        }
+        let enemy_soldier = sim.world.spawn_unit(UnitKind::Soldier, Position { x: -3.5, z: -8.0 }, 1);
+        assert!(!sim.world.can_board_transport(enemy_soldier, tp));
+        assert!(!sim.world.board_soldier_into_transport(enemy_soldier, tp));
+        sim.world.despawn(enemy_soldier);
+
+        // Order all 14 Soldiers to board the Transporter; first 12 board, remaining 2 cancel cleanly
+        sim.push_command(Command::MountScout { units: soldiers.clone(), scout: tp });
+        for _ in 0..240 {
+            sim.tick();
+            if sim.world.transport_passenger_count(tp) == TRANSPORTER_CAPACITY {
+                break;
+            }
+        }
+        // One extra tick so the 2 overflow Soldiers cancel their obsolete mount targets
+        sim.tick();
+
+        assert_eq!(sim.world.transport_passenger_count(tp), 12, "Transporter must board 12 Soldiers");
+        let still_on_foot: Vec<Entity> = soldiers
+            .iter()
+            .copied()
+            .filter(|&s| sim.world.entities.is_alive(s))
+            .collect();
+        assert_eq!(still_on_foot.len(), 2, "2 overflow Soldiers should remain outside");
+        for &s in &still_on_foot {
+            assert!(sim.world.mount_targets.get(s).is_none(), "overflow Soldier mount order should cancel");
+            assert!(!sim.world.can_board_transport(s, tp), "13th Soldier must not board full Transporter");
+        }
+
+        // Unload all 12 Soldiers via DismountScout command
+        let expected_cargo = sim.world.transport_cargo.get(tp).unwrap().passengers.clone();
+        sim.push_command(Command::DismountScout { units: vec![tp] });
+        sim.tick();
+
+        assert_eq!(sim.world.transport_passenger_count(tp), 0);
+        let unloaded: Vec<Entity> = sim
+            .world
+            .kinds
+            .iter()
+            .filter(|&(e, &k)| k == UnitKind::Soldier && !still_on_foot.contains(&e))
+            .map(|(e, _)| e)
+            .collect();
+        assert_eq!(unloaded.len(), 12, "all 12 Soldiers should unload onto the map");
+
+        let mut unloaded_pairs: Vec<(i32, bool)> = unloaded
+            .iter()
+            .map(|&e| {
+                (
+                    sim.world.healths.get(e).unwrap().current,
+                    sim.world.weapons.get(e).unwrap().auto_attack,
+                )
+            })
+            .collect();
+        let mut expected_pairs: Vec<(i32, bool)> = expected_cargo
+            .iter()
+            .map(|p| (p.hp, p.auto_attack))
+            .collect();
+        unloaded_pairs.sort();
+        expected_pairs.sort();
+        assert_eq!(unloaded_pairs, expected_pairs, "unloaded Soldiers must retain HP and auto-attack");
+
+        let tp_pos = *sim.world.positions.get(tp).unwrap();
+        for &u in &unloaded {
+            let p = *sim.world.positions.get(u).unwrap();
+            assert!(sim.world.map.is_passable(p), "unloaded Soldier must stand on passable terrain");
+            let d = (p.x - tp_pos.x).hypot(p.z - tp_pos.z);
+            assert!(d > 0.3 && d < 3.0, "unloaded Soldier should spawn near Transporter (dist={d})");
+        }
+    }
+
+    #[test]
     fn cleanup_removes_only_dead_units() {
         let mut w = World::new();
         let a = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -8.5 }, 0);
         let b = w.spawn_unit(UnitKind::Scout, Position { x: -10.5, z: -6.5 }, 0);
-        let c = w.spawn_unit(UnitKind::MediumTank, Position { x: -8.5, z: -7.5 }, 0);
+        let c = w.spawn_unit(UnitKind::Transporter, Position { x: -8.5, z: -7.5 }, 0);
 
         w.healths.get_mut(b).unwrap().current = 0;
         cleanup::cleanup(&mut w);
@@ -1267,7 +1558,9 @@ mod tests {
     #[test]
     fn cleanup_leaves_no_ghost_components() {
         let mut w = World::new();
-        let e = w.spawn_unit(UnitKind::MediumTank, Position { x: -10.5, z: -8.5 }, 0);
+        let e = w.spawn_unit(UnitKind::Transporter, Position { x: -10.5, z: -8.5 }, 0);
+        let passenger = w.spawn_unit(UnitKind::Soldier, Position { x: -10.5, z: -8.5 }, 0);
+        assert!(w.board_soldier_into_transport(passenger, e));
         w.move_targets.insert(e, MoveTarget(Position { x: -8.5, z: -8.5 }));
         w.attack_targets.insert(e, AttackTarget::Ground(Position { x: -8.5, z: -8.5 }));
         w.move_queues.insert(e, MoveQueue(std::collections::VecDeque::from([Position { x: -6.5, z: -8.5 }])));
@@ -1284,6 +1577,7 @@ mod tests {
         assert!(w.prev_facings.get(e).is_none());
         assert!(w.turn_speeds.get(e).is_none());
         assert!(w.weapons.get(e).is_none());
+        assert!(w.transport_cargo.get(e).is_none());
         assert!(w.attack_targets.get(e).is_none());
         assert!(w.move_targets.get(e).is_none());
         assert!(w.move_queues.get(e).is_none());
@@ -1302,7 +1596,7 @@ mod tests {
         w.healths.get_mut(old).unwrap().current = 0;
         cleanup::cleanup(&mut w);
 
-        let reused = w.spawn_unit(UnitKind::MediumTank, Position { x: -8.5, z: -7.5 }, 1);
+        let reused = w.spawn_unit(UnitKind::Transporter, Position { x: -8.5, z: -7.5 }, 1);
         assert_eq!(reused.index, old.index);
         assert_ne!(reused.generation, old.generation);
 
@@ -1312,7 +1606,7 @@ mod tests {
         assert!(w.kinds.get(old).is_none());
 
         assert!(w.entities.is_alive(reused));
-        assert_eq!(*w.kinds.get(reused).unwrap(), UnitKind::MediumTank);
+        assert_eq!(*w.kinds.get(reused).unwrap(), UnitKind::Transporter);
     }
 
     #[test]
@@ -1331,8 +1625,8 @@ mod tests {
     }
 
     #[test]
-    fn tanks_rotate_toward_movement_direction_and_pivot_before_reversing() {
-        for kind in [UnitKind::LightTank, UnitKind::MediumTank, UnitKind::HeavyTank] {
+    fn vehicles_rotate_toward_movement_direction_and_pivot_before_reversing() {
+        for kind in [UnitKind::LightTank, UnitKind::Transporter, UnitKind::HeavyTank] {
             let mut sim = Sim {
                 world: World::new(),
                 tick_count: 0,

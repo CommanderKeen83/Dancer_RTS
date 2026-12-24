@@ -364,7 +364,7 @@ mod tests {
     fn set_formation_arranges_units_into_wedge_with_strongest_at_tip() {
         let mut sim = empty_sim();
         let scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -12.0, z: -9.0 }, 0);
-        let med = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -8.0, z: -7.0 }, 0);
+        let med = sim.world.spawn_unit(UnitKind::Transporter, Position { x: -8.0, z: -7.0 }, 0);
         let heavy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -11.0, z: -5.0 }, 0);
 
         sim.push_command(Command::SetFormation {
@@ -436,7 +436,7 @@ mod tests {
         let a = sim.world.spawn_unit(UnitKind::Scout, Position { x: -11.0, z: -10.0 }, 0);
         let b = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -11.0, z: -8.5 }, 0);
         let c = sim.world.spawn_unit(UnitKind::Scout, Position { x: -11.0, z: -7.0 }, 0);
-        let d = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -11.0, z: -5.5 }, 0);
+        let d = sim.world.spawn_unit(UnitKind::Transporter, Position { x: -11.0, z: -5.5 }, 0);
 
         sim.push_command(Command::SetFormation {
             units: vec![a, b, c, d],
@@ -685,7 +685,7 @@ mod tests {
     fn tanks_in_formation_face_march_direction_and_align_on_arrival() {
         let mut sim = empty_sim();
         let light = sim.world.spawn_unit(UnitKind::LightTank, Position { x: -11.0, z: -9.0 }, 0);
-        let med = sim.world.spawn_unit(UnitKind::MediumTank, Position { x: -9.5, z: -9.0 }, 0);
+        let med = sim.world.spawn_unit(UnitKind::Transporter, Position { x: -9.5, z: -9.0 }, 0);
         let heavy = sim.world.spawn_unit(UnitKind::HeavyTank, Position { x: -8.0, z: -9.0 }, 0);
         let units = vec![light, med, heavy];
 

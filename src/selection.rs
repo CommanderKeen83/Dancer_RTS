@@ -437,17 +437,17 @@ mod tests {
         let mut w = World::new();
         let p = Position { x: -10.0, z: -8.0 };
         let s = w.spawn_unit(UnitKind::Scout, p, 0);
-        let t = w.spawn_unit(UnitKind::MediumTank, p, 0);
+        let t = w.spawn_unit(UnitKind::Transporter, p, 0);
 
         let mut sel = Selection::new();
         sel.selected.insert(s);
         sel.selected.insert(t);
 
-        sel.narrow_to(&w, EntityKind::Unit(UnitKind::MediumTank), 0);
+        sel.narrow_to(&w, EntityKind::Unit(UnitKind::Transporter), 0);
         assert!(sel.contains(t) && !sel.contains(s));
 
         sel.selected.insert(s);
-        sel.remove_group(&w, EntityKind::Unit(UnitKind::MediumTank), 0);
+        sel.remove_group(&w, EntityKind::Unit(UnitKind::Transporter), 0);
         assert!(sel.contains(s) && !sel.contains(t));
     }
 
@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn pick_enemy_at_hits_enemy_and_ignores_friendly_unit() {
         let mut w = flat_world();
-        let friendly = w.spawn_unit(UnitKind::MediumTank, Position { x: -2.0, z: 0.0 }, LOCAL_PLAYER);
+        let friendly = w.spawn_unit(UnitKind::Transporter, Position { x: -2.0, z: 0.0 }, LOCAL_PLAYER);
         let enemy = w.spawn_unit(UnitKind::HeavyTank, Position { x: 2.0, z: 0.0 }, 1);
         let mut cam = GameCamera::new();
         cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);

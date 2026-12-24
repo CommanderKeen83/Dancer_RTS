@@ -736,7 +736,7 @@ mod tests {
         );
         // Unit inside the outer cyan Armistice Zone, OUTSIDE the yellow Export Zone ring -> must NOT be collected
         let armistice_only = sim.world.spawn_unit(
-            UnitKind::MediumTank,
+            UnitKind::Transporter,
             Position { x: zone.center.x - 5.0, z: zone.center.z },
             0,
         );

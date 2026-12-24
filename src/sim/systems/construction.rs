@@ -573,7 +573,7 @@ mod tests {
             .expect("barracks spawns soldier");
         let tank = sim
             .world
-            .spawn_produced_unit(factory, UnitKind::MediumTank)
+            .spawn_produced_unit(factory, UnitKind::Transporter)
             .expect("factory spawns medium tank");
 
         assert!(sim.world.move_targets.get(soldier).is_some());
@@ -678,7 +678,7 @@ mod tests {
 
         // Factory builds Light/Medium/Heavy Tanks and Rocket Launchers; rejects infantry
         assert!(sim.world.can_queue_unit(factory, UnitKind::LightTank));
-        assert!(sim.world.can_queue_unit(factory, UnitKind::MediumTank));
+        assert!(sim.world.can_queue_unit(factory, UnitKind::Transporter));
         assert!(sim.world.can_queue_unit(factory, UnitKind::HeavyTank));
         assert!(sim.world.can_queue_unit(factory, UnitKind::RocketLauncher));
         assert!(!sim.world.can_queue_unit(factory, UnitKind::Soldier));

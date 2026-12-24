@@ -98,7 +98,7 @@ mod tests {
     fn enemies_are_hidden_in_black_and_grey_fog_and_visible_in_sight_range() {
         let mut sim = empty_sim();
         let enemy_pos = Position { x: 10.5, z: -20.5 };
-        let enemy = sim.world.spawn_unit(UnitKind::MediumTank, enemy_pos, 1);
+        let enemy = sim.world.spawn_unit(UnitKind::Transporter, enemy_pos, 1);
 
         // 1. Enemy alone in unexplored black fog -> NOT visible to local player
         assert_eq!(sim.world.fog.state_at(LOCAL_PLAYER, &sim.world.map, enemy_pos), FogState::Unexplored);
@@ -168,7 +168,7 @@ mod tests {
         // Valley directly behind the mountain to the east (tile (51, 24), ~18.5 units away < 22.0)
         // MUST remain obscured and hide an enemy tank standing there!
         let east_behind = sim.world.map.tile_center(TileCoord { x: 51, z: 24 });
-        let enemy = sim.world.spawn_unit(UnitKind::MediumTank, east_behind, 1);
+        let enemy = sim.world.spawn_unit(UnitKind::Transporter, east_behind, 1);
         update_fog(&mut sim.world);
 
         assert_eq!(

@@ -14,13 +14,14 @@ const ARTILLERY_PATH: &str = "assets/Artillery_blocky.glb";
 const ROCKET_LAUNCHER_PATH: &str = "assets/Rocket Launcher_blocky.glb";
 const SOLDIER_PATH: &str = "assets/Soldier_blocky.glb";
 const SCOUT_PATH: &str = "assets/Scout_blocky.glb";
+const TRANSPORTER_PATH: &str = "assets/Transporter_blocky.glb";
 
 /// Uniform scale applied to `assets/Light Tank_blocky.glb` (matches Heavy Tank's 0.30 voxel scale
 /// so hull width ~0.71 world units aligns with `UnitKind::LightTank`'s `0.45` collision radius).
 pub const LIGHT_TANK_SCALE: f32 = 0.30;
 
 /// Uniform scale applied to `assets/Heavy Tank_blocky.glb` so its hull width (~1.05 world units)
-/// matches `UnitKind::HeavyTank`'s `0.5` collision radius and stands imposingly above MediumTank.
+/// matches `UnitKind::HeavyTank`'s `0.5` collision radius and stands imposingly above lighter vehicles.
 pub const HEAVY_TANK_SCALE: f32 = 0.30;
 
 /// Uniform scale applied to `assets/Artillery_blocky.glb` so its hull width (~1.02 world units)
@@ -39,6 +40,11 @@ pub const SOLDIER_SCALE: f32 = 0.27;
 /// ~1.02 long, ~0.42 roof / ~0.64 mounted gunner) fits `UnitKind::Scout`'s `0.35` collision radius
 /// and reads as a nimble 4x4 lighter than the Light Tank.
 pub const SCOUT_SCALE: f32 = 0.25;
+
+/// Uniform scale applied to `assets/Transporter_blocky.glb` so the 8x8 armored troop carrier
+/// (~0.80 wide, ~1.40 long, ~0.68 roof / ~0.82 antenna) fits `UnitKind::Transporter`'s `0.5`
+/// collision radius cleanly while reading as a chunky 12-soldier wheeled APC.
+pub const TRANSPORTER_SCALE: f32 = 0.28;
 
 /// Directional-lit vertex shader for 3D unit models.
 /// Transforms normals into world space via `matModel` so lighting stays aligned with the terrain
@@ -282,6 +288,27 @@ pub struct ScoutMeshSet {
     pub muzzle_flash_pivot: [f32; 3],
     pub muzzle_flash_scale_keys: Vec<(f32, [f32; 3])>,
     pub muzzle_flash: MeshBuckets,
+}
+
+/// CPU geometry + axle pivot point (scaled, ground-aligned) for one spinning axle of the 8x8 Transporter.
+#[derive(Debug)]
+pub struct TransporterAxleData {
+    #[allow(dead_code)]
+    pub name: String,
+    pub pivot: [f32; 3],
+    pub meshes: MeshBuckets,
+}
+
+/// Parsed and scaled CPU geometry for `Transporter_blocky.glb` (armored 8x8 troop hull + 4 spinning axles).
+#[derive(Debug)]
+pub struct TransporterMeshSet {
+    pub body: MeshBuckets,
+    pub axles: Vec<TransporterAxleData>,
+    pub wheel_radius: f32,
+    #[allow(dead_code)]
+    pub bounds_min: [f32; 3],
+    #[allow(dead_code)]
+    pub bounds_max: [f32; 3],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -597,6 +624,202 @@ pub fn parse_light_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
         LIGHT_TANK_SCALE,
         &["LightTank_MainGun"],
     )
+}
+
+/// Parses `Transporter_blocky.glb` into a ground-aligned armored 8x8 body plus 4 spinning wheel
+/// axles (`Transporter_Axle_1..=4`) stored in axle-pivot-local coordinates.
+pub fn parse_transporter_glb(bytes: &[u8]) -> Result<TransporterMeshSet, String> {
+    let (root, bin) = unpack_glb(bytes)?;
+    let nodes = root.get("nodes").and_then(Json::as_arr).ok_or("GLB missing nodes")?;
+    let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("GLB missing meshes")?;
+    let accessors = root
+        .get("accessors")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing accessors")?;
+    let buffer_views = root
+        .get("bufferViews")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing bufferViews")?;
+    let materials = root
+        .get("materials")
+        .and_then(Json::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let root_indices: Vec<usize> = if let Some(idx) = nodes
+        .iter()
+        .position(|n| n.get("name").and_then(Json::as_str) == Some("Transporter_Root"))
+    {
+        vec![idx]
+    } else {
+        scene_non_diorama_roots(&root, nodes)?
+    };
+
+    struct Collector {
+        body: MeshBuckets,
+        axles: Vec<TransporterAxleData>,
+    }
+    let mut col = Collector {
+        body: MeshBuckets::default(),
+        axles: Vec::new(),
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_node(
+        node_idx: usize,
+        rel_mat: Mat4,
+        axle_idx: Option<usize>,
+        nodes: &[Json],
+        meshes: &[Json],
+        accessors: &[Json],
+        buffer_views: &[Json],
+        materials: &[Json],
+        bin: &[u8],
+        col: &mut Collector,
+    ) -> Result<(), String> {
+        let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
+        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+        if name.to_ascii_lowercase().contains("diorama") {
+            return Ok(());
+        }
+
+        let (next_axle, next_mat) = if axle_idx.is_none() && name.starts_with("Transporter_Axle_") {
+            let m = mat4_mul(rel_mat, node_transform(node, false));
+            let pivot = [m[0][3], m[1][3], m[2][3]];
+            let idx = col.axles.len();
+            col.axles.push(TransporterAxleData {
+                name: name.to_string(),
+                pivot,
+                meshes: MeshBuckets::default(),
+            });
+            (Some(idx), MAT4_IDENTITY)
+        } else {
+            (axle_idx, mat4_mul(rel_mat, node_transform(node, false)))
+        };
+
+        let normal_mat = normal_matrix_3x3(next_mat);
+        if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+            let target = match next_axle {
+                Some(i) => &mut col.axles[i].meshes,
+                None => &mut col.body,
+            };
+            append_mesh_to_buckets(
+                meshes,
+                mesh_idx,
+                next_mat,
+                normal_mat,
+                accessors,
+                buffer_views,
+                materials,
+                bin,
+                target,
+                None,
+            )?;
+        }
+
+        if let Some(children) = node.get("children").and_then(Json::as_arr) {
+            for child in children {
+                if let Some(ci) = child.as_usize() {
+                    visit_node(
+                        ci,
+                        next_mat,
+                        next_axle,
+                        nodes,
+                        meshes,
+                        accessors,
+                        buffer_views,
+                        materials,
+                        bin,
+                        col,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for ri in root_indices {
+        visit_node(
+            ri,
+            MAT4_IDENTITY,
+            None,
+            nodes,
+            meshes,
+            accessors,
+            buffer_views,
+            materials,
+            bin,
+            &mut col,
+        )?;
+    }
+
+    // Compute raw vertical minimum across body and all 4 axles so tires sit flush on Y = 0.
+    let mut raw_min_y = f32::INFINITY;
+    for batch in col.body.all_batches() {
+        for v in &batch.vertices {
+            raw_min_y = raw_min_y.min(v[1]);
+        }
+    }
+    for axle in &col.axles {
+        for batch in axle.meshes.all_batches() {
+            for v in &batch.vertices {
+                raw_min_y = raw_min_y.min(axle.pivot[1] + v[1]);
+            }
+        }
+    }
+    if !raw_min_y.is_finite() {
+        return Err("Transporter GLB produced no vertices".into());
+    }
+
+    let mut bounds_min = [f32::INFINITY; 3];
+    let mut bounds_max = [f32::NEG_INFINITY; 3];
+    let mut include_bound = |p: [f32; 3]| {
+        for axis in 0..3 {
+            bounds_min[axis] = bounds_min[axis].min(p[axis]);
+            bounds_max[axis] = bounds_max[axis].max(p[axis]);
+        }
+    };
+
+    for batch in col.body.all_batches_mut() {
+        for v in &mut batch.vertices {
+            v[0] *= TRANSPORTER_SCALE;
+            v[1] = (v[1] - raw_min_y) * TRANSPORTER_SCALE;
+            v[2] *= TRANSPORTER_SCALE;
+            include_bound(*v);
+        }
+    }
+
+    let mut wheel_radius = 0.12_f32;
+    for axle in &mut col.axles {
+        axle.pivot = [
+            axle.pivot[0] * TRANSPORTER_SCALE,
+            (axle.pivot[1] - raw_min_y) * TRANSPORTER_SCALE,
+            axle.pivot[2] * TRANSPORTER_SCALE,
+        ];
+        if axle.pivot[1] > 0.02 {
+            wheel_radius = axle.pivot[1];
+        }
+        for batch in axle.meshes.all_batches_mut() {
+            for v in &mut batch.vertices {
+                v[0] *= TRANSPORTER_SCALE;
+                v[1] *= TRANSPORTER_SCALE;
+                v[2] *= TRANSPORTER_SCALE;
+                include_bound([
+                    axle.pivot[0] + v[0],
+                    axle.pivot[1] + v[1],
+                    axle.pivot[2] + v[2],
+                ]);
+            }
+        }
+    }
+
+    Ok(TransporterMeshSet {
+        body: col.body,
+        axles: col.axles,
+        wheel_radius,
+        bounds_min,
+        bounds_max,
+    })
 }
 
 /// Parses `Rocket Launcher_blocky.glb` into the static 6-wheel truck + 12-tube launcher pod plus
@@ -2459,6 +2682,32 @@ struct ScoutVisualState {
     last_pos: (f32, f32),
 }
 
+struct TransporterAxle {
+    pivot: [f32; 3],
+    models: ModelGroup,
+}
+
+struct TransporterModel {
+    body: ModelGroup,
+    axles: Vec<TransporterAxle>,
+    wheel_radius: f32,
+}
+
+impl TransporterModel {
+    fn restore_default_shader(&mut self, default_shader: ffi::Shader) {
+        self.body.restore_default_shader(default_shader);
+        for axle in &mut self.axles {
+            axle.models.restore_default_shader(default_shader);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TransporterVisualState {
+    wheel_angle: f32,
+    last_pos: (f32, f32),
+}
+
 fn darken_armor(color: Color) -> Color {
     Color::new(
         color.r / 2 + color.r / 4,
@@ -2489,6 +2738,8 @@ pub struct UnitModels {
     soldier_states: HashMap<Entity, SoldierVisualState>,
     scout: ScoutModel,
     scout_states: HashMap<Entity, ScoutVisualState>,
+    transporter: TransporterModel,
+    transporter_states: HashMap<Entity, TransporterVisualState>,
     default_shader: Option<ffi::Shader>,
     // Declared after models so Drop can restore `default_shader` before models unload
     // and then drop `_lit_shader` cleanly once.
@@ -2526,6 +2777,11 @@ impl UnitModels {
             .unwrap_or_else(|e| panic!("failed to read {SCOUT_PATH}: {e}"));
         let scout_set = parse_scout_glb(&scout_bytes)
             .unwrap_or_else(|e| panic!("failed to parse {SCOUT_PATH}: {e}"));
+
+        let transporter_bytes = std::fs::read(TRANSPORTER_PATH)
+            .unwrap_or_else(|e| panic!("failed to read {TRANSPORTER_PATH}: {e}"));
+        let transporter_set = parse_transporter_glb(&transporter_bytes)
+            .unwrap_or_else(|e| panic!("failed to parse {TRANSPORTER_PATH}: {e}"));
 
         let lit_shader = rl
             .load_shader_from_memory(
@@ -2648,6 +2904,30 @@ impl UnitModels {
                 &mut default_shader,
             ),
         };
+        let transporter = TransporterModel {
+            body: ModelGroup::upload(
+                rl,
+                thread,
+                &transporter_set.body,
+                lit_shader.as_ref(),
+                &mut default_shader,
+            ),
+            axles: transporter_set
+                .axles
+                .into_iter()
+                .map(|a| TransporterAxle {
+                    pivot: a.pivot,
+                    models: ModelGroup::upload(
+                        rl,
+                        thread,
+                        &a.meshes,
+                        lit_shader.as_ref(),
+                        &mut default_shader,
+                    ),
+                })
+                .collect(),
+            wheel_radius: transporter_set.wheel_radius,
+        };
 
         Self {
             light_tank,
@@ -2661,6 +2941,8 @@ impl UnitModels {
             soldier_states: HashMap::new(),
             scout,
             scout_states: HashMap::new(),
+            transporter,
+            transporter_states: HashMap::new(),
             default_shader,
             _lit_shader: lit_shader,
         }
@@ -2838,6 +3120,47 @@ impl UnitModels {
             .map_or((0.0, 0.0, 0.0, 0.0), |s| {
                 (s.hull_yaw, s.wheel_angle, s.turret_local_yaw, s.mount_progress)
             })
+    }
+
+    /// Updates distance-driven 8x8 wheel spin angles for all living Transporters.
+    /// Must be called once per frame before `draw_units`.
+    pub fn update_transporter_anims(&mut self, world: &World, dt: f32) {
+        self.transporter_states.retain(|&e, _| {
+            world.entities.is_alive(e) && world.kinds.get(e) == Some(&UnitKind::Transporter)
+        });
+
+        let wheel_radius = self.transporter.wheel_radius.max(0.02);
+
+        for (e, &pos) in world.positions.iter() {
+            if world.kinds.get(e) != Some(&UnitKind::Transporter) {
+                continue;
+            }
+            let prev_tick = world.prev_positions.get(e).map_or(pos, |p| p.0);
+            let tick_dist = (pos.x - prev_tick.x).hypot(pos.z - prev_tick.z);
+
+            let state = self.transporter_states.entry(e).or_insert(TransporterVisualState {
+                wheel_angle: 0.0,
+                last_pos: (pos.x, pos.z),
+            });
+
+            let frame_dist = (pos.x - state.last_pos.0).hypot(pos.z - state.last_pos.1);
+            state.last_pos = (pos.x, pos.z);
+
+            if tick_dist > 1e-3 || frame_dist > 1e-4 {
+                let travel = if frame_dist > 1e-5 {
+                    frame_dist
+                } else {
+                    tick_dist * crate::config::TICK_RATE * dt
+                };
+                state.wheel_angle = (state.wheel_angle + travel / wheel_radius)
+                    .rem_euclid(std::f32::consts::TAU);
+            }
+        }
+    }
+
+    /// Returns the current wheel spin angle (radians around local `+X`) for a Transporter entity.
+    pub fn transporter_wheel_angle(&self, e: Entity) -> f32 {
+        self.transporter_states.get(&e).map_or(0.0, |s| s.wheel_angle)
     }
 
     pub fn draw_light_tank(
@@ -3062,6 +3385,31 @@ impl UnitModels {
             );
         }
     }
+
+    /// Draws the 8x8 Military Transport Vehicle with all 4 wheel axles spinning by `wheel_angle`.
+    pub fn draw_transporter(
+        &self,
+        d3: &mut impl RaylibDraw3D,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+        wheel_angle: f32,
+    ) {
+        self.transporter.body.draw(d3, ground, yaw, color, selected);
+        let half_w = wheel_angle * 0.5;
+        let q_wheel = [half_w.sin(), 0.0, 0.0, half_w.cos()];
+        for axle in &self.transporter.axles {
+            let local_mat = pivot_local_matrix(axle.pivot, q_wheel);
+            axle.models.draw_with_local_transform(
+                mat4_to_raylib_matrix(local_mat),
+                ground,
+                yaw,
+                color,
+                selected,
+            );
+        }
+    }
 }
 
 impl Drop for UnitModels {
@@ -3084,6 +3432,7 @@ impl Drop for UnitModels {
                 part.models.restore_default_shader(default_shader);
             }
             self.scout.restore_default_shader(default_shader);
+            self.transporter.restore_default_shader(default_shader);
         }
     }
 }
@@ -4393,5 +4742,46 @@ mod tests {
             flash_m[2][3],
             weapon_def.muzzle_forward
         );
+    }
+
+    #[test]
+    fn transporter_glb_parses_with_4_axles_ground_alignment_and_palette() {
+        let bytes = std::fs::read(TRANSPORTER_PATH)
+            .unwrap_or_else(|e| panic!("failed to read {TRANSPORTER_PATH}: {e}"));
+        let set = parse_transporter_glb(&bytes).expect("Transporter GLB should parse cleanly");
+
+        assert_eq!(set.axles.len(), 4, "8x8 Transporter should expose 4 spinning axles");
+        assert!(
+            !set.body.primary_armor.is_empty(),
+            "Transporter body should have PrimaryArmor batches for team tinting"
+        );
+        assert!(
+            !set.body.fixed_details.is_empty(),
+            "Transporter body should have FixedDetails batches"
+        );
+        assert!(
+            !set.body.emissive.is_empty(),
+            "Transporter body should have Emissive batches (headlights, visors, taillights, beacon)"
+        );
+        for axle in &set.axles {
+            assert!(
+                !axle.meshes.fixed_details.is_empty(),
+                "axle {} should contain tire/rim geometry",
+                axle.name
+            );
+            assert!(axle.pivot[1] > 0.05 && axle.pivot[1] < 0.25);
+        }
+        assert!(
+            set.bounds_min[1].abs() < 1e-4,
+            "Transporter tires should rest flush on Y=0, got min_y={}",
+            set.bounds_min[1]
+        );
+        let width = set.bounds_max[0] - set.bounds_min[0];
+        let height = set.bounds_max[1] - set.bounds_min[1];
+        let length = set.bounds_max[2] - set.bounds_min[2];
+        assert!(width > 0.65 && width < 1.05, "unexpected Transporter width {width}");
+        assert!(height > 0.55 && height < 1.05, "unexpected Transporter height {height}");
+        assert!(length > 1.10 && length < 1.65, "unexpected Transporter length {length}");
+        assert!(set.wheel_radius > 0.08 && set.wheel_radius < 0.18);
     }
 }

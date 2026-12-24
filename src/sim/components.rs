@@ -215,7 +215,21 @@ pub struct MountedGunner {
     pub auto_attack: bool,
 }
 
-/// Active order for a Soldier to walk over and board an allied unmounted Scout.
+/// Soldier carried inside a Transporter's armored troop bay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportedSoldier {
+    pub hp: i32,
+    pub max_hp: i32,
+    pub auto_attack: bool,
+}
+
+/// Boarded infantry carried by a `UnitKind::Transporter` (up to `TRANSPORTER_CAPACITY`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TransportCargo {
+    pub passengers: Vec<TransportedSoldier>,
+}
+
+/// Active order for a Soldier to walk over and board an allied unmounted Scout or non-full Transporter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MountTarget(pub Entity);
 

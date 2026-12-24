@@ -85,10 +85,10 @@ fn look(kind: UnitKind) -> Look {
                 pitch_deg: -28.0,
             }),
         },
-        UnitKind::MediumTank => Look {
-            body: BoxPart::flat((0.0, 0.225, 0.0), (0.86, 0.45, 0.96)),
-            turret: Some(BoxPart::flat((0.0, 0.575, -0.04), (0.50, 0.25, 0.50))),
-            barrel: Some(BoxPart::flat((0.0, 0.59, 0.45), (0.15, 0.13, 0.54))),
+        UnitKind::Transporter => Look {
+            body: BoxPart::flat((0.0, 0.31, 0.0), (0.80, 0.62, 1.40)),
+            turret: None,
+            barrel: None,
         },
         UnitKind::HeavyTank => Look {
             body: BoxPart::flat((0.0, 0.23, -0.04), (1.05, 0.46, 1.47)),
@@ -440,6 +440,11 @@ pub fn draw_units(
             .anchors
             .get(e)
             .map_or(0.0, |a| render_deploy_progress(a, alpha));
+        let transporter_wheel_angle = if kind == UnitKind::Transporter {
+            models.transporter_wheel_angle(e)
+        } else {
+            0.0
+        };
         draw_unit_model_with_ammo(
             d3,
             kind,
@@ -451,8 +456,16 @@ pub fn draw_units(
             deploy_progress,
             soldier_anim,
             scout_anim,
+            transporter_wheel_angle,
             models,
         );
+        if kind == UnitKind::Transporter && owner == Some(LOCAL_PLAYER) {
+            let count = world.transport_passenger_count(e);
+            if count > 0 {
+                let frac = count as f32 / crate::sim::defs::TRANSPORTER_CAPACITY as f32;
+                draw_anchor_bar(d3, ground, kind, frac, Color::new(98, 218, 128, 255));
+            }
+        }
         if let Some(anchor) = world.anchors.get(e) {
             if kind != UnitKind::Artillery && deploy_progress > 0.0 {
                 let locked = anchor.phase == AnchorPhase::Anchored;
@@ -509,6 +522,7 @@ pub fn draw_unit_model(
         portrait_deploy,
         SoldierAnimState::Idle,
         ScoutAnimState::PORTRAIT,
+        0.0,
         models,
     );
 }
@@ -525,6 +539,7 @@ fn draw_unit_model_with_ammo(
     deploy_progress: f32,
     soldier_anim: SoldierAnimState,
     scout_anim: ScoutAnimState,
+    transporter_wheel_angle: f32,
     models: &UnitModels,
 ) {
     if kind == UnitKind::Scout {
@@ -537,6 +552,10 @@ fn draw_unit_model_with_ammo(
     }
     if kind == UnitKind::LightTank {
         models.draw_light_tank(d3, ground, yaw, color, selected);
+        return;
+    }
+    if kind == UnitKind::Transporter {
+        models.draw_transporter(d3, ground, yaw, color, selected, transporter_wheel_angle);
         return;
     }
     if kind == UnitKind::HeavyTank {

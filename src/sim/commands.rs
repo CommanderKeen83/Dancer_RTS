@@ -417,19 +417,16 @@ fn order_detach(w: &mut World, units: &[Entity]) {
     }
 }
 
-fn order_mount_scout(w: &mut World, units: &[Entity], scout: Entity) {
-    let Some(&scout_pos) = w.positions.get(scout) else {
+fn order_mount_scout(w: &mut World, units: &[Entity], vehicle: Entity) {
+    let Some(&vehicle_pos) = w.positions.get(vehicle) else {
         return;
     };
-    if !w.entities.is_alive(scout)
-        || w.kinds.get(scout) != Some(&UnitKind::Scout)
-        || w.is_scout_mounted(scout)
-    {
+    if !w.entities.is_alive(vehicle) {
         return;
     }
 
     for &e in units {
-        if !w.can_mount_scout(e, scout) {
+        if !w.can_board_vehicle(e, vehicle) {
             continue;
         }
         w.detach_from_formation(e);
@@ -439,16 +436,20 @@ fn order_mount_scout(w: &mut World, units: &[Entity], scout: Entity) {
         let radius = w.radii.get(e).map_or(UnitKind::Soldier.def().radius, |r| r.0);
         let dest = w
             .map
-            .nearest_passable(w.map.clamp(scout_pos, radius))
-            .unwrap_or(scout_pos);
+            .nearest_passable(w.map.clamp(vehicle_pos, radius))
+            .unwrap_or(vehicle_pos);
         w.move_targets.insert(e, MoveTarget(dest));
-        w.mount_targets.insert(e, MountTarget(scout));
+        w.mount_targets.insert(e, MountTarget(vehicle));
     }
 }
 
 fn order_dismount_scout(w: &mut World, units: &[Entity]) {
     for &e in units {
-        w.dismount_scout(e);
+        if w.is_scout_mounted(e) {
+            w.dismount_scout(e);
+        } else if w.has_transport_passengers(e) {
+            w.unload_transport(e);
+        }
     }
 }
 
@@ -658,14 +659,14 @@ mod tests {
         sim.world.export_zones.push(zone_east);
 
         let west_scout = sim.world.spawn_unit(UnitKind::Scout, Position { x: -5.0, z: 4.0 }, 0);
-        let east_tank =
-            sim.world.spawn_unit(UnitKind::MediumTank, Position { x: 6.0, z: -3.0 }, 0);
+        let east_transporter =
+            sim.world.spawn_unit(UnitKind::Transporter, Position { x: 6.0, z: -3.0 }, 0);
 
-        sim.push_command(Command::Extract { units: vec![west_scout, east_tank] });
+        sim.push_command(Command::Extract { units: vec![west_scout, east_transporter] });
         sim.tick();
 
         let west_dest = sim.world.move_targets.get(west_scout).expect("west target").0;
-        let east_dest = sim.world.move_targets.get(east_tank).expect("east target").0;
+        let east_dest = sim.world.move_targets.get(east_transporter).expect("east target").0;
 
         assert!(zone_west.contains_export(west_dest));
         assert!(!zone_east.contains_export(west_dest));

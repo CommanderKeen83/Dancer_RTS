@@ -494,7 +494,7 @@ impl Application {
                     units: selected.clone(),
                     target: enemy,
                 });
-            } else if let Some(scout) = pick_friendly_at(
+            } else if let Some(vehicle) = pick_friendly_at(
                 &self.sim.world,
                 &self.renderer.camera,
                 input.window_size,
@@ -502,8 +502,7 @@ impl Application {
                 input.mouse_pos,
             )
             .filter(|&e| {
-                self.sim.world.kinds.get(e) == Some(&UnitKind::Scout)
-                    && !self.sim.world.is_scout_mounted(e)
+                self.sim.world.is_vehicle_accepting_soldiers(e, LOCAL_PLAYER)
                     && selected
                         .iter()
                         .any(|&u| self.sim.world.kinds.get(u) == Some(&UnitKind::Soldier))
@@ -512,12 +511,12 @@ impl Application {
                     .iter()
                     .copied()
                     .partition(|&u| self.sim.world.kinds.get(u) == Some(&UnitKind::Soldier));
-                self.sim.push_command(Command::MountScout { units: soldiers, scout });
+                self.sim.push_command(Command::MountScout { units: soldiers, scout: vehicle });
                 if !others.is_empty() {
-                    if let Some(&scout_pos) = self.sim.world.positions.get(scout) {
+                    if let Some(&vehicle_pos) = self.sim.world.positions.get(vehicle) {
                         self.sim.push_command(Command::Move {
                             units: others,
-                            target: scout_pos,
+                            target: vehicle_pos,
                             append: input.shift_down,
                         });
                     }

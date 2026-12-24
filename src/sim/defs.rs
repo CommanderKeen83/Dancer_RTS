@@ -5,9 +5,12 @@ pub enum UnitKind {
     Soldier,
     LightTank,
     Artillery,
-    MediumTank,
+    Transporter,
     HeavyTank,
 }
+
+/// Maximum number of Soldiers a single `UnitKind::Transporter` can carry simultaneously.
+pub const TRANSPORTER_CAPACITY: usize = 12;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ProjectileKind {
@@ -78,14 +81,23 @@ impl UnitKind {
         UnitKind::Soldier,
         UnitKind::LightTank,
         UnitKind::Artillery,
-        UnitKind::MediumTank,
+        UnitKind::Transporter,
         UnitKind::HeavyTank,
     ];
 
     /// True if this unit automatically fires at approaching visible enemies by default.
-    /// Enabled for all combat units except `Artillery` and `Scout`.
+    /// Enabled for all combat units except `Artillery`, `Scout`, and unarmed `Transporter`.
     pub fn default_auto_attack(self) -> bool {
-        !matches!(self, UnitKind::Artillery | UnitKind::Scout)
+        !matches!(self, UnitKind::Artillery | UnitKind::Scout | UnitKind::Transporter)
+    }
+
+    /// Maximum number of Soldiers this unit can carry in its troop bay (`12` for Transporter, `0` otherwise).
+    pub fn transport_capacity(self) -> usize {
+        if self == UnitKind::Transporter {
+            TRANSPORTER_CAPACITY
+        } else {
+            0
+        }
     }
 
     pub fn def(self) -> &'static UnitDef {
@@ -230,33 +242,17 @@ impl UnitKind {
                     max_ammo: None,
                 }),
             },
-            UnitKind::MediumTank => &UnitDef {
-                name: "Medium Tank",
+            UnitKind::Transporter => &UnitDef {
+                name: "Transporter",
                 max_hp: 200,
-                speed: 2.5,
+                speed: 3.5,
                 radius: 0.5,
                 vision_range: 11.5,
-                turn_speed: Some(5.5),
+                turn_speed: Some(6.0),
                 anchor_time: None,
-                cost: 200,
-                export_value: 320,
-                weapon: Some(WeaponDef {
-                    projectile: ProjectileKind::MediumShell,
-                    damage: 65,
-                    range: 9.5,
-                    cooldown: 5.0,
-                    projectile_speed: 10.5,
-                    splash_radius: 1.3,
-                    gravity: 6.0,
-                    min_arc_height: 0.0,
-                    max_arc_height: f32::INFINITY,
-                    indirect_fire: false,
-                    hit_radius: 0.16,
-                    muzzle_height: 0.59,
-                    muzzle_forward: 0.72,
-                    spread: 0.0,
-                    max_ammo: None,
-                }),
+                cost: 180,
+                export_value: 290,
+                weapon: None,
             },
             UnitKind::HeavyTank => &UnitDef {
                 name: "Heavy Tank",
@@ -350,7 +346,7 @@ impl BuildingKind {
             BuildingKind::Barracks => &[UnitKind::Soldier, UnitKind::Scout],
             BuildingKind::Factory => &[
                 UnitKind::LightTank,
-                UnitKind::MediumTank,
+                UnitKind::Transporter,
                 UnitKind::HeavyTank,
                 UnitKind::RocketLauncher,
             ],
@@ -602,28 +598,39 @@ mod tests {
     }
 
     #[test]
-    fn tanks_have_turn_speeds_and_lightweight_units_do_not() {
+    fn vehicles_have_turn_speeds_and_lightweight_units_do_not() {
         assert!(UnitKind::Scout.def().turn_speed.is_none());
         assert!(UnitKind::Soldier.def().turn_speed.is_none());
         let lt = UnitKind::LightTank.def().turn_speed.expect("light tank turns");
-        let mt = UnitKind::MediumTank.def().turn_speed.expect("medium tank turns");
+        let tp = UnitKind::Transporter.def().turn_speed.expect("transporter turns");
         let ht = UnitKind::HeavyTank.def().turn_speed.expect("heavy tank turns");
-        assert!(lt > mt && mt > ht, "lighter tanks should turn faster than heavier tanks");
+        assert!(lt > tp && tp > ht, "lighter vehicles should turn faster than heavier vehicles");
     }
 
     #[test]
     fn tank_weapons_match_cooldowns_speed_damage_and_splash_tiers() {
         let lw = UnitKind::LightTank.def().weapon.expect("light tank weapon");
-        let mw = UnitKind::MediumTank.def().weapon.expect("medium tank weapon");
         let hw = UnitKind::HeavyTank.def().weapon.expect("heavy tank weapon");
 
         assert_eq!(lw.cooldown, 4.0);
-        assert_eq!(mw.cooldown, 5.0);
         assert_eq!(hw.cooldown, 6.0);
-        assert!(hw.damage > mw.damage && mw.damage > lw.damage);
-        assert!(hw.splash_radius > mw.splash_radius && mw.splash_radius > lw.splash_radius);
-        assert!(hw.projectile_speed < mw.projectile_speed && mw.projectile_speed < lw.projectile_speed);
-        assert!(hw.hit_radius > mw.hit_radius && mw.hit_radius > lw.hit_radius);
+        assert!(hw.damage > lw.damage);
+        assert!(hw.splash_radius > lw.splash_radius);
+        assert!(hw.projectile_speed < lw.projectile_speed);
+        assert!(hw.hit_radius > lw.hit_radius);
+    }
+
+    #[test]
+    fn transporter_is_unarmed_faster_than_soldiers_and_holds_12_soldiers() {
+        let tp = UnitKind::Transporter.def();
+        let soldier = UnitKind::Soldier.def();
+        let heavy = UnitKind::HeavyTank.def();
+        assert!(tp.weapon.is_none(), "Transporter should be an unarmed troop carrier");
+        assert!(!UnitKind::Transporter.default_auto_attack());
+        assert_eq!(UnitKind::Transporter.transport_capacity(), 12);
+        assert_eq!(UnitKind::LightTank.transport_capacity(), 0);
+        assert!(tp.speed > soldier.speed, "Transporter should move faster than Soldiers on foot");
+        assert!(tp.speed > heavy.speed, "wheeled Transporter should outpace Heavy Tank");
     }
 
     #[test]
@@ -642,14 +649,14 @@ mod tests {
     fn rocket_launcher_is_fast_fragile_long_range_imprecise_and_holds_12_rockets() {
         let rl = UnitKind::RocketLauncher.def();
         let light = UnitKind::LightTank.def();
-        let medium = UnitKind::MediumTank.def();
+        let transporter = UnitKind::Transporter.def();
         let heavy = UnitKind::HeavyTank.def();
         let soldier = UnitKind::Soldier.def();
 
         // Low health: fragile compared to frontline units
         assert!(rl.max_hp < soldier.max_hp && rl.max_hp < light.max_hp);
         // Fast similar to a light tank
-        assert!((rl.speed - light.speed).abs() <= 0.5 && rl.speed > medium.speed);
+        assert!((rl.speed - light.speed).abs() <= 0.5 && rl.speed > transporter.speed);
         assert!(rl.anchor_time.is_none());
 
         let w = rl.weapon.expect("rocket launcher weapon");
@@ -756,9 +763,9 @@ mod tests {
             }
         }
 
-        // Build time strictly tracks health: HeavyTank > MediumTank > LightTank > RocketLauncher > Scout
-        assert!(UnitKind::HeavyTank.def().build_time() > UnitKind::MediumTank.def().build_time());
-        assert!(UnitKind::MediumTank.def().build_time() > UnitKind::LightTank.def().build_time());
+        // Build time strictly tracks health: HeavyTank > Transporter > LightTank > Soldier > RocketLauncher > Scout
+        assert!(UnitKind::HeavyTank.def().build_time() > UnitKind::Transporter.def().build_time());
+        assert!(UnitKind::Transporter.def().build_time() > UnitKind::LightTank.def().build_time());
         assert!(UnitKind::LightTank.def().build_time() > UnitKind::Soldier.def().build_time());
         assert!(UnitKind::Soldier.def().build_time() > UnitKind::RocketLauncher.def().build_time());
         assert!(UnitKind::RocketLauncher.def().build_time() > UnitKind::Scout.def().build_time());
@@ -772,7 +779,7 @@ mod tests {
             BuildingKind::Factory.producible_units(),
             &[
                 UnitKind::LightTank,
-                UnitKind::MediumTank,
+                UnitKind::Transporter,
                 UnitKind::HeavyTank,
                 UnitKind::RocketLauncher,
             ]
