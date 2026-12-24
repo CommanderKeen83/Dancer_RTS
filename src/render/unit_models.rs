@@ -1,8 +1,14 @@
 use sola_raylib::ffi;
 use sola_raylib::prelude::*;
 
+const LIGHT_TANK_PATH: &str = "assets/Light Tank_blocky.glb";
 const HEAVY_TANK_PATH: &str = "assets/Heavy Tank_blocky.glb";
 const ARTILLERY_PATH: &str = "assets/Artillery_blocky.glb";
+const ROCKET_LAUNCHER_PATH: &str = "assets/Rocket Launcher_blocky.glb";
+
+/// Uniform scale applied to `assets/Light Tank_blocky.glb` (matches Heavy Tank's 0.30 voxel scale
+/// so hull width ~0.71 world units aligns with `UnitKind::LightTank`'s `0.45` collision radius).
+pub const LIGHT_TANK_SCALE: f32 = 0.30;
 
 /// Uniform scale applied to `assets/Heavy Tank_blocky.glb` so its hull width (~1.05 world units)
 /// matches `UnitKind::HeavyTank`'s `0.5` collision radius and stands imposingly above MediumTank.
@@ -11,6 +17,10 @@ pub const HEAVY_TANK_SCALE: f32 = 0.30;
 /// Uniform scale applied to `assets/Artillery_blocky.glb` so its hull width (~1.02 world units)
 /// matches `UnitKind::Artillery`'s `0.5` collision radius and deployed outriggers span ~1.32 units.
 pub const ARTILLERY_SCALE: f32 = 0.22;
+
+/// Uniform scale applied to `assets/Rocket Launcher_blocky.glb` so its 6-wheel truck width (~0.82
+/// world units) fits `UnitKind::RocketLauncher`'s `0.45` collision radius cleanly.
+pub const ROCKET_LAUNCHER_SCALE: f32 = 0.28;
 
 /// Directional-lit vertex shader for 3D unit models.
 /// Transforms normals into world space via `matModel` so lighting stays aligned with the terrain
@@ -152,6 +162,18 @@ pub struct ArtilleryMeshSet {
     pub deployed_muzzle_pos: Option<[f32; 3]>,
 }
 
+/// Parsed and scaled CPU geometry for the Rocket Launcher truck (static chassis/cab/axles/pod
+/// plus 12 individual rocket meshes ordered `Rocket_01..=Rocket_12` toggled by live ammo count).
+#[derive(Debug)]
+pub struct RocketLauncherMeshSet {
+    pub base: MeshBuckets,
+    pub rockets: Vec<MeshBuckets>,
+    #[allow(dead_code)]
+    pub bounds_min: [f32; 3],
+    #[allow(dead_code)]
+    pub bounds_max: [f32; 3],
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MaterialBucket {
     PrimaryArmor,
@@ -180,6 +202,7 @@ fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<
         "Pix_lamp_glow" => (MaterialBucket::Emissive, [255, 219, 92, 255]),
         "Pix_visor_cyan" => (MaterialBucket::Emissive, [83, 249, 255, 255]),
         "Pix_beacon_amber" => (MaterialBucket::Emissive, [255, 112, 32, 255]),
+        "Pix_red_glow" => (MaterialBucket::Emissive, [255, 48, 34, 255]),
         // Legacy retro material names kept for compatibility
         "Mat_Retro_Armor_Olive" => (MaterialBucket::PrimaryArmor, [255, 255, 255, 255]),
         "Mat_Retro_Armor_DarkOlive" => (MaterialBucket::SecondaryArmor, [255, 255, 255, 255]),
@@ -268,41 +291,15 @@ fn push_primitive(
     batch.indices.extend(indices.iter().map(|&idx| (base + idx) as u16));
 }
 
-/// Parses `Heavy Tank.glb` into scaled, ground-aligned, turret-straightened mesh batches.
-/// Automatically skips any `Diorama_*` staging nodes present in the exported Blender scene.
-pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
-    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
-        return Err("invalid GLB header".into());
-    }
-    let version = read_u32(bytes, 4);
-    if version != 2 {
-        return Err(format!("unsupported GLB version {version}"));
-    }
-
-    let mut offset = 12usize;
-    let mut json_chunk: Option<&[u8]> = None;
-    let mut bin_chunk: Option<&[u8]> = None;
-    while offset + 8 <= bytes.len() {
-        let chunk_len = read_u32(bytes, offset) as usize;
-        let chunk_type = &bytes[offset + 4..offset + 8];
-        let start = offset + 8;
-        let end = start.checked_add(chunk_len).ok_or("GLB chunk length overflow")?;
-        if end > bytes.len() {
-            return Err("truncated GLB chunk".into());
-        }
-        if chunk_type == b"JSON" {
-            json_chunk = Some(&bytes[start..end]);
-        } else if chunk_type.starts_with(b"BIN") {
-            bin_chunk = Some(&bytes[start..end]);
-        }
-        offset = end;
-    }
-
-    let json_bytes = json_chunk.ok_or("missing JSON chunk in GLB")?;
-    let bin = bin_chunk.ok_or("missing BIN chunk in GLB")?;
-    let json_str = std::str::from_utf8(json_bytes).map_err(|e| format!("invalid JSON utf-8: {e}"))?;
-    let root = Json::parse(json_str)?;
-
+/// Parses a static tank GLB (e.g. Heavy Tank or Light Tank) into scaled, ground-aligned,
+/// turret-straightened mesh batches, automatically skipping any diorama staging nodes.
+fn parse_static_unit_glb(
+    bytes: &[u8],
+    preferred_root: &str,
+    scale: f32,
+    gun_node_names: &[&str],
+) -> Result<HeavyTankMeshSet, String> {
+    let (root, bin) = unpack_glb(bytes)?;
     let nodes = root.get("nodes").and_then(Json::as_arr).ok_or("GLB missing nodes")?;
     let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("GLB missing meshes")?;
     let accessors = root
@@ -319,43 +316,16 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    // Prefer `HeavyTank_Root` if present so diorama staging geometry is excluded cleanly;
-    // otherwise walk the active scene's root nodes excluding any `Diorama_*` node.
     let root_indices: Vec<usize> = if let Some(idx) = nodes
         .iter()
-        .position(|n| n.get("name").and_then(Json::as_str) == Some("HeavyTank_Root"))
+        .position(|n| n.get("name").and_then(Json::as_str) == Some(preferred_root))
     {
         vec![idx]
     } else {
-        let scene_idx = root
-            .get("scene")
-            .and_then(Json::as_usize)
-            .unwrap_or(0);
-        let scene_nodes = root
-            .get("scenes")
-            .and_then(Json::as_arr)
-            .and_then(|scenes| scenes.get(scene_idx))
-            .and_then(|s| s.get("nodes"))
-            .and_then(Json::as_arr)
-            .ok_or("GLB missing active scene nodes")?;
-        scene_nodes
-            .iter()
-            .filter_map(Json::as_usize)
-            .filter(|&i| {
-                let name = nodes
-                    .get(i)
-                    .and_then(|n| n.get("name"))
-                    .and_then(Json::as_str)
-                    .unwrap_or("");
-                !name.to_ascii_lowercase().contains("diorama")
-            })
-            .collect()
+        scene_non_diorama_roots(&root, nodes)?
     };
 
-    let mut primary_armor = Vec::new();
-    let mut secondary_armor = Vec::new();
-    let mut fixed_details = Vec::new();
-    let mut emissive = Vec::new();
+    let mut buckets = MeshBuckets::default();
     let mut cannon_points: Vec<[f32; 3]> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
@@ -368,10 +338,8 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
         buffer_views: &[Json],
         materials: &[Json],
         bin: &[u8],
-        primary_armor: &mut Vec<MeshBatch>,
-        secondary_armor: &mut Vec<MeshBatch>,
-        fixed_details: &mut Vec<MeshBatch>,
-        emissive: &mut Vec<MeshBatch>,
+        gun_node_names: &[&str],
+        buckets: &mut MeshBuckets,
         cannon_points: &mut Vec<[f32; 3]>,
     ) -> Result<(), String> {
         let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
@@ -383,75 +351,23 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
         // Straighten any diorama pose yaw baked onto `Turret_Pivot` so the main gun points
         // straight ahead along local `+Z` to match unit facing and projectile launches.
         let zero_rotation = name == "Turret_Pivot";
-        let local = node_transform(node, zero_rotation);
-        let world = mat4_mul(parent, local);
+        let world = mat4_mul(parent, node_transform(node, zero_rotation));
         let normal_mat = normal_matrix_3x3(world);
 
         if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
-            let mesh = meshes.get(mesh_idx).ok_or("mesh index out of bounds")?;
-            let primitives = mesh
-                .get("primitives")
-                .and_then(Json::as_arr)
-                .ok_or("mesh missing primitives")?;
-
-            for prim in primitives {
-                let attrs = prim
-                    .get("attributes")
-                    .ok_or("primitive missing attributes")?;
-                let pos_acc = attrs
-                    .get("POSITION")
-                    .and_then(Json::as_usize)
-                    .ok_or("primitive missing POSITION")?;
-                let raw_positions = read_vec3_accessor(accessors, buffer_views, bin, pos_acc)?;
-                let positions: Vec<[f32; 3]> = raw_positions
-                    .iter()
-                    .map(|&p| mat4_transform_point(world, p))
-                    .collect();
-
-                let indices: Vec<u32> = if let Some(idx_acc) = prim.get("indices").and_then(Json::as_usize) {
-                    read_index_accessor(accessors, buffer_views, bin, idx_acc)?
-                } else {
-                    (0..positions.len() as u32).collect()
-                };
-
-                let normals: Vec<[f32; 3]> = if let Some(nrm_acc) = attrs.get("NORMAL").and_then(Json::as_usize) {
-                    let raw_normals = read_vec3_accessor(accessors, buffer_views, bin, nrm_acc)?;
-                    raw_normals
-                        .iter()
-                        .map(|&n| normalize3(mat3_mul_vec(normal_mat, n)))
-                        .collect()
-                } else {
-                    compute_flat_normals(&positions, &indices)
-                };
-
-                if name == "Gun_BoreVoid" || name == "Voxel_MainCannon" {
-                    cannon_points.extend_from_slice(&positions);
-                }
-
-                let (mat_name, base_color, emissive_factor) = prim
-                    .get("material")
-                    .and_then(Json::as_usize)
-                    .and_then(|mi| materials.get(mi))
-                    .map(|m| {
-                        let mname = m.get("name").and_then(Json::as_str).unwrap_or("");
-                        let bc = m
-                            .get("pbrMetallicRoughness")
-                            .and_then(|pbr| pbr.get("baseColorFactor"))
-                            .and_then(read_f32_array_4);
-                        let em = m.get("emissiveFactor").and_then(read_f32_array_3);
-                        (mname, bc, em)
-                    })
-                    .unwrap_or(("", None, None));
-
-                let (bucket, color) = classify_material(mat_name, base_color, emissive_factor);
-                let target: &mut Vec<MeshBatch> = match bucket {
-                    MaterialBucket::PrimaryArmor => &mut *primary_armor,
-                    MaterialBucket::SecondaryArmor => &mut *secondary_armor,
-                    MaterialBucket::FixedDetails => &mut *fixed_details,
-                    MaterialBucket::Emissive => &mut *emissive,
-                };
-                push_primitive(target, &positions, &normals, &indices, color);
-            }
+            let record_gun = gun_node_names.contains(&name);
+            append_mesh_to_buckets(
+                meshes,
+                mesh_idx,
+                world,
+                normal_mat,
+                accessors,
+                buffer_views,
+                materials,
+                bin,
+                buckets,
+                if record_gun { Some(cannon_points) } else { None },
+            )?;
         }
 
         if let Some(children) = node.get("children").and_then(Json::as_arr) {
@@ -466,10 +382,8 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
                         buffer_views,
                         materials,
                         bin,
-                        primary_armor,
-                        secondary_armor,
-                        fixed_details,
-                        emissive,
+                        gun_node_names,
+                        buckets,
                         cannon_points,
                     )?;
                 }
@@ -488,42 +402,30 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
             buffer_views,
             materials,
             bin,
-            &mut primary_armor,
-            &mut secondary_armor,
-            &mut fixed_details,
-            &mut emissive,
+            gun_node_names,
+            &mut buckets,
             &mut cannon_points,
         )?;
     }
 
     // Compute raw vertical minimum so tracks sit flush on Y = 0, then scale uniformly.
     let mut raw_min_y = f32::INFINITY;
-    for batch in primary_armor
-        .iter()
-        .chain(&secondary_armor)
-        .chain(&fixed_details)
-        .chain(&emissive)
-    {
+    for batch in buckets.all_batches() {
         for v in &batch.vertices {
             raw_min_y = raw_min_y.min(v[1]);
         }
     }
     if !raw_min_y.is_finite() {
-        return Err("Heavy Tank GLB produced no vertices".into());
+        return Err(format!("{preferred_root} GLB produced no vertices"));
     }
 
     let mut bounds_min = [f32::INFINITY; 3];
     let mut bounds_max = [f32::NEG_INFINITY; 3];
-    for batch in primary_armor
-        .iter_mut()
-        .chain(&mut secondary_armor)
-        .chain(&mut fixed_details)
-        .chain(&mut emissive)
-    {
+    for batch in buckets.all_batches_mut() {
         for v in &mut batch.vertices {
-            v[0] *= HEAVY_TANK_SCALE;
-            v[1] = (v[1] - raw_min_y) * HEAVY_TANK_SCALE;
-            v[2] *= HEAVY_TANK_SCALE;
+            v[0] *= scale;
+            v[1] = (v[1] - raw_min_y) * scale;
+            v[2] *= scale;
             for axis in 0..3 {
                 bounds_min[axis] = bounds_min[axis].min(v[axis]);
                 bounds_max[axis] = bounds_max[axis].max(v[axis]);
@@ -548,22 +450,206 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
         }
         let inv = 1.0 / count.max(1) as f64;
         Some([
-            (sum[0] * inv) as f32 * HEAVY_TANK_SCALE,
-            ((sum[1] * inv) as f32 - raw_min_y) * HEAVY_TANK_SCALE,
-            (sum[2] * inv) as f32 * HEAVY_TANK_SCALE,
+            (sum[0] * inv) as f32 * scale,
+            ((sum[1] * inv) as f32 - raw_min_y) * scale,
+            (sum[2] * inv) as f32 * scale,
         ])
     } else {
         None
     };
 
     Ok(HeavyTankMeshSet {
-        primary_armor,
-        secondary_armor,
-        fixed_details,
-        emissive,
+        primary_armor: buckets.primary_armor,
+        secondary_armor: buckets.secondary_armor,
+        fixed_details: buckets.fixed_details,
+        emissive: buckets.emissive,
         bounds_min,
         bounds_max,
         muzzle_pos,
+    })
+}
+
+/// Parses `Heavy Tank_blocky.glb` into scaled, ground-aligned, turret-straightened mesh batches.
+pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
+    parse_static_unit_glb(
+        bytes,
+        "HeavyTank_Root",
+        HEAVY_TANK_SCALE,
+        &["Gun_BoreVoid", "Voxel_MainCannon"],
+    )
+}
+
+/// Parses `Light Tank_blocky.glb` into scaled, ground-aligned, turret-straightened mesh batches.
+pub fn parse_light_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
+    parse_static_unit_glb(
+        bytes,
+        "LightTank_Root",
+        LIGHT_TANK_SCALE,
+        &["LightTank_MainGun"],
+    )
+}
+
+/// Parses `Rocket Launcher_blocky.glb` into the static 6-wheel truck + 12-tube launcher pod plus
+/// 12 individual rocket meshes (`Rocket_01..=Rocket_12`) so live ammo visibly depletes and refills.
+pub fn parse_rocket_launcher_glb(bytes: &[u8]) -> Result<RocketLauncherMeshSet, String> {
+    let (root, bin) = unpack_glb(bytes)?;
+    let nodes = root.get("nodes").and_then(Json::as_arr).ok_or("GLB missing nodes")?;
+    let meshes = root.get("meshes").and_then(Json::as_arr).ok_or("GLB missing meshes")?;
+    let accessors = root
+        .get("accessors")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing accessors")?;
+    let buffer_views = root
+        .get("bufferViews")
+        .and_then(Json::as_arr)
+        .ok_or("GLB missing bufferViews")?;
+    let materials = root
+        .get("materials")
+        .and_then(Json::as_arr)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let root_indices: Vec<usize> = if let Some(idx) = nodes
+        .iter()
+        .position(|n| n.get("name").and_then(Json::as_str) == Some("RocketTruck_Root"))
+    {
+        vec![idx]
+    } else {
+        scene_non_diorama_roots(&root, nodes)?
+    };
+
+    let mut base = MeshBuckets::default();
+    let mut named_rockets: Vec<(String, MeshBuckets)> = Vec::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_node(
+        node_idx: usize,
+        parent: Mat4,
+        nodes: &[Json],
+        meshes: &[Json],
+        accessors: &[Json],
+        buffer_views: &[Json],
+        materials: &[Json],
+        bin: &[u8],
+        base: &mut MeshBuckets,
+        named_rockets: &mut Vec<(String, MeshBuckets)>,
+    ) -> Result<(), String> {
+        let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
+        let name = node.get("name").and_then(Json::as_str).unwrap_or("");
+        if name.to_ascii_lowercase().contains("diorama") {
+            return Ok(());
+        }
+
+        // Straighten `Launcher_Yaw_Pivot` so the 12-tube pod points straight along `+Z`
+        // while keeping `Launcher_Pitch_Pivot`'s `-28°` launch angle.
+        let zero_rotation = name == "Launcher_Yaw_Pivot" || name == "Turret_Pivot";
+        let world = mat4_mul(parent, node_transform(node, zero_rotation));
+        let normal_mat = normal_matrix_3x3(world);
+
+        if let Some(mesh_idx) = node.get("mesh").and_then(Json::as_usize) {
+            if name.starts_with("Rocket_") {
+                let mut rocket_buckets = MeshBuckets::default();
+                append_mesh_to_buckets(
+                    meshes,
+                    mesh_idx,
+                    world,
+                    normal_mat,
+                    accessors,
+                    buffer_views,
+                    materials,
+                    bin,
+                    &mut rocket_buckets,
+                    None,
+                )?;
+                named_rockets.push((name.to_string(), rocket_buckets));
+            } else {
+                append_mesh_to_buckets(
+                    meshes,
+                    mesh_idx,
+                    world,
+                    normal_mat,
+                    accessors,
+                    buffer_views,
+                    materials,
+                    bin,
+                    base,
+                    None,
+                )?;
+            }
+        }
+
+        if let Some(children) = node.get("children").and_then(Json::as_arr) {
+            for child in children {
+                if let Some(ci) = child.as_usize() {
+                    visit_node(
+                        ci,
+                        world,
+                        nodes,
+                        meshes,
+                        accessors,
+                        buffer_views,
+                        materials,
+                        bin,
+                        base,
+                        named_rockets,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    for ri in root_indices {
+        visit_node(
+            ri,
+            MAT4_IDENTITY,
+            nodes,
+            meshes,
+            accessors,
+            buffer_views,
+            materials,
+            bin,
+            &mut base,
+            &mut named_rockets,
+        )?;
+    }
+
+    // Sort rockets deterministically (`Rocket_01`..=`Rocket_12`) so ammo depletes cleanly row by row.
+    named_rockets.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rockets: Vec<MeshBuckets> = named_rockets.into_iter().map(|(_, b)| b).collect();
+
+    let mut raw_min_y = f32::INFINITY;
+    for batch in base.all_batches() {
+        for v in &batch.vertices {
+            raw_min_y = raw_min_y.min(v[1]);
+        }
+    }
+    if !raw_min_y.is_finite() {
+        return Err("Rocket Launcher GLB produced no vertices".into());
+    }
+
+    let mut bounds_min = [f32::INFINITY; 3];
+    let mut bounds_max = [f32::NEG_INFINITY; 3];
+    for batch in base
+        .all_batches_mut()
+        .chain(rockets.iter_mut().flat_map(|r| r.all_batches_mut()))
+    {
+        for v in &mut batch.vertices {
+            v[0] *= ROCKET_LAUNCHER_SCALE;
+            v[1] = (v[1] - raw_min_y) * ROCKET_LAUNCHER_SCALE;
+            v[2] *= ROCKET_LAUNCHER_SCALE;
+            for axis in 0..3 {
+                bounds_min[axis] = bounds_min[axis].min(v[axis]);
+                bounds_max[axis] = bounds_max[axis].max(v[axis]);
+            }
+        }
+    }
+
+    Ok(RocketLauncherMeshSet {
+        base,
+        rockets,
+        bounds_min,
+        bounds_max,
     })
 }
 
@@ -1311,7 +1397,10 @@ fn detail_tint_for(selected: bool) -> Color {
 
 /// Owns GPU-uploaded 3D asset models and their shared lighting shader.
 pub struct UnitModels {
+    light_tank: ModelGroup,
     heavy_tank: ModelGroup,
+    rocket_launcher_base: ModelGroup,
+    rocket_launcher_rockets: Vec<ModelGroup>,
     artillery_base: ModelGroup,
     artillery_parts: Vec<ArticulatedPart>,
     default_shader: Option<ffi::Shader>,
@@ -1322,10 +1411,20 @@ pub struct UnitModels {
 
 impl UnitModels {
     pub fn new(rl: &mut RaylibHandle, thread: &RaylibThread) -> Self {
+        let light_bytes = std::fs::read(LIGHT_TANK_PATH)
+            .unwrap_or_else(|e| panic!("failed to read {LIGHT_TANK_PATH}: {e}"));
+        let light_set = parse_light_tank_glb(&light_bytes)
+            .unwrap_or_else(|e| panic!("failed to parse {LIGHT_TANK_PATH}: {e}"));
+
         let heavy_bytes = std::fs::read(HEAVY_TANK_PATH)
             .unwrap_or_else(|e| panic!("failed to read {HEAVY_TANK_PATH}: {e}"));
         let heavy_set = parse_heavy_tank_glb(&heavy_bytes)
             .unwrap_or_else(|e| panic!("failed to parse {HEAVY_TANK_PATH}: {e}"));
+
+        let rocket_bytes = std::fs::read(ROCKET_LAUNCHER_PATH)
+            .unwrap_or_else(|e| panic!("failed to read {ROCKET_LAUNCHER_PATH}: {e}"));
+        let rocket_set = parse_rocket_launcher_glb(&rocket_bytes)
+            .unwrap_or_else(|e| panic!("failed to parse {ROCKET_LAUNCHER_PATH}: {e}"));
 
         let art_bytes = std::fs::read(ARTILLERY_PATH)
             .unwrap_or_else(|e| panic!("failed to read {ARTILLERY_PATH}: {e}"));
@@ -1345,6 +1444,14 @@ impl UnitModels {
             });
 
         let mut default_shader = None;
+        let light_buckets = MeshBuckets {
+            primary_armor: light_set.primary_armor,
+            secondary_armor: light_set.secondary_armor,
+            fixed_details: light_set.fixed_details,
+            emissive: light_set.emissive,
+        };
+        let light_tank =
+            ModelGroup::upload(rl, thread, &light_buckets, lit_shader.as_ref(), &mut default_shader);
         let heavy_buckets = MeshBuckets {
             primary_armor: heavy_set.primary_armor,
             secondary_armor: heavy_set.secondary_armor,
@@ -1353,6 +1460,18 @@ impl UnitModels {
         };
         let heavy_tank =
             ModelGroup::upload(rl, thread, &heavy_buckets, lit_shader.as_ref(), &mut default_shader);
+        let rocket_launcher_base = ModelGroup::upload(
+            rl,
+            thread,
+            &rocket_set.base,
+            lit_shader.as_ref(),
+            &mut default_shader,
+        );
+        let rocket_launcher_rockets = rocket_set
+            .rockets
+            .iter()
+            .map(|r| ModelGroup::upload(rl, thread, r, lit_shader.as_ref(), &mut default_shader))
+            .collect();
         let artillery_base =
             ModelGroup::upload(rl, thread, &art_set.base, lit_shader.as_ref(), &mut default_shader);
         let artillery_parts = art_set
@@ -1375,12 +1494,26 @@ impl UnitModels {
             .collect();
 
         Self {
+            light_tank,
             heavy_tank,
+            rocket_launcher_base,
+            rocket_launcher_rockets,
             artillery_base,
             artillery_parts,
             default_shader,
             _lit_shader: lit_shader,
         }
+    }
+
+    pub fn draw_light_tank(
+        &self,
+        d3: &mut impl RaylibDraw3D,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+    ) {
+        self.light_tank.draw(d3, ground, yaw, color, selected);
     }
 
     pub fn draw_heavy_tank(
@@ -1392,6 +1525,24 @@ impl UnitModels {
         selected: bool,
     ) {
         self.heavy_tank.draw(d3, ground, yaw, color, selected);
+    }
+
+    /// Draws the 6-wheel Rocket Launcher truck plus the currently loaded rockets (`0..=12`)
+    /// inside its 12 launch tubes.
+    pub fn draw_rocket_launcher(
+        &self,
+        d3: &mut impl RaylibDraw3D,
+        ground: Vector3,
+        yaw: f32,
+        color: Color,
+        selected: bool,
+        ammo: u32,
+    ) {
+        self.rocket_launcher_base.draw(d3, ground, yaw, color, selected);
+        let loaded = (ammo as usize).min(self.rocket_launcher_rockets.len());
+        for rocket in &self.rocket_launcher_rockets[..loaded] {
+            rocket.draw(d3, ground, yaw, color, selected);
+        }
     }
 
     /// Draws the Artillery model with its anchor mechanism (side jacks, rear recoil spades,
@@ -1442,7 +1593,12 @@ impl Drop for UnitModels {
         // Restore default shader before `Model`s drop so Raylib's `UnloadModel` never
         // double-unloads the shared `lit_shader`.
         if let Some(default_shader) = self.default_shader {
+            self.light_tank.restore_default_shader(default_shader);
             self.heavy_tank.restore_default_shader(default_shader);
+            self.rocket_launcher_base.restore_default_shader(default_shader);
+            for rocket in &mut self.rocket_launcher_rockets {
+                rocket.restore_default_shader(default_shader);
+            }
             self.artillery_base.restore_default_shader(default_shader);
             for part in &mut self.artillery_parts {
                 part.models.restore_default_shader(default_shader);
@@ -2277,6 +2433,91 @@ mod tests {
         assert!(muzzle[0].abs() < 0.02, "muzzle X should be centered, got {}", muzzle[0]);
         assert!(muzzle[1] > 0.5 && muzzle[1] < 0.75, "muzzle Y unexpected: {}", muzzle[1]);
         assert!(muzzle[2] > 1.2 && muzzle[2] < 1.45, "muzzle Z should point forward (+Z): {}", muzzle[2]);
+    }
+
+    #[test]
+    fn light_tank_glb_parses_without_diorama_and_aligns_forward_on_ground() {
+        let bytes = std::fs::read(LIGHT_TANK_PATH)
+            .expect("assets/Light Tank_blocky.glb should exist in workspace");
+        let set = parse_light_tank_glb(&bytes).expect("Light Tank_blocky.glb should parse cleanly");
+
+        assert!(!set.primary_armor.is_empty(), "primary armor batch should be populated");
+        assert!(!set.fixed_details.is_empty(), "fixed detail batch should be populated");
+        assert!(!set.emissive.is_empty(), "emissive batch should be populated");
+
+        let total_tris: usize = set
+            .primary_armor
+            .iter()
+            .chain(&set.secondary_armor)
+            .chain(&set.fixed_details)
+            .chain(&set.emissive)
+            .map(|b| {
+                assert_eq!(b.vertices.len(), b.normals.len());
+                assert_eq!(b.vertices.len(), b.colors.len());
+                assert_eq!(b.indices.len() % 3, 0);
+                assert!(b.vertices.len() <= u16::MAX as usize);
+                b.indices.len() / 3
+            })
+            .sum();
+        assert_eq!(total_tris, 6_304, "all LightTank_Root triangles should be preserved");
+
+        assert!(set.bounds_min[1].abs() < 1e-4, "bottom should sit on y=0, got {}", set.bounds_min[1]);
+        let width = set.bounds_max[0] - set.bounds_min[0];
+        assert!(
+            (width - 2.38 * LIGHT_TANK_SCALE).abs() < 0.05,
+            "width ({width}) should match scaled blocky light tank hull without diorama"
+        );
+
+        let muzzle = set.muzzle_pos.expect("LightTank_MainGun muzzle tip should be detected");
+        assert!(muzzle[0].abs() < 0.02, "muzzle X should be centered, got {}", muzzle[0]);
+        assert!(
+            (muzzle[1] - 0.48).abs() < 0.04,
+            "muzzle Y ({}) should match LightTank WeaponDef::muzzle_height",
+            muzzle[1]
+        );
+        assert!(
+            (muzzle[2] - 0.75).abs() < 0.04,
+            "muzzle Z ({}) should match LightTank WeaponDef::muzzle_forward",
+            muzzle[2]
+        );
+    }
+
+    #[test]
+    fn rocket_launcher_glb_parses_12_individual_rockets_without_diorama() {
+        let bytes = std::fs::read(ROCKET_LAUNCHER_PATH)
+            .expect("assets/Rocket Launcher_blocky.glb should exist in workspace");
+        let set = parse_rocket_launcher_glb(&bytes)
+            .expect("Rocket Launcher_blocky.glb should parse cleanly");
+
+        assert!(!set.base.primary_armor.is_empty(), "truck primary armor should be populated");
+        assert!(!set.base.fixed_details.is_empty(), "truck details should be populated");
+        assert!(!set.base.emissive.is_empty(), "truck emissive lights should be populated");
+        assert_eq!(set.rockets.len(), 12, "all 12 individual rockets should be separated for ammo display");
+
+        let count_tris = |b: &MeshBuckets| -> usize {
+            b.all_batches()
+                .map(|m| {
+                    assert_eq!(m.vertices.len(), m.normals.len());
+                    assert_eq!(m.vertices.len(), m.colors.len());
+                    assert_eq!(m.indices.len() % 3, 0);
+                    assert!(m.vertices.len() <= u16::MAX as usize);
+                    m.indices.len() / 3
+                })
+                .sum()
+        };
+        for (i, r) in set.rockets.iter().enumerate() {
+            assert_eq!(count_tris(r), 268, "rocket {} should have 268 triangles", i + 1);
+        }
+        let total_tris = count_tris(&set.base)
+            + set.rockets.iter().map(&count_tris).sum::<usize>();
+        assert_eq!(total_tris, 15_232, "all RocketTruck_Root triangles should be preserved");
+
+        assert!(set.bounds_min[1].abs() < 1e-4, "tires should sit on y=0, got {}", set.bounds_min[1]);
+        let width = set.bounds_max[0] - set.bounds_min[0];
+        assert!(
+            (width - 2.94 * ROCKET_LAUNCHER_SCALE).abs() < 0.05,
+            "width ({width}) should match scaled rocket truck without diorama"
+        );
     }
 
     #[test]

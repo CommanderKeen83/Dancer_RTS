@@ -58,11 +58,11 @@ fn look(kind: UnitKind) -> Look {
             barrel: None,
         },
         UnitKind::RocketLauncher => Look {
-            body: BoxPart::flat((0.0, 0.22, 0.0), (0.72, 0.22, 0.96)),
-            turret: Some(BoxPart::flat((0.0, 0.46, 0.28), (0.64, 0.30, 0.34))),
+            body: BoxPart::flat((0.0, 0.18, 0.04), (0.82, 0.36, 1.30)),
+            turret: Some(BoxPart::flat((0.0, 0.57, 0.42), (0.82, 0.42, 0.53))),
             barrel: Some(BoxPart {
-                center: (0.0, 0.67, -0.14),
-                size: (0.56, 0.34, 0.62),
+                center: (0.0, 0.58, -0.23),
+                size: (0.52, 0.38, 0.72),
                 pitch_deg: -28.0,
             }),
         },
@@ -72,9 +72,9 @@ fn look(kind: UnitKind) -> Look {
             barrel: None,
         },
         UnitKind::LightTank => Look {
-            body: BoxPart::flat((0.0, 0.175, 0.0), (0.74, 0.35, 0.92)),
-            turret: Some(BoxPart::flat((0.0, 0.45, -0.04), (0.40, 0.20, 0.42))),
-            barrel: Some(BoxPart::flat((0.0, 0.46, 0.39), (0.12, 0.10, 0.48))),
+            body: BoxPart::flat((0.0, 0.17, 0.02), (0.72, 0.34, 1.09)),
+            turret: Some(BoxPart::flat((0.0, 0.465, -0.02), (0.46, 0.25, 0.55))),
+            barrel: Some(BoxPart::flat((0.0, 0.45, 0.48), (0.13, 0.13, 0.55))),
         },
         UnitKind::Artillery => Look {
             body: BoxPart::flat((0.0, 0.14, 0.03), (1.02, 0.28, 1.02)),
@@ -474,6 +474,10 @@ fn draw_unit_model_with_ammo(
     deploy_progress: f32,
     models: &UnitModels,
 ) {
+    if kind == UnitKind::LightTank {
+        models.draw_light_tank(d3, ground, yaw, color, selected);
+        return;
+    }
     if kind == UnitKind::HeavyTank {
         models.draw_heavy_tank(d3, ground, yaw, color, selected);
         return;
@@ -483,7 +487,7 @@ fn draw_unit_model_with_ammo(
         return;
     }
     if kind == UnitKind::RocketLauncher {
-        draw_rocket_launcher_model(d3, ground, yaw, color, ammo.unwrap_or(12));
+        models.draw_rocket_launcher(d3, ground, yaw, color, selected, ammo.unwrap_or(12));
         return;
     }
     let l = look(kind);
@@ -494,80 +498,6 @@ fn draw_unit_model_with_ammo(
         }
         if let Some(barrel) = l.barrel {
             draw_part(d3, barrel, darken_more(color));
-        }
-    });
-}
-
-/// Draws a 6-wheeled military rocket truck with a forward cab and an elevated 12-tube rocket rack.
-/// Individual rocket tips visibly deplete as the 12-rocket salvo fires and repopulate at a Depot.
-fn draw_rocket_launcher_model(
-    d3: &mut impl RaylibDraw3D,
-    ground: Vector3,
-    yaw: f32,
-    color: Color,
-    ammo: u32,
-) {
-    use sola_raylib::ffi;
-
-    let tire_color = Color::new(28, 30, 36, 255);
-    let glass_color = Color::new(34, 48, 64, 255);
-    let tube_plate = Color::new(24, 28, 36, 255);
-    let rocket_tip = Color::new(235, 92, 54, 255);
-    let dark = darken(color);
-    let darker = darken_more(color);
-    let l = look(UnitKind::RocketLauncher);
-    let loaded = ammo.min(12) as usize;
-
-    with_yaw_transform(ground, yaw, || {
-        // 6 chunky truck wheels (front, mid, rear axles)
-        for &z in &[0.30_f32, -0.06, -0.35] {
-            for &sx in &[-1.0_f32, 1.0] {
-                d3.draw_cube(Vector3::new(sx * 0.35, 0.11, z), 0.12, 0.22, 0.22, tire_color);
-            }
-        }
-        // Flatbed truck chassis
-        draw_part(d3, l.body, color);
-        // Front armored cab + dark windshield + roof cap
-        if let Some(cab) = l.turret {
-            draw_part(d3, cab, color);
-            d3.draw_cube(Vector3::new(0.0, 0.50, 0.45), 0.52, 0.14, 0.04, glass_color);
-            d3.draw_cube(Vector3::new(0.0, 0.62, 0.27), 0.60, 0.05, 0.30, dark);
-        }
-        // Rear launcher turntable pedestal
-        d3.draw_cube(Vector3::new(0.0, 0.39, -0.18), 0.34, 0.18, 0.34, darker);
-
-        // Angled 12-tube rocket launcher rack on top of the truck bed
-        if let Some(rack) = l.barrel {
-            unsafe {
-                ffi::rlPushMatrix();
-                ffi::rlTranslatef(rack.center.0, rack.center.1, rack.center.2);
-                ffi::rlRotatef(rack.pitch_deg, 1.0, 0.0, 0.0);
-            }
-            // Main armored launcher pod housing
-            d3.draw_cube(Vector3::zero(), rack.size.0, rack.size.1, rack.size.2, dark);
-            // Dark front muzzle face
-            d3.draw_cube(
-                Vector3::new(0.0, 0.0, rack.size.2 * 0.5 + 0.01),
-                rack.size.0 - 0.06,
-                rack.size.1 - 0.06,
-                0.03,
-                tube_plate,
-            );
-            // 4x3 grid of rocket warhead tips for currently loaded rockets
-            for idx in 0..loaded {
-                let col = (idx % 4) as f32 - 1.5;
-                let row = (idx / 4) as f32 - 1.0;
-                d3.draw_cube(
-                    Vector3::new(col * 0.115, row * 0.085, rack.size.2 * 0.5 + 0.045),
-                    0.07,
-                    0.06,
-                    0.07,
-                    rocket_tip,
-                );
-            }
-            unsafe {
-                ffi::rlPopMatrix();
-            }
         }
     });
 }
