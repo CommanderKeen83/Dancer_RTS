@@ -91,9 +91,9 @@ fn look(kind: UnitKind) -> Look {
             barrel: Some(BoxPart::flat((0.0, 0.59, 0.45), (0.15, 0.13, 0.54))),
         },
         UnitKind::HeavyTank => Look {
-            body: BoxPart::flat((0.0, 0.22, 0.0), (1.06, 0.44, 1.62)),
-            turret: Some(BoxPart::flat((0.0, 0.66, 0.02), (0.68, 0.44, 0.74))),
-            barrel: Some(BoxPart::flat((0.0, 0.61, 1.02), (0.14, 0.16, 1.02))),
+            body: BoxPart::flat((0.0, 0.23, -0.04), (1.05, 0.46, 1.47)),
+            turret: Some(BoxPart::flat((0.0, 0.65, -0.04), (0.71, 0.46, 0.80))),
+            barrel: Some(BoxPart::flat((0.0, 0.58, 0.82), (0.22, 0.22, 1.02))),
         },
     }
 }

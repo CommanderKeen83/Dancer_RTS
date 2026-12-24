@@ -1,11 +1,11 @@
 use sola_raylib::ffi;
 use sola_raylib::prelude::*;
 
-const HEAVY_TANK_PATH: &str = "assets/Heavy Tank.glb";
+const HEAVY_TANK_PATH: &str = "assets/Heavy Tank_blocky.glb";
 
-/// Uniform scale applied to `assets/Heavy Tank.glb` so its hull width (~1.06 world units)
+/// Uniform scale applied to `assets/Heavy Tank_blocky.glb` so its hull width (~1.05 world units)
 /// matches `UnitKind::HeavyTank`'s `0.5` collision radius and stands imposingly above MediumTank.
-pub const HEAVY_TANK_SCALE: f32 = 0.28;
+pub const HEAVY_TANK_SCALE: f32 = 0.30;
 
 /// Directional-lit vertex shader for 3D unit models.
 /// Transforms normals into world space via `matModel` so lighting stays aligned with the terrain
@@ -90,6 +90,14 @@ enum MaterialBucket {
 
 fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<[f32; 3]>) -> (MaterialBucket, [u8; 4]) {
     match name {
+        // 4-tone pixel-art armor ramp preserves baked voxel contrast under team/selection tint
+        "Pix_olive_hi" => (MaterialBucket::PrimaryArmor, [255, 255, 255, 255]),
+        "Pix_olive_mid" => (MaterialBucket::PrimaryArmor, [216, 216, 216, 255]),
+        "Pix_olive_dark" => (MaterialBucket::PrimaryArmor, [164, 164, 164, 255]),
+        "Pix_olive_deep" => (MaterialBucket::PrimaryArmor, [116, 116, 116, 255]),
+        "Pix_lamp_glow" => (MaterialBucket::Emissive, [255, 206, 82, 255]),
+        "Pix_visor_cyan" => (MaterialBucket::Emissive, [64, 226, 242, 255]),
+        // Legacy retro material names kept for compatibility
         "Mat_Retro_Armor_Olive" => (MaterialBucket::PrimaryArmor, [255, 255, 255, 255]),
         "Mat_Retro_Armor_DarkOlive" => (MaterialBucket::SecondaryArmor, [255, 255, 255, 255]),
         "Mat_Retro_Headlight" => (MaterialBucket::Emissive, [255, 214, 112, 255]),
@@ -122,10 +130,23 @@ fn classify_material(name: &str, base_color: Option<[f32; 4]>, emissive: Option<
                 );
             }
             let color = match name {
+                "Pix_steel_hi" => [150, 158, 170, 255],
+                "Pix_steel_mid" => [102, 108, 118, 255],
+                "Pix_steel_dark" => [62, 66, 74, 255],
+                "Pix_track_a" => [76, 80, 86, 255],
+                "Pix_track_b" => [48, 52, 58, 255],
+                "Pix_rubber" | "Mat_Retro_Rubber" => [36, 38, 42, 255],
+                "Pix_void_black" | "Mat_Retro_Void" => [18, 20, 24, 255],
+                "Pix_rust_hi" => [168, 98, 60, 255],
+                "Pix_rust_dark" => [112, 62, 40, 255],
+                "Pix_wood_hi" => [168, 122, 74, 255],
+                "Pix_wood_dark" => [116, 82, 48, 255],
+                "Pix_canvas" => [184, 172, 136, 255],
+                "Pix_cream" => [238, 228, 200, 255],
+                "Pix_red_mid" => [206, 56, 46, 255],
+                "Pix_hazard_yel" => [240, 194, 42, 255],
                 "Mat_Retro_Gunmetal" => [78, 84, 94, 255],
                 "Mat_Retro_TrackSteel" => [62, 66, 72, 255],
-                "Mat_Retro_Rubber" => [36, 38, 42, 255],
-                "Mat_Retro_Void" => [20, 22, 26, 255],
                 "Mat_Retro_ExhaustRust" => [134, 80, 54, 255],
                 "Mat_Retro_Wood" => [144, 104, 64, 255],
                 "Mat_Retro_Canvas" => [178, 166, 132, 255],
@@ -241,7 +262,7 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
                     .and_then(|n| n.get("name"))
                     .and_then(Json::as_str)
                     .unwrap_or("");
-                !name.to_ascii_lowercase().starts_with("diorama")
+                !name.to_ascii_lowercase().contains("diorama")
             })
             .collect()
     };
@@ -250,7 +271,7 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
     let mut secondary_armor = Vec::new();
     let mut fixed_details = Vec::new();
     let mut emissive = Vec::new();
-    let mut muzzle_acc = ([0.0_f64; 3], 0usize);
+    let mut cannon_points: Vec<[f32; 3]> = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn visit_node(
@@ -266,11 +287,11 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
         secondary_armor: &mut Vec<MeshBatch>,
         fixed_details: &mut Vec<MeshBatch>,
         emissive: &mut Vec<MeshBatch>,
-        muzzle_acc: &mut ([f64; 3], usize),
+        cannon_points: &mut Vec<[f32; 3]>,
     ) -> Result<(), String> {
         let node = nodes.get(node_idx).ok_or("node index out of bounds")?;
         let name = node.get("name").and_then(Json::as_str).unwrap_or("");
-        if name.to_ascii_lowercase().starts_with("diorama") {
+        if name.to_ascii_lowercase().contains("diorama") {
             return Ok(());
         }
 
@@ -318,13 +339,8 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
                     compute_flat_normals(&positions, &indices)
                 };
 
-                if name == "Gun_BoreVoid" {
-                    for &p in &positions {
-                        muzzle_acc.0[0] += p[0] as f64;
-                        muzzle_acc.0[1] += p[1] as f64;
-                        muzzle_acc.0[2] += p[2] as f64;
-                        muzzle_acc.1 += 1;
-                    }
+                if name == "Gun_BoreVoid" || name == "Voxel_MainCannon" {
+                    cannon_points.extend_from_slice(&positions);
                 }
 
                 let (mat_name, base_color, emissive_factor) = prim
@@ -369,7 +385,7 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
                         secondary_armor,
                         fixed_details,
                         emissive,
-                        muzzle_acc,
+                        cannon_points,
                     )?;
                 }
             }
@@ -391,7 +407,7 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
             &mut secondary_armor,
             &mut fixed_details,
             &mut emissive,
-            &mut muzzle_acc,
+            &mut cannon_points,
         )?;
     }
 
@@ -430,12 +446,26 @@ pub fn parse_heavy_tank_glb(bytes: &[u8]) -> Result<HeavyTankMeshSet, String> {
         }
     }
 
-    let muzzle_pos = if muzzle_acc.1 > 0 {
-        let inv = 1.0 / muzzle_acc.1 as f64;
+    let muzzle_pos = if !cannon_points.is_empty() {
+        let max_z = cannon_points
+            .iter()
+            .map(|p| p[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = [0.0_f64; 3];
+        let mut count = 0usize;
+        for &p in &cannon_points {
+            if p[2] >= max_z - 0.08 {
+                sum[0] += p[0] as f64;
+                sum[1] += p[1] as f64;
+                sum[2] += p[2] as f64;
+                count += 1;
+            }
+        }
+        let inv = 1.0 / count.max(1) as f64;
         Some([
-            (muzzle_acc.0[0] * inv) as f32 * HEAVY_TANK_SCALE,
-            ((muzzle_acc.0[1] * inv) as f32 - raw_min_y) * HEAVY_TANK_SCALE,
-            (muzzle_acc.0[2] * inv) as f32 * HEAVY_TANK_SCALE,
+            (sum[0] * inv) as f32 * HEAVY_TANK_SCALE,
+            ((sum[1] * inv) as f32 - raw_min_y) * HEAVY_TANK_SCALE,
+            (sum[2] * inv) as f32 * HEAVY_TANK_SCALE,
         ])
     } else {
         None
@@ -1163,11 +1193,10 @@ mod tests {
     #[test]
     fn heavy_tank_glb_parses_without_diorama_and_aligns_forward_on_ground() {
         let bytes = std::fs::read(HEAVY_TANK_PATH)
-            .expect("assets/Heavy Tank.glb should exist in workspace");
-        let set = parse_heavy_tank_glb(&bytes).expect("Heavy Tank.glb should parse cleanly");
+            .expect("assets/Heavy Tank_blocky.glb should exist in workspace");
+        let set = parse_heavy_tank_glb(&bytes).expect("Heavy Tank_blocky.glb should parse cleanly");
 
         assert!(!set.primary_armor.is_empty(), "primary armor batch should be populated");
-        assert!(!set.secondary_armor.is_empty(), "secondary armor batch should be populated");
         assert!(!set.fixed_details.is_empty(), "fixed detail batch should be populated");
         assert!(!set.emissive.is_empty(), "emissive batch should be populated");
 
@@ -1185,20 +1214,20 @@ mod tests {
                 b.indices.len() / 3
             })
             .sum();
-        assert_eq!(total_tris, 32_422, "all HeavyTank_Root triangles should be preserved");
+        assert_eq!(total_tris, 13_232, "all HeavyTank_Root triangles should be preserved");
 
-        // Tracks rest flush on Y = 0 and diorama plinth (width > 2.0 scaled) is excluded
+        // Tracks rest flush on Y = 0 and diorama base is excluded
         assert!(set.bounds_min[1].abs() < 1e-4, "bottom should sit on y=0, got {}", set.bounds_min[1]);
         let width = set.bounds_max[0] - set.bounds_min[0];
         assert!(
-            (width - 3.80 * HEAVY_TANK_SCALE).abs() < 0.05,
-            "width ({width}) should match scaled tank hull without diorama"
+            (width - 3.50 * HEAVY_TANK_SCALE).abs() < 0.05,
+            "width ({width}) should match scaled blocky tank hull without diorama"
         );
 
         // Straightened turret aligns the gun muzzle on X ≈ 0 pointing forward along +Z
-        let muzzle = set.muzzle_pos.expect("Gun_BoreVoid muzzle should be detected");
+        let muzzle = set.muzzle_pos.expect("cannon muzzle tip should be detected");
         assert!(muzzle[0].abs() < 0.02, "muzzle X should be centered, got {}", muzzle[0]);
-        assert!(muzzle[1] > 0.5 && muzzle[1] < 0.8, "muzzle Y unexpected: {}", muzzle[1]);
-        assert!(muzzle[2] > 1.3 && muzzle[2] < 1.7, "muzzle Z should point forward (+Z): {}", muzzle[2]);
+        assert!(muzzle[1] > 0.5 && muzzle[1] < 0.75, "muzzle Y unexpected: {}", muzzle[1]);
+        assert!(muzzle[2] > 1.2 && muzzle[2] < 1.45, "muzzle Z should point forward (+Z): {}", muzzle[2]);
     }
 }
