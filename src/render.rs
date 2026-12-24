@@ -6,6 +6,7 @@ pub mod portrait;
 pub mod projectiles;
 pub mod target;
 pub mod terrain;
+pub mod unit_models;
 pub mod units;
 
 use sola_raylib::ffi;
@@ -25,12 +26,14 @@ use portrait::PortraitSet;
 use projectiles::draw_projectiles;
 use target::{LowResTarget, Viewport};
 use terrain::TerrainRenderer;
+use unit_models::UnitModels;
 use units::{draw_attack_ranges, draw_paths, draw_units};
 
 pub struct Renderer {
     pub camera: GameCamera,
     target: LowResTarget,
     terrain: TerrainRenderer,
+    unit_models: UnitModels,
     portraits: PortraitSet,
 }
 
@@ -75,6 +78,7 @@ impl Renderer {
             camera: GameCamera::new(),
             target: LowResTarget::new(rl, thread),
             terrain: TerrainRenderer::new(rl, thread, map, initial_fog),
+            unit_models: UnitModels::new(rl, thread),
             portraits: PortraitSet::new(rl, thread),
         }
     }
@@ -131,7 +135,14 @@ impl Renderer {
             let mut d3 = t.begin_mode3D(cam);
             self.terrain.draw(&mut d3);
             draw_export_zone(&mut d3, &sim.world);
-            draw_units(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
+            draw_units(
+                &mut d3,
+                &sim.world,
+                alpha,
+                selection,
+                ui.hovered_group(),
+                &self.unit_models,
+            );
             draw_buildings(&mut d3, &sim.world, alpha, selection, ui.hovered_group());
             draw_radar_blips(&mut d3, &sim.world, alpha);
             draw_paths(&mut d3, &sim.world, alpha, selection);
@@ -151,7 +162,8 @@ impl Renderer {
 
         // Pass 1b: portrait textures, only while the panel is on screen
         if !rendered_groups.is_empty() {
-            self.portraits.render(&mut d, thread, rendered_groups, time);
+            self.portraits
+                .render(&mut d, thread, rendered_groups, time, &self.unit_models);
         }
 
         // Pass 2: upscale to the window

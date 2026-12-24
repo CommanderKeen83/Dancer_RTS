@@ -1,7 +1,8 @@
 use sola_raylib::prelude::*;
 
 use super::buildings::{building_footprint_extent, building_model_height, draw_building_model};
-use super::units::{draw_unit_model, model_height, owner_color_by_id};
+use super::unit_models::UnitModels;
+use super::units::{draw_unit_model, model_height, owner_color_by_id, unit_portrait_extent};
 use crate::sim::defs::EntityKind;
 use crate::ui::{PortraitGroup, MAX_PORTRAIT_TILES};
 
@@ -35,11 +36,15 @@ impl Portrait {
         owner: u8,
         time: f32,
         phase: f32,
+        models: &UnitModels,
     ) {
         let (h, radius, pad_size) = match kind {
             EntityKind::Unit(u) => {
                 let h = model_height(u);
-                (h, 2.6 + h, 3.0)
+                let reach = unit_portrait_extent(u);
+                let radius = (2.6 + h).max(reach * 2.75);
+                let pad = (reach * 2.0 + 0.6).max(3.0);
+                (h, radius, pad)
             }
             EntityKind::Building(b) => {
                 let h = building_model_height(b);
@@ -66,7 +71,7 @@ impl Portrait {
         );
         match kind {
             EntityKind::Unit(u) => {
-                draw_unit_model(&mut d3, u, Vector3::zero(), 0.0, owner_color_by_id(owner));
+                draw_unit_model(&mut d3, u, Vector3::zero(), 0.0, owner_color_by_id(owner), models);
             }
             EntityKind::Building(b) => {
                 draw_building_model(&mut d3, b, Vector3::zero(), owner_color_by_id(owner));
@@ -123,17 +128,18 @@ impl PortraitSet {
         thread: &RaylibThread,
         groups: &[PortraitGroup],
         time: f32,
+        models: &UnitModels,
     ) {
         match groups.len() {
             0 => {}
             1 => {
                 let g = groups[0];
-                self.single.render(d, thread, g.kind, g.owner, time, 0.0);
+                self.single.render(d, thread, g.kind, g.owner, time, 0.0, models);
             }
             _ => {
                 for (i, (portrait, g)) in self.small.iter_mut().zip(groups.iter()).enumerate() {
                     let phase = i as f32 * SLOT_PHASE_STEP;
-                    portrait.render(d, thread, g.kind, g.owner, time, phase);
+                    portrait.render(d, thread, g.kind, g.owner, time, phase, models);
                 }
             }
         }

@@ -1,5 +1,6 @@
 use sola_raylib::prelude::*;
 
+use super::unit_models::UnitModels;
 use crate::config::LOCAL_PLAYER;
 use crate::selection::Selection;
 use crate::sim::components::{AnchorPhase, Position, Weapon};
@@ -90,9 +91,9 @@ fn look(kind: UnitKind) -> Look {
             barrel: Some(BoxPart::flat((0.0, 0.59, 0.45), (0.15, 0.13, 0.54))),
         },
         UnitKind::HeavyTank => Look {
-            body: BoxPart::flat((0.0, 0.30, 0.0), (0.95, 0.60, 0.98)),
-            turret: Some(BoxPart::flat((0.0, 0.775, 0.0), (0.70, 0.35, 0.70))),
-            barrel: Some(BoxPart::flat((0.0, 0.79, 0.55), (0.22, 0.18, 0.60))),
+            body: BoxPart::flat((0.0, 0.22, 0.0), (1.06, 0.44, 1.62)),
+            turret: Some(BoxPart::flat((0.0, 0.66, 0.02), (0.68, 0.44, 0.74))),
+            barrel: Some(BoxPart::flat((0.0, 0.61, 1.02), (0.14, 0.16, 1.02))),
         },
     }
 }
@@ -193,6 +194,19 @@ pub fn model_height(kind: UnitKind) -> f32 {
 /// Height at which selection projects a unit's center for tie-breaking.
 pub fn visual_center(kind: UnitKind) -> f32 {
     model_height(kind) / 2.0
+}
+
+/// Maximum horizontal reach from the unit's local origin across hull, turret, and barrel.
+/// Used to keep long-barreled models framed inside the orbiting portrait camera.
+pub fn unit_portrait_extent(kind: UnitKind) -> f32 {
+    let l = look(kind);
+    let mut reach = 0.0_f32;
+    for part in [Some(l.body), l.turret, l.barrel].into_iter().flatten() {
+        let rx = part.center.0.abs() + part.size.0 * 0.5;
+        let rz = part.center.2.abs() + part.size.2 * 0.5;
+        reach = reach.max(rx).max(rz);
+    }
+    reach
 }
 
 fn darken(c: Color) -> Color {
@@ -343,6 +357,7 @@ pub fn draw_units(
     alpha: f32,
     selection: &Selection,
     hovered: Option<(EntityKind, u8)>,
+    models: &UnitModels,
 ) {
     for (e, _) in world.positions.iter() {
         let Some(&kind) = world.kinds.get(e) else {
@@ -358,7 +373,7 @@ pub fn draw_units(
         let color = if is_selected { Color::GREEN } else { owner_color(world, e) };
         let ground = Vector3::new(at.x, world.map.height_at(at.x, at.z), at.z);
         let ammo = world.weapons.get(e).and_then(|w| w.ammo);
-        draw_unit_model_with_ammo(d3, kind, ground, yaw, color, ammo);
+        draw_unit_model_with_ammo(d3, kind, ground, yaw, color, is_selected, ammo, models);
         if let Some(anchor) = world.anchors.get(e) {
             let progress = anchor.deploy_progress();
             if progress > 0.0 {
@@ -400,19 +415,27 @@ pub fn draw_unit_model(
     ground: Vector3,
     yaw: f32,
     color: Color,
+    models: &UnitModels,
 ) {
     let default_ammo = kind.def().weapon.and_then(|w| w.max_ammo);
-    draw_unit_model_with_ammo(d3, kind, ground, yaw, color, default_ammo);
+    draw_unit_model_with_ammo(d3, kind, ground, yaw, color, false, default_ammo, models);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_unit_model_with_ammo(
     d3: &mut impl RaylibDraw3D,
     kind: UnitKind,
     ground: Vector3,
     yaw: f32,
     color: Color,
+    selected: bool,
     ammo: Option<u32>,
+    models: &UnitModels,
 ) {
+    if kind == UnitKind::HeavyTank {
+        models.draw_heavy_tank(d3, ground, yaw, color, selected);
+        return;
+    }
     if kind == UnitKind::RocketLauncher {
         draw_rocket_launcher_model(d3, ground, yaw, color, ammo.unwrap_or(12));
         return;

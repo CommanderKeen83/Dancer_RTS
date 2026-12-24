@@ -598,10 +598,10 @@ mod tests {
         cam.set_view(Vector3::new(0.0, 0.0, 0.0), 8.0);
         let win = win_size();
 
-        let east_tip = world_to_window(&cam, Vector3::new(0.78, 0.79, 0.0), win).unwrap();
-        let west_tip = world_to_window(&cam, Vector3::new(-0.78, 0.79, 0.0), win).unwrap();
+        let east_tip = world_to_window(&cam, Vector3::new(1.35, 0.61, 0.0), win).unwrap();
+        let west_tip = world_to_window(&cam, Vector3::new(-1.35, 0.61, 0.0), win).unwrap();
 
-        // Facing East (+PI/2): barrel extends along +X out to 0.85
+        // Facing East (+PI/2): barrel extends along +X out to 1.53
         w.facings.insert(tank, Facing(FRAC_PI_2));
         w.prev_facings.insert(tank, PrevFacing(Facing(FRAC_PI_2)));
 
@@ -613,7 +613,7 @@ mod tests {
         click_at(&mut sel, &w, &cam, west_tip);
         assert!(!sel.contains(tank), "empty space behind East-facing tank should miss");
 
-        // Rotate to face West (-PI/2): barrel now extends along -X out to -0.85
+        // Rotate to face West (-PI/2): barrel now extends along -X out to -1.53
         w.facings.insert(tank, Facing(-FRAC_PI_2));
         w.prev_facings.insert(tank, PrevFacing(Facing(-FRAC_PI_2)));
 
