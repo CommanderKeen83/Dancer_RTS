@@ -2,6 +2,7 @@ use sola_raylib::prelude::*;
 use crate::{
     config::*,
     input::FrameInput,
+    menu::{AppScreen, MainMenu, MenuAction, MenuInput},
     render::{
         buildings::BuildPreview,
         camera::{FollowTarget, GameCamera},
@@ -24,6 +25,11 @@ use crate::{
 pub struct Application {
     renderer: Renderer,   // drops first: frees GPU resources while the window still exists
     ui: Ui,
+    menu: MainMenu,
+    screen: AppScreen,
+    has_active_game: bool,
+    difficulty: AiDifficulty,
+    should_exit: bool,
     selection: Selection,
     pending_order: Option<PendingOrder>,
     build_preview: Option<BuildPreview>,
@@ -45,10 +51,13 @@ impl Application {
             .resizable()
             .build();
 
+        // Disable Raylib's default ESC-to-close so ESC returns from gameplay to the Main Menu.
+        rl.set_exit_key(None);
         rl.set_target_fps(144);
 
+        let difficulty = AiDifficulty::Normal;
         let mut sim = Sim::new();
-        let ai = AiController::new(AI_PLAYER, AiDifficulty::Normal);
+        let ai = AiController::new(AI_PLAYER, difficulty);
         apply_ai_difficulty(&mut sim.world, &ai);
         let renderer = Renderer::new(&mut rl, &thread, &sim.world.map, sim.world.fog.local());
 
@@ -59,6 +68,11 @@ impl Application {
             ai,
             renderer,
             ui: Ui::new(),
+            menu: MainMenu::new(),
+            screen: AppScreen::MainMenu,
+            has_active_game: false,
+            difficulty,
+            should_exit: false,
             pending_order: None,
             build_preview: None,
             rally_preview: None,
@@ -69,16 +83,115 @@ impl Application {
     }
 
     pub fn run(&mut self) {
-        while !self.rl.window_should_close() {
+        while !self.rl.window_should_close() && !self.should_exit {
             let dt = self.rl.get_frame_time().min(0.25);
-            let mut input = self.handle_input();
-            if let Some(action) = self.ui.handle_input_timed(dt, &mut input) {
-                self.apply_ui_action(action);
+            match self.screen {
+                AppScreen::MainMenu => {
+                    let menu_input = self.handle_menu_input();
+                    if let Some(action) =
+                        self.menu
+                            .handle_input(&menu_input, self.has_active_game, self.difficulty)
+                    {
+                        self.apply_menu_action(action);
+                    }
+                    if !self.should_exit {
+                        match self.screen {
+                            AppScreen::MainMenu => self.renderer.draw_main_menu(
+                                &mut self.rl,
+                                &self.thread,
+                                &self.menu,
+                                self.has_active_game,
+                                self.difficulty,
+                            ),
+                            AppScreen::InGame => self.render(),
+                        }
+                    }
+                }
+                AppScreen::InGame => {
+                    let mut input = self.handle_input();
+                    if let Some(action) = self.ui.handle_input_timed(dt, &mut input) {
+                        self.apply_ui_action(action);
+                    }
+                    self.handle_pending_order(&mut input);
+                    if input.escape_pressed {
+                        self.return_to_main_menu();
+                        continue;
+                    }
+                    self.update(dt, &input);
+                    self.render();
+                }
             }
-            self.handle_pending_order(&mut input);
-            self.update(dt, &input);
-            self.render();
         }
+    }
+
+    fn handle_menu_input(&self) -> MenuInput {
+        MenuInput {
+            mouse_pos: self.rl.get_mouse_position(),
+            window_size: Vector2::new(
+                self.rl.get_screen_width() as f32,
+                self.rl.get_screen_height() as f32,
+            ),
+            left_pressed: self.rl.is_mouse_button_pressed(MouseButton::MOUSE_BUTTON_LEFT),
+            up_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_UP)
+                || self.rl.is_key_pressed(KeyboardKey::KEY_W),
+            down_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_DOWN)
+                || self.rl.is_key_pressed(KeyboardKey::KEY_S),
+            left_key_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_LEFT)
+                || self.rl.is_key_pressed(KeyboardKey::KEY_A),
+            right_key_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_RIGHT)
+                || self.rl.is_key_pressed(KeyboardKey::KEY_D),
+            confirm_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_ENTER)
+                || self.rl.is_key_pressed(KeyboardKey::KEY_SPACE),
+            escape_pressed: self.rl.is_key_pressed(KeyboardKey::KEY_ESCAPE),
+        }
+    }
+
+    fn apply_menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::NewGame => self.start_new_game(),
+            MenuAction::Continue => {
+                if self.has_active_game {
+                    self.screen = AppScreen::InGame;
+                }
+            }
+            MenuAction::SetDifficulty(difficulty) => {
+                self.difficulty = difficulty;
+                self.ai.set_difficulty(difficulty);
+                if self.has_active_game {
+                    apply_ai_difficulty(&mut self.sim.world, &self.ai);
+                }
+            }
+            MenuAction::ToggleFullscreen => {
+                self.rl.toggle_fullscreen();
+            }
+            MenuAction::Exit => {
+                self.should_exit = true;
+            }
+        }
+    }
+
+    fn start_new_game(&mut self) {
+        let mut sim = Sim::new();
+        let ai = AiController::new(AI_PLAYER, self.difficulty);
+        apply_ai_difficulty(&mut sim.world, &ai);
+        self.renderer.reset_for_new_game(sim.world.fog.local());
+        self.sim = sim;
+        self.ai = ai;
+        self.ui = Ui::new();
+        self.selection = Selection::new();
+        self.pending_order = None;
+        self.build_preview = None;
+        self.rally_preview = None;
+        self.order_queued_any = false;
+        self.accumulator = 0.0;
+        self.has_active_game = true;
+        self.screen = AppScreen::InGame;
+    }
+
+    fn return_to_main_menu(&mut self) {
+        self.selection.cancel_drag();
+        self.screen = AppScreen::MainMenu;
+        self.menu.on_open(self.has_active_game);
     }
 
     fn apply_ui_action(&mut self, action: UiAction) {

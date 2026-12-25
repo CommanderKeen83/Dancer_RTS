@@ -229,6 +229,10 @@ impl AiController {
         self.difficulty
     }
 
+    pub fn set_difficulty(&mut self, difficulty: AiDifficulty) {
+        self.difficulty = difficulty;
+    }
+
     /// Evaluates the current world state (strictly limited to `self.owner`'s vision, Radar,
     /// and public match info) and returns standard simulation [`Command`]s for this tick.
     pub fn update(&mut self, world: &World, tick: u64) -> Vec<Command> {

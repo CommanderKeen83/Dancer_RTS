@@ -2,6 +2,7 @@ pub mod buildings;
 pub mod camera;
 pub mod export_zone;
 pub mod fog;
+pub mod main_menu_bg;
 pub mod portrait;
 pub mod projectiles;
 pub mod target;
@@ -13,8 +14,9 @@ use sola_raylib::ffi;
 use sola_raylib::prelude::*;
 
 use crate::config::*;
+use crate::menu::MainMenu;
 use crate::selection::Selection;
-use crate::sim::{components::Position, fog::FogGrid, map::Map, Sim};
+use crate::sim::{ai::AiDifficulty, components::Position, fog::FogGrid, map::Map, Sim};
 use crate::ui::{PendingOrder, Ui};
 
 use buildings::{
@@ -22,6 +24,7 @@ use buildings::{
 };
 use camera::{GameCamera, PickRay};
 use export_zone::{draw_cargo_helicopter, draw_export_zone};
+use main_menu_bg::MainMenuBgRenderer;
 use portrait::PortraitSet;
 use projectiles::draw_projectiles;
 use target::{LowResTarget, Viewport};
@@ -35,6 +38,7 @@ pub struct Renderer {
     terrain: TerrainRenderer,
     unit_models: UnitModels,
     portraits: PortraitSet,
+    main_menu_bg: MainMenuBgRenderer,
 }
 
 /// World point -> window pixel, accounting for the low-res target and letterboxing.
@@ -80,7 +84,63 @@ impl Renderer {
             terrain: TerrainRenderer::new(rl, thread, map, initial_fog),
             unit_models: UnitModels::new(rl, thread),
             portraits: PortraitSet::new(rl, thread),
+            main_menu_bg: MainMenuBgRenderer::new(rl, thread),
         }
+    }
+
+    /// Resets the gameplay camera and snaps the fog-of-war texture when starting a New Game.
+    pub fn reset_for_new_game(&mut self, initial_fog: &FogGrid) {
+        self.camera = GameCamera::new();
+        self.terrain.reset_fog(initial_fog);
+    }
+
+    /// Renders the live animated 3D Main Menu background (shimmering stars + slowly Y-rotating planet
+    /// + twilight valley + Heavy Tank) and draws the full-resolution Main Menu UI over it.
+    pub fn draw_main_menu(
+        &mut self,
+        rl: &mut RaylibHandle,
+        thread: &RaylibThread,
+        menu: &MainMenu,
+        has_active_game: bool,
+        difficulty: AiDifficulty,
+    ) {
+        let rl_w = rl.get_screen_width();
+        let rl_h = rl.get_screen_height();
+        let win = Vector2::new(rl_w as f32, rl_h as f32);
+        let time = rl.get_time() as f32;
+        let is_fullscreen = rl.is_window_fullscreen();
+        let viewport = Viewport::new(rl_w, rl_h);
+
+        let mut d = rl.begin_drawing(thread);
+
+        // Pass 1: Animated 3D night skyline + valley + Heavy Tank into the low-res target
+        let (prev_near, prev_far) = unsafe {
+            let prev = (ffi::rlGetCullDistanceNear(), ffi::rlGetCullDistanceFar());
+            ffi::rlSetClipPlanes(0.2, 450.0);
+            prev
+        };
+        {
+            let mut t = d.begin_texture_mode(thread, &mut self.target.texture);
+            self.main_menu_bg.draw_into_target(&mut t, time);
+        }
+        unsafe {
+            ffi::rlSetClipPlanes(prev_near, prev_far);
+        }
+
+        // Pass 2: Upscale animated 3D background to the window
+        let src = Rectangle::new(0.0, 0.0, INTERNAL_WIDTH as f32, -(INTERNAL_HEIGHT as f32));
+        d.clear_background(Color::new(10, 8, 18, 255));
+        d.draw_texture_pro(
+            &self.target.texture,
+            src,
+            viewport.dest_rect(),
+            Vector2::zero(),
+            0.0,
+            Color::WHITE,
+        );
+
+        // Pass 3: Crisp full-resolution Main Menu overlay
+        menu.draw(&mut d, win, has_active_game, difficulty, is_fullscreen);
     }
 
     /// Window pixel -> point on the 3D terrain surface, through letterbox and low-res target.

@@ -212,6 +212,14 @@ impl FogGpu {
             let _ = self.texture.update_texture(self.state.pixels());
         }
     }
+
+    /// Immediately snaps the fog texture to `grid` without fade-in smoothing (used on New Game).
+    pub fn reset(&mut self, grid: &FogGrid) {
+        self.state.initialized = false;
+        if self.state.update(grid, 0.0) {
+            let _ = self.texture.update_texture(self.state.pixels());
+        }
+    }
 }
 
 #[cfg(test)]

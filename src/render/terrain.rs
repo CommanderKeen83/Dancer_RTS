@@ -224,6 +224,10 @@ impl TerrainRenderer {
         self.fog.sync(fog_grid, dt);
     }
 
+    pub fn reset_fog(&mut self, fog_grid: &FogGrid) {
+        self.fog.reset(fog_grid);
+    }
+
     pub fn draw(&self, d3: &mut impl RaylibDraw3D) {
         for model in &self.chunks {
             d3.draw_model(model, Vector3::zero(), 1.0, Color::WHITE);
