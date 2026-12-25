@@ -71,6 +71,18 @@ pub fn viewport_scale(win: Vector2) -> f32 {
     Viewport::new(win.x as i32, win.y as i32).scale() as f32
 }
 
+/// Visible bounds `(min, max)` of the upscaled 3D viewport in window pixels, clamped to `[0, win]`
+/// so letterbox bars outside the rendered camera area are excluded.
+pub fn viewport_rect(win: Vector2) -> (Vector2, Vector2) {
+    let dest = Viewport::new(win.x as i32, win.y as i32).dest_rect();
+    let min = Vector2::new(dest.x.max(0.0), dest.y.max(0.0));
+    let max = Vector2::new(
+        (dest.x + dest.width).min(win.x),
+        (dest.y + dest.height).min(win.y),
+    );
+    (min, max)
+}
+
 impl Renderer {
     pub fn new(
         rl: &mut RaylibHandle,

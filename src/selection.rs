@@ -8,18 +8,29 @@ use crate::render::{
     buildings::{building_bounds, building_visual_center},
     camera::{GameCamera, PickRay},
     units::{render_facing, render_position, unit_bounds, visual_center, Obb},
-    viewport_scale, window_to_ray, window_to_texel_ray, world_to_window,
+    viewport_rect, viewport_scale, window_to_ray, window_to_texel_ray, world_to_window,
 };
 use crate::sim::{defs::EntityKind, ecs::Entity, World};
 
 pub const DRAG_THRESHOLD: f32 = 6.0;         // px; below this a drag counts as a click
+pub const DOUBLE_CLICK_TIME: f32 = 0.4;      // seconds between clicks to trigger double-click
+const DOUBLE_CLICK_DIST: f32 = 12.0;         // px tolerance for overlapping same-kind entities
 const CLICK_PICK_MARGIN_INTERNAL: f32 = 2.0; // low-res px around a unit's rendered bounds
+
+#[derive(Clone, Copy)]
+struct LastClick {
+    entity: Entity,
+    kind: EntityKind,
+    pos: Vector2,
+    elapsed: f32,
+}
 
 pub struct Selection {
     selected: HashSet<Entity>,
     drag_start: Option<Vector2>,
     press_hit: Option<Entity>,
     mouse_now: Vector2,
+    last_click: Option<LastClick>,
 }
 
 impl Selection {
@@ -29,6 +40,7 @@ impl Selection {
             drag_start: None,
             press_hit: None,
             mouse_now: Vector2::zero(),
+            last_click: None,
         }
     }
 
@@ -48,11 +60,13 @@ impl Selection {
     /// Keep only entities of this group.
     pub fn narrow_to(&mut self, world: &World, kind: EntityKind, owner: u8) {
         self.selected.retain(|&e| is_group(world, e, kind, owner));
+        self.last_click = None;
     }
 
     /// Drop entities of this group.
     pub fn remove_group(&mut self, world: &World, kind: EntityKind, owner: u8) {
         self.selected.retain(|&e| !is_group(world, e, kind, owner));
+        self.last_click = None;
     }
 
     /// Selected entities in a stable order (use this when turning selection into commands).
@@ -77,13 +91,31 @@ impl Selection {
     pub fn cancel_drag(&mut self) {
         self.drag_start = None;
         self.press_hit = None;
+        self.last_click = None;
     }
 
-    pub fn update(&mut self, input: &FrameInput, world: &World, camera: &GameCamera, alpha: f32) {
+    pub fn update(
+        &mut self,
+        dt: f32,
+        input: &FrameInput,
+        world: &World,
+        camera: &GameCamera,
+        alpha: f32,
+    ) {
         // forget units that died
         self.selected.retain(|e| world.entities.is_alive(*e));
         if self.press_hit.is_some_and(|e| !world.entities.is_alive(e)) {
             self.press_hit = None;
+        }
+
+        if let Some(last) = &mut self.last_click {
+            last.elapsed += dt;
+            if last.elapsed > DOUBLE_CLICK_TIME {
+                self.last_click = None;
+            }
+        }
+        if input.right_pressed {
+            self.last_click = None;
         }
 
         self.mouse_now = input.mouse_pos;
@@ -106,13 +138,52 @@ impl Selection {
                     let hit = pick_unit_at(world, camera, input.window_size, alpha, input.mouse_pos)
                         .or_else(|| press_hit.filter(|&e| is_selectable(world, e)));
                     if let Some(e) = hit {
-                        self.selected.insert(e);
+                        let kind = world.entity_kind(e);
+                        let is_double_click = kind.is_some_and(|k| {
+                            self.last_click.is_some_and(|last| {
+                                last.elapsed <= DOUBLE_CLICK_TIME
+                                    && last.kind == k
+                                    && (last.entity == e
+                                        || dist_sq(last.pos, input.mouse_pos)
+                                            <= DOUBLE_CLICK_DIST * DOUBLE_CLICK_DIST)
+                            })
+                        });
+
+                        if is_double_click {
+                            self.last_click = None;
+                            self.selected.insert(e);
+                            if let Some(k) = kind {
+                                for other in same_kind_in_viewport(
+                                    world,
+                                    camera,
+                                    input.window_size,
+                                    alpha,
+                                    k,
+                                ) {
+                                    self.selected.insert(other);
+                                }
+                            }
+                        } else {
+                            self.selected.insert(e);
+                            self.last_click = kind.map(|k| LastClick {
+                                entity: e,
+                                kind: k,
+                                pos: input.mouse_pos,
+                                elapsed: 0.0,
+                            });
+                        }
+                    } else {
+                        self.last_click = None;
                     }
                 } else {
+                    self.last_click = None;
                     for e in units_in_rect(world, camera, input.window_size, alpha, min, max) {
                         self.selected.insert(e);
                     }
                 }
+            } else {
+                // Release without a tracked map press (e.g. click consumed by UI or cancelled)
+                self.last_click = None;
             }
         }
     }
@@ -305,6 +376,12 @@ fn project_obb(camera: &GameCamera, obb: Obb, win: Vector2) -> Option<(Vector2, 
     Some((Vector2::new(min_x, min_y), Vector2::new(max_x, max_y)))
 }
 
+fn dist_sq(a: Vector2, b: Vector2) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    dx * dx + dy * dy
+}
+
 fn point_to_rect_dist_sq(p: Vector2, min: Vector2, max: Vector2) -> f32 {
     let dx = (min.x - p.x).max(0.0).max(p.x - max.x);
     let dy = (min.y - p.y).max(0.0).max(p.y - max.y);
@@ -313,6 +390,72 @@ fn point_to_rect_dist_sq(p: Vector2, min: Vector2, max: Vector2) -> f32 {
 
 fn rects_overlap(a_min: Vector2, a_max: Vector2, b_min: Vector2, b_max: Vector2) -> bool {
     a_min.x <= b_max.x && a_max.x >= b_min.x && a_min.y <= b_max.y && a_max.y >= b_min.y
+}
+
+fn point_in_rect(p: Vector2, min: Vector2, max: Vector2) -> bool {
+    p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y
+}
+
+/// True if any part of `e`'s rendered 3D pick bounds overlaps `[min, max]` in window pixels.
+fn entity_visible_in_rect(
+    world: &World,
+    camera: &GameCamera,
+    win: Vector2,
+    alpha: f32,
+    e: Entity,
+    min: Vector2,
+    max: Vector2,
+) -> bool {
+    let Some((boxes, center)) = entity_pick_geometry(world, e, alpha) else {
+        return false;
+    };
+    let mut projected_any = false;
+    for b in boxes.into_iter().flatten() {
+        if let Some((bmin, bmax)) = project_obb(camera, b, win) {
+            projected_any = true;
+            if rects_overlap(min, max, bmin, bmax) {
+                return true;
+            }
+        }
+    }
+    if !projected_any {
+        if world_to_window(camera, center, win).is_some_and(|c| point_in_rect(c, min, max)) {
+            return true;
+        }
+        for b in boxes.into_iter().flatten() {
+            for corner in b.corners() {
+                if world_to_window(camera, corner, win).is_some_and(|s| point_in_rect(s, min, max))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns all selectable local-player entities of `kind` currently visible inside the camera viewport.
+fn same_kind_in_viewport(
+    world: &World,
+    camera: &GameCamera,
+    win: Vector2,
+    alpha: f32,
+    kind: EntityKind,
+) -> Vec<Entity> {
+    if win.x <= 0.0 || win.y <= 0.0 {
+        return Vec::new();
+    }
+    let (vp_min, vp_max) = viewport_rect(win);
+    let mut hits = Vec::new();
+    for (e, _) in world.positions.iter() {
+        if !is_selectable(world, e) || !is_group(world, e, kind, LOCAL_PLAYER) {
+            continue;
+        }
+        if entity_visible_in_rect(world, camera, win, alpha, e, vp_min, vp_max) {
+            hits.push(e);
+        }
+    }
+    hits
 }
 
 fn units_in_rect(
@@ -371,23 +514,42 @@ mod tests {
     }
 
     fn click_at(sel: &mut Selection, world: &World, cam: &GameCamera, pos: Vector2) {
-        let mut press = blank_input(pos);
-        press.left_pressed = true;
-        sel.update(&press, world, cam, 0.0);
+        click_at_timed(sel, world, cam, pos, 0.0, false, win_size());
+    }
 
-        let mut release = blank_input(pos);
-        release.left_released = true;
-        sel.update(&release, world, cam, 0.0);
+    fn click_at_timed(
+        sel: &mut Selection,
+        world: &World,
+        cam: &GameCamera,
+        pos: Vector2,
+        dt_before: f32,
+        shift: bool,
+        win: Vector2,
+    ) {
+        let mut press = FrameInput {
+            mouse_pos: pos,
+            window_size: win,
+            left_pressed: true,
+            left_down: true,
+            shift_down: shift,
+            ..FrameInput::default()
+        };
+        sel.update(dt_before, &press, world, cam, 0.0);
+
+        press.left_pressed = false;
+        press.left_down = false;
+        press.left_released = true;
+        sel.update(0.016, &press, world, cam, 0.0);
     }
 
     fn drag_select(sel: &mut Selection, world: &World, cam: &GameCamera, from: Vector2, to: Vector2) {
         let mut press = blank_input(from);
         press.left_pressed = true;
-        sel.update(&press, world, cam, 0.0);
+        sel.update(0.0, &press, world, cam, 0.0);
 
         let mut release = blank_input(to);
         release.left_released = true;
-        sel.update(&release, world, cam, 0.0);
+        sel.update(0.0, &release, world, cam, 0.0);
     }
 
     fn drag_select_all(sel: &mut Selection, world: &World, cam: &GameCamera) {
@@ -428,7 +590,7 @@ mod tests {
         sim.push_command(Command::DebugDamage { units: vec![victim], amount: 1000 });
         sim.tick();
 
-        sel.update(&blank_input(Vector2::zero()), &sim.world, &cam, 0.0);
+        sel.update(0.0, &blank_input(Vector2::zero()), &sim.world, &cam, 0.0);
         assert!(!sel.contains(victim));
     }
 
@@ -564,7 +726,7 @@ mod tests {
         // Press directly on the scout
         let mut press = blank_input(px);
         press.left_pressed = true;
-        sel.update(&press, &w, &cam, 0.0);
+        sel.update(0.0, &press, &w, &cam, 0.0);
 
         // Scout moves away before mouse release
         w.positions.insert(scout, Position { x: 1.5, z: 0.0 });
@@ -572,7 +734,7 @@ mod tests {
 
         let mut release = blank_input(px);
         release.left_released = true;
-        sel.update(&release, &w, &cam, 0.0);
+        sel.update(0.0, &release, &w, &cam, 0.0);
 
         assert!(sel.contains(scout), "unit clicked on press should stay selected if it moved before release");
     }
@@ -689,14 +851,14 @@ mod tests {
         let mut press = blank_input(empty_ground);
         press.left_pressed = true;
         press.left_down = true;
-        sel.update(&press, &w, &cam, 0.0);
+        sel.update(0.0, &press, &w, &cam, 0.0);
 
         // Long-press triggers context menu and cancels selection drag
         sel.cancel_drag();
 
         let mut release = blank_input(empty_ground);
         release.left_released = true;
-        sel.update(&release, &w, &cam, 0.0);
+        sel.update(0.0, &release, &w, &cam, 0.0);
 
         assert!(sel.contains(tank), "cancelled drag release must not clear existing selection");
         assert!(sel.drag_rect().is_none());
@@ -725,5 +887,202 @@ mod tests {
         crate::sim::systems::fog::update_fog(&mut w);
         assert_eq!(pick_enemy_at(&w, &cam, win, 0.0, enemy_px), None);
         assert_eq!(pick_any_unit_at(&w, &cam, win, 0.0, enemy_px), None);
+    }
+
+    #[test]
+    fn double_click_unit_selects_all_same_kind_in_viewport_only() {
+        let mut w = flat_world();
+        let h1 = w.spawn_unit(UnitKind::HeavyTank, Position { x: -3.0, z: 0.0 }, LOCAL_PLAYER);
+        let h2 = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 1.0 }, LOCAL_PLAYER);
+        let h3 = w.spawn_unit(UnitKind::HeavyTank, Position { x: 3.0, z: -1.0 }, LOCAL_PLAYER);
+        let offscreen_h = w.spawn_unit(UnitKind::HeavyTank, Position { x: 20.0, z: 0.0 }, LOCAL_PLAYER);
+        let light = w.spawn_unit(UnitKind::LightTank, Position { x: 1.5, z: 0.0 }, LOCAL_PLAYER);
+        let enemy_h = w.spawn_unit(UnitKind::HeavyTank, Position { x: -1.5, z: 0.0 }, 1);
+
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);
+        let win = win_size();
+
+        let h1_px = world_to_window(&cam, Vector3::new(-3.0, 0.4, 0.0), win).unwrap();
+        let mut sel = Selection::new();
+
+        // First click selects only h1
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.0, false, win);
+        assert_eq!(sel.sorted(), vec![h1]);
+
+        // Second click within DOUBLE_CLICK_TIME selects all 3 visible friendly Heavy Tanks
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.15, false, win);
+        assert!(sel.contains(h1));
+        assert!(sel.contains(h2));
+        assert!(sel.contains(h3));
+        assert!(!sel.contains(offscreen_h), "off-screen Heavy Tank must not be selected");
+        assert!(!sel.contains(light), "different unit kind must not be selected");
+        assert!(!sel.contains(enemy_h), "enemy Heavy Tank must not be selected");
+        assert_eq!(sel.len(), 3);
+    }
+
+    #[test]
+    fn double_click_structure_selects_all_same_building_kind_in_viewport() {
+        use crate::sim::{
+            defs::BuildingKind,
+            fog::FogOfWar,
+            map::{terrain::TerrainKind, Map, TileCoord},
+        };
+
+        let mut w = World::new();
+        w.map = Map::from_tiles(32, 32, vec![TerrainKind::Grass; 32 * 32]);
+        w.fog = FogOfWar::new(&w.map);
+        w.export_zones.clear();
+        // 32x32 flat grass map covering [-16, 16] on X and Z.
+        // Place two Barracks inside the camera view, one Barracks far outside, one Factory inside,
+        // one enemy Barracks inside, and a friendly HeavyTank inside.
+        let b1 = w
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 12, z: 14 }, LOCAL_PLAYER)
+            .expect("b1 spawns");
+        let b2 = w
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 17, z: 14 }, LOCAL_PLAYER)
+            .expect("b2 spawns");
+        let offscreen_b = w
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 1, z: 1 }, LOCAL_PLAYER)
+            .expect("offscreen_b spawns");
+        let factory = w
+            .spawn_building(BuildingKind::Factory, TileCoord { x: 14, z: 18 }, LOCAL_PLAYER)
+            .expect("factory spawns");
+        let enemy_b = w
+            .spawn_building(BuildingKind::Barracks, TileCoord { x: 19, z: 18 }, 1)
+            .expect("enemy_b spawns");
+        let tank = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+
+        let b1_pos = *w.positions.get(b1).unwrap();
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);
+        let win = win_size();
+
+        let b1_px = world_to_window(&cam, Vector3::new(b1_pos.x, 0.6, b1_pos.z), win).unwrap();
+        let mut sel = Selection::new();
+
+        click_at_timed(&mut sel, &w, &cam, b1_px, 0.0, false, win);
+        assert_eq!(sel.sorted(), vec![b1]);
+
+        click_at_timed(&mut sel, &w, &cam, b1_px, 0.15, false, win);
+        assert!(sel.contains(b1));
+        assert!(sel.contains(b2));
+        assert!(!sel.contains(offscreen_b), "off-screen Barracks must not be selected");
+        assert!(!sel.contains(factory), "different structure kind must not be selected");
+        assert!(!sel.contains(enemy_b), "enemy structure must not be selected");
+        assert!(!sel.contains(tank), "units must not be selected when double-clicking a building");
+        assert_eq!(sel.len(), 2);
+    }
+
+    #[test]
+    fn double_click_excludes_entities_in_letterbox_bars() {
+        let mut w = flat_world();
+        // Ultrawide window: 1920x720 -> scale 2, dest_rect X in [320, 1600]; [0..320) & (1600..1920] are black bars.
+        let win = Vector2::new(1920.0, 720.0);
+        let (vp_min, vp_max) = viewport_rect(win);
+        assert!(vp_min.x > 0.0 && vp_max.x < win.x);
+
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);
+
+        let visible = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        // Place a second tank just past the right edge of the camera frustum so it projects into the right letterbox bar
+        let in_letterbox = w.spawn_unit(UnitKind::HeavyTank, Position { x: 14.0, z: 0.0 }, LOCAL_PLAYER);
+        let lb_px = world_to_window(&cam, Vector3::new(14.0, 0.4, 0.0), win).unwrap();
+        assert!(lb_px.x > vp_max.x && lb_px.x < win.x, "expected tank to project into right letterbox bar, got {:?}", lb_px);
+
+        let vis_px = world_to_window(&cam, Vector3::new(0.0, 0.4, 0.0), win).unwrap();
+        let mut sel = Selection::new();
+        click_at_timed(&mut sel, &w, &cam, vis_px, 0.0, false, win);
+        click_at_timed(&mut sel, &w, &cam, vis_px, 0.15, false, win);
+
+        assert!(sel.contains(visible));
+        assert!(!sel.contains(in_letterbox), "tank projecting into letterbox bar is not visible in viewport");
+    }
+
+    #[test]
+    fn double_click_requires_time_window_and_same_target() {
+        let mut w = flat_world();
+        let h1 = w.spawn_unit(UnitKind::HeavyTank, Position { x: -3.0, z: 0.0 }, LOCAL_PLAYER);
+        let h2 = w.spawn_unit(UnitKind::HeavyTank, Position { x: 3.0, z: 0.0 }, LOCAL_PLAYER);
+        let h3 = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 2.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);
+        let win = win_size();
+
+        let h1_px = world_to_window(&cam, Vector3::new(-3.0, 0.4, 0.0), win).unwrap();
+        let h2_px = world_to_window(&cam, Vector3::new(3.0, 0.4, 0.0), win).unwrap();
+
+        // Slow second click beyond DOUBLE_CLICK_TIME -> single selection only
+        let mut sel = Selection::new();
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.0, false, win);
+        click_at_timed(&mut sel, &w, &cam, h1_px, DOUBLE_CLICK_TIME + 0.1, false, win);
+        assert_eq!(sel.sorted(), vec![h1], "slow second click must not double-click select all");
+
+        // Quickly clicking a different distant tank of the same kind -> switches to h2, not all 3
+        let mut sel = Selection::new();
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.0, false, win);
+        click_at_timed(&mut sel, &w, &cam, h2_px, 0.1, false, win);
+        assert_eq!(sel.sorted(), vec![h2], "clicking two different distant tanks should not trigger double-click");
+        assert!(!sel.contains(h3));
+
+        // Right-clicking between two clicks on h1 cancels the double-click
+        let mut sel = Selection::new();
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.0, false, win);
+        let mut rclick = blank_input(h1_px);
+        rclick.right_pressed = true;
+        sel.update(0.05, &rclick, &w, &cam, 0.0);
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.05, false, win);
+        assert_eq!(sel.sorted(), vec![h1], "right-click between left clicks must reset double-click state");
+    }
+
+    #[test]
+    fn shift_double_click_adds_all_visible_same_kind_to_existing_selection() {
+        let mut w = flat_world();
+        let scout = w.spawn_unit(UnitKind::Scout, Position { x: -4.0, z: 0.0 }, LOCAL_PLAYER);
+        let h1 = w.spawn_unit(UnitKind::HeavyTank, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let h2 = w.spawn_unit(UnitKind::HeavyTank, Position { x: 3.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 16.0);
+        let win = win_size();
+
+        let scout_px = world_to_window(&cam, Vector3::new(-4.0, 0.3, 0.0), win).unwrap();
+        let h1_px = world_to_window(&cam, Vector3::new(0.0, 0.4, 0.0), win).unwrap();
+
+        let mut sel = Selection::new();
+        click_at_timed(&mut sel, &w, &cam, scout_px, 0.0, false, win);
+        assert_eq!(sel.sorted(), vec![scout]);
+
+        // Shift + double-click h1 adds both Heavy Tanks while keeping scout selected
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.1, true, win);
+        click_at_timed(&mut sel, &w, &cam, h1_px, 0.1, true, win);
+        assert!(sel.contains(scout));
+        assert!(sel.contains(h1));
+        assert!(sel.contains(h2));
+        assert_eq!(sel.len(), 3);
+    }
+
+    #[test]
+    fn double_click_tracks_moving_unit_beyond_pixel_tolerance() {
+        let mut w = flat_world();
+        let s1 = w.spawn_unit(UnitKind::Scout, Position { x: 0.0, z: 0.0 }, LOCAL_PLAYER);
+        let s2 = w.spawn_unit(UnitKind::Scout, Position { x: 4.0, z: 0.0 }, LOCAL_PLAYER);
+        let mut cam = GameCamera::new();
+        cam.set_view(Vector3::new(0.0, 0.0, 0.0), 12.0);
+        let win = win_size();
+
+        let px1 = world_to_window(&cam, Vector3::new(0.0, 0.3, 0.0), win).unwrap();
+        let mut sel = Selection::new();
+        click_at_timed(&mut sel, &w, &cam, px1, 0.0, false, win);
+
+        // Scout moves significantly before the second click
+        w.positions.insert(s1, Position { x: 1.5, z: 0.0 });
+        w.prev_positions.remove(s1);
+        let px2 = world_to_window(&cam, Vector3::new(1.5, 0.3, 0.0), win).unwrap();
+        assert!(dist_sq(px1, px2).sqrt() > DOUBLE_CLICK_DIST);
+
+        click_at_timed(&mut sel, &w, &cam, px2, 0.15, false, win);
+        assert!(sel.contains(s1) && sel.contains(s2));
+        assert_eq!(sel.len(), 2);
     }
 }

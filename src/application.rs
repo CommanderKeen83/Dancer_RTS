@@ -557,7 +557,7 @@ impl Application {
         if self.ui.update_map_hold(dt, input, ground_at_cursor, self.pending_order.is_some()) {
             self.selection.cancel_drag();
         }
-        self.selection.update(input, &self.sim.world, &self.renderer.camera, alpha);
+        self.selection.update(dt, input, &self.sim.world, &self.renderer.camera, alpha);
 
         let selected = self.selection.sorted();
         if selected.is_empty() && !matches!(self.pending_order, Some(PendingOrder::Build(_))) {
@@ -890,13 +890,13 @@ mod tests {
             down.mouse_pos = p;
             down.left_pressed = true;
             down.shift_down = shift;
-            sel.update(&down, &world, &cam, 0.0);
+            sel.update(0.0, &down, &world, &cam, 0.0);
             let mut up = FrameInput::default();
             up.window_size = win;
             up.mouse_pos = p;
             up.left_released = true;
             up.shift_down = shift;
-            sel.update(&up, &world, &cam, 0.0);
+            sel.update(0.0, &up, &world, &cam, 0.0);
         };
 
         // Building alone -> None
